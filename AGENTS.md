@@ -34,6 +34,7 @@ same paths.
 | Powertrain, brakes, aero and tyre of the physical car against rustyAC's AC 1.16 (research): per subsystem verdicts, ranked issues | `notes/ac-physics-powertrain-review.md` |
 | Our chassis against rustyAC's (research): body, suspension, hub, steering, contacts, ranked issues | `notes/ac-physics-chassis-review.md` |
 | Renderer and visual systems | `notes/renderer.md` |
+| Muyo backend (long-term): coexist with wgpu; GPU-driven mesh-shader/visibility-buffer plan | `notes/muyo-renderer.md` |
 | Sound | `notes/sound.md` |
 | Gameplay: control payload, race flow, timing, options, weather, season, saves | `notes/gameplay.md` |
 | Championship (ours): built rallies and seasons, pace model, field, standings, save | `notes/season.md` |

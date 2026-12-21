@@ -144,6 +144,10 @@ rbr-recomp `notes/progress/systems.md`; history up to the split: rbr-recomp `LOG
 
 ## Decisions
 
+- 2026-12-21 (user, refined the same day): the wgpu and Muyo rendering backends coexist. The Muyo backend uses only
+  Muyo's render graph and render device (`muyo_rg`/`muyo_device`), rebuilds ReRBR's render pipeline from scratch, and
+  starts with an opaque-only, fully GPU-driven mesh-shader geometry pass and visibility buffer. Plan and gates:
+  [muyo-renderer.md](muyo-renderer.md). Presentation stays read-only; physics/gameplay stay untouched.
 - 2026-12-17 (user): the physical car is to replace the experimental profile for players: the choice becomes NGP or
   physical, experimental retires (its records stay under their versions). The milestone and its order of work are in
   [physical-car.md](physical-car.md) "Milestone: physical replaces experimental".

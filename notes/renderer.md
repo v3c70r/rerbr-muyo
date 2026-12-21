@@ -7,6 +7,10 @@ rbr-recomp `rust/rbr-render/README.md`, `notes/visual-enhancements.md`.
 
 ## Decisions
 
+- Long-term Muyo backend (user, 2026-12-21, refined the same day): wgpu and Muyo backends coexist; the Muyo backend
+  takes only Muyo's render graph and device (`muyo_rg`/`muyo_device`) and rebuilds ReRBR's pipeline. Its first
+  milestone is opaque-only, fully GPU-driven geometry with mesh shaders and a visibility buffer. Plan and gates:
+  [muyo-renderer.md](muyo-renderer.md). wgpu remains supported rather than scheduled for removal.
 - Presentation never changes the physics: it reads frames and payloads after a step and writes nothing back.
 - Visuals and sound may be better than the original. The base look follows 1.02's data and render states;
   `--enhance` additions are ours.
