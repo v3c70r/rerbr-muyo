@@ -1,0 +1,42 @@
+#pragma once
+
+#include <cstdint>
+#include <glm/glm.hpp>
+#include <vector>
+
+#include "shared/RenderGraph/Meshlets.h"
+
+/// One authored mesh supplied to the renderer before any node instances it.
+struct MeshAsset
+{
+    uint32_t id = 0;
+    uint32_t materialId = 0;
+    std::vector<glm::vec3> positions;
+    std::vector<uint32_t> indices;
+};
+
+struct MeshAssetInfo
+{
+    uint32_t id = 0;
+    uint32_t meshIndex = 0;
+    uint32_t materialId = 0;
+    uint32_t meshletOffset = 0;
+    uint32_t meshletCount = 0;
+    uint32_t triangleCount = 0;
+};
+
+/// All mesh streams are flattened once, up front. Meshlets use the fixed
+/// 64v/126t profile and reference vertices in the shared `positions` stream.
+struct MeshStreams
+{
+    std::vector<glm::vec4> positions;
+    std::vector<uint32_t> meshletVertexIndices;
+    std::vector<uint32_t> meshletTriangles;
+    std::vector<MeshletGpuRecord> meshlets;
+    std::vector<MeshAssetInfo> meshes;
+};
+
+/// Deterministically preprocess every mesh in the scene. Every input triangle
+/// lands in exactly one meshlet. The first slice marks meshlets double-sided
+/// (normal-cone bounds are a later preprocessing refinement).
+MeshStreams PreprocessMeshes(const std::vector<MeshAsset>& meshes);

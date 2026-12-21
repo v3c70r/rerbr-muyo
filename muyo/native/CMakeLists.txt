@@ -59,7 +59,8 @@ file(GLOB_RECURSE RERBR_MUYO_SHADER_HEADERS
 
 set(RERBR_MUYO_HEAP_SLANG
     "${RERBR_MUYO_SHADER_SOURCE}/rerbrOpaqueCull.comp.heap.slang"
-    "${RERBR_MUYO_SHADER_SOURCE}/rerbrOpaqueVisibility.mesh.heap.slang")
+    "${RERBR_MUYO_SHADER_SOURCE}/rerbrOpaqueVisibility.mesh.heap.slang"
+    "${RERBR_MUYO_SHADER_SOURCE}/rerbrOpaqueResolve.comp.heap.slang")
 set(RERBR_MUYO_SPIRV)
 foreach (_src IN LISTS RERBR_MUYO_HEAP_SLANG)
     get_filename_component(_name "${_src}" NAME)
@@ -101,8 +102,9 @@ add_custom_target(rerbr_muyo_shaders DEPENDS ${RERBR_MUYO_SPIRV})
 
 add_executable(rerbr-muyo-spike
     src/main.cpp
-    src/opaque_scene.cpp
-    src/opaque_visibility.cpp)
+    src/mesh_preprocess.cpp
+    src/opaque_visibility.cpp
+    src/scene.cpp)
 add_dependencies(rerbr-muyo-spike rerbr_muyo_shaders)
 target_include_directories(rerbr-muyo-spike PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"

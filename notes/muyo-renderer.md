@@ -16,8 +16,18 @@ replays.
 - Verified on Windows with an NVIDIA GeForce RTX 3060 (driver 621.14), Vulkan validation enabled and `muyo` source
   `39b83a9`: the 3-candidate scene emits candidates 0 and 1, the centre pixel is meshlet 1 with triangle 0, and depth
   `0.102564` equals the CPU reversed-Z projection. This is one-device evidence, not a support-matrix row.
-- Not yet implemented: real RBR stage/car upload and meshlet builder, opaque material resolve, the C ABI bridge, backend
-  selection in the viewer, and wgpu A/B parity. The wgpu backend remains the shipping one.
+- The next slice is in `muyo/native`: `RenderScene` preprocesses all meshes into 64v/126t meshlets up front, stores a
+  stable mesh/node map and node graph, and keeps the meshlet streams, candidates and instance records in persistent
+  GPU buffers. `SetNodeLocal` dirties a subtree through child links; `FlushDirty` recomputes only those worlds and a
+  graph copy node updates only their instance records from staging. A compute resolve reads the visibility IDs and
+  writes a diagnostic colour image. On the RTX 3060 the 3-mesh/8-node/7-candidate test draws 6 candidates across
+  three frames, uploads `[200,210,220,230]` after a pivot change and `[220,230]` after an arm change, and its GPU
+  instance readback matches all CPU worlds; validation stays clean.
+- Finding: Muyo `39b83a9`'s `QueueType::COPY` segment triggers a descriptor-heap read-barrier validation error on the
+  NVIDIA transfer queue. The shaderless sparse copy node currently runs on the graphics queue; revisit the Muyo path.
+- Not yet implemented: the Rust RBR stage/car adapter and meshlet builder, the C ABI bridge, real textured/PBR opaque
+  material resolve, Hi-Z/cone culling, backend selection in the viewer and wgpu A/B parity. The wgpu backend remains
+  the shipping one.
 
 ## Starting point
 

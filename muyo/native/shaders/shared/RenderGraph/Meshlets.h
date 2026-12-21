@@ -79,6 +79,22 @@ struct MeshletMeshPush
     GPU_UINT2 positions;
 };
 
+struct OpaqueResolvePush
+{
+    GPU_UINT2 visibilityMeshlet;
+    GPU_UINT2 visibilityTriangle;
+    GPU_UINT2 meshlets;
+    GPU_UINT2 meshletVertexIndices;
+    GPU_UINT2 meshletTriangles;
+    GPU_UINT2 positions;
+    GPU_UINT2 instances;
+    GPU_UINT2 color;
+    GPU_UINT width;
+    GPU_UINT height;
+    GPU_UINT padding0;
+    GPU_UINT padding1;
+};
+
 #if !defined(SHADER_CODE)
 #include <cstddef>
 
@@ -92,4 +108,5 @@ static_assert(offsetof(MeshletCullPush, cameraPosition) == 96, "MeshletCullPush 
 static_assert(offsetof(MeshletCullPush, candidateCount) == 160, "MeshletCullPush candidateCount offset");
 static_assert(sizeof(MeshletMeshPush) == 112, "MeshletMeshPush must fit the 256-byte push-data floor");
 static_assert(offsetof(MeshletMeshPush, drawData) == 64, "MeshletMeshPush drawData offset");
+static_assert(sizeof(OpaqueResolvePush) == 80, "OpaqueResolvePush layout");
 #endif

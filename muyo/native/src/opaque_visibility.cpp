@@ -9,11 +9,11 @@
 
 #include <glm/gtc/matrix_access.hpp>
 
-#include "opaque_scene.h"
 #include "RenderGraph/RenderGraphBuilder.h"
 #include "RenderGraph/RenderGraphNodeContext.h"
 #include "VkExtFuncsLoader.h"
 #include "VkRenderDevice.h"
+#include "scene.h"
 
 using namespace Muyo;
 using namespace Muyo::RenderGraph;
@@ -47,14 +47,14 @@ uint32_t RequiredHeapIndex(RenderGraphNodeContext& context, const char* name, Re
 }
 }  // namespace
 
-void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& device, OpaqueScene& scene,
+void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& device, RenderScene& scene,
                              VkExtent2D extent, const glm::mat4& viewProjection, const glm::vec3& cameraPosition)
 {
     if (extent.width == 0 || extent.height == 0) Fail("extent must be non-zero");
     if (!scene.positionsBuffer || !scene.meshletVertexIndicesBuffer || !scene.meshletTrianglesBuffer ||
-        !scene.meshletsBuffer || !scene.instancesBuffer || !scene.candidatesBuffer)
+        !scene.meshletsBuffer || !scene.instancesBuffer || !scene.candidatesBuffer || !scene.stagingBuffer)
     {
-        Fail("scene buffers have not been uploaded");
+        Fail("scene buffers have not been built");
     }
     if (!device.IsMeshShaderEnabled())
     {
@@ -71,17 +71,19 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
         Fail("device mesh-shader limits cannot hold the 64v/126t opaque meshlet profile");
     }
     const VkPhysicalDeviceDescriptorHeapPropertiesEXT& heapLimits = device.GetDescriptorHeapProperties();
-    if (heapLimits.maxPushDataSize < sizeof(MeshletCullPush) || heapLimits.maxPushDataSize < sizeof(MeshletMeshPush))
+    if (heapLimits.maxPushDataSize < sizeof(MeshletCullPush) || heapLimits.maxPushDataSize < sizeof(MeshletMeshPush) ||
+        heapLimits.maxPushDataSize < sizeof(OpaqueResolvePush))
     {
-        Fail("device push-data limit cannot hold the meshlet push block");
+        Fail("device push-data limit cannot hold the opaque pass blocks");
     }
     if (VkExt::vkCmdDrawMeshTasksIndirectCountEXT == nullptr)
     {
         Fail("vkCmdDrawMeshTasksIndirectCountEXT is not loaded");
     }
 
-    const uint32_t candidateCount = static_cast<uint32_t>(scene.candidates.size());
+    const uint32_t candidateCount = scene.CandidateCount();
     const uint32_t commandCapacity = std::max(1u, candidateCount);
+    const std::vector<UploadRange> uploads = scene.PendingUploadRanges();
 
     builder.ImportResource(RerbrOpaqueVisibility::kPositions, scene.positionsBuffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kMeshletVertexIndices, scene.meshletVertexIndicesBuffer.get());
@@ -89,6 +91,43 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
     builder.ImportResource(RerbrOpaqueVisibility::kMeshlets, scene.meshletsBuffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kInstances, scene.instancesBuffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kCandidates, scene.candidatesBuffer.get());
+
+    if (!uploads.empty())
+    {
+        builder.ImportResource(RerbrOpaqueVisibility::kStaging, scene.stagingBuffer.get());
+        RenderGraphNodeCreateInfo upload{};
+        upload.nodeName = RerbrOpaqueVisibility::kUploadNode;
+        // The copy only moves instance records. Keep it on the graphics queue:
+        // Muyo's current COPY-queue segment emits a descriptor-heap read barrier
+        // that NVIDIA's validation rejects on a transfer-only queue (observed
+        // with 39b83a9 on RTX 3060); the graph still orders it before the cull.
+        upload.queueType = QueueType::GRAPHICS;
+        upload.resourceUses = {
+            {.handle = ResourceHandle(RerbrOpaqueVisibility::kStaging),
+             .io = ResourceIOType::READ,
+             .usage = ResourceUsage::TRANSFER_SOURCE,
+             .kind = ResourceKind::BUFFER},
+            {.handle = ResourceHandle(RerbrOpaqueVisibility::kInstances),
+             .io = ResourceIOType::TRANSFER_WRITE,
+             .usage = ResourceUsage::TRANSFER_DEST,
+             .kind = ResourceKind::BUFFER},
+        };
+        upload.execute = [uploads](RenderGraphNodeContext& context)
+        {
+            const auto* staging = context.GetResource<IGraphBuffer>(RerbrOpaqueVisibility::kStaging);
+            const auto* instances = context.GetResource<IGraphBuffer>(RerbrOpaqueVisibility::kInstances);
+            if (staging == nullptr || instances == nullptr) Fail("sparse upload buffers did not resolve");
+            for (const UploadRange& range : uploads)
+            {
+                VkBufferCopy copy{};
+                copy.srcOffset = static_cast<VkDeviceSize>(range.sourceRecord) * sizeof(MeshletInstance);
+                copy.dstOffset = static_cast<VkDeviceSize>(range.destinationNode) * sizeof(MeshletInstance);
+                copy.size = sizeof(MeshletInstance);
+                vkCmdCopyBuffer(context.commandBuffer, staging->buffer(), instances->buffer(), 1, &copy);
+            }
+        };
+        builder.AddNode(upload);
+    }
 
     builder.AddResource(RerbrOpaqueVisibility::kDrawCommands,
                         BufferResourceDesc{
@@ -136,6 +175,12 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
                             .extent = extent,
                             .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                         });
+    builder.AddResource(RerbrOpaqueVisibility::kColor,
+                        ImageResourceDesc{
+                            .format = VK_FORMAT_R32G32B32A32_SFLOAT,
+                            .extent = extent,
+                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                        });
 
     const std::array<glm::vec4, 6> frustumPlanes = ExtractReversedZFrustumPlanes(viewProjection);
     const glm::vec4 camera(cameraPosition, 1.0F);
@@ -165,7 +210,7 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
          .usage = ResourceUsage::DRAW_COMMAND_BUFFER,
          .kind = ResourceKind::BUFFER},
         {.handle = ResourceHandle(RerbrOpaqueVisibility::kDrawData),
-         .io = ResourceIOType::READ_WRITE,
+         .io = ResourceIOType::WRITE,
          .usage = ResourceUsage::STORAGE_BUFFER,
          .kind = ResourceKind::BUFFER},
     };
@@ -307,7 +352,72 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
                                                   candidateCount, sizeof(VkDrawMeshTasksIndirectCommandEXT));
     };
 
+    RenderGraphNodeCreateInfo resolve{};
+    resolve.nodeName = RerbrOpaqueVisibility::kResolveNode;
+    resolve.queueType = QueueType::COMPUTE;
+    resolve.resourceUses = {
+        {.handle = ResourceHandle(RerbrOpaqueVisibility::kVisibilityMeshlet),
+         .io = ResourceIOType::READ_WRITE,
+         .usage = ResourceUsage::STORAGE_IMAGE,
+         .kind = ResourceKind::IMAGE},
+        {.handle = ResourceHandle(RerbrOpaqueVisibility::kVisibilityTriangle),
+         .io = ResourceIOType::READ_WRITE,
+         .usage = ResourceUsage::STORAGE_IMAGE,
+         .kind = ResourceKind::IMAGE},
+        {.handle = ResourceHandle(RerbrOpaqueVisibility::kMeshlets),
+         .io = ResourceIOType::READ,
+         .usage = ResourceUsage::STORAGE_BUFFER,
+         .kind = ResourceKind::BUFFER},
+        {.handle = ResourceHandle(RerbrOpaqueVisibility::kMeshletVertexIndices),
+         .io = ResourceIOType::READ,
+         .usage = ResourceUsage::STORAGE_BUFFER,
+         .kind = ResourceKind::BUFFER},
+        {.handle = ResourceHandle(RerbrOpaqueVisibility::kMeshletTriangles),
+         .io = ResourceIOType::READ,
+         .usage = ResourceUsage::STORAGE_BUFFER,
+         .kind = ResourceKind::BUFFER},
+        {.handle = ResourceHandle(RerbrOpaqueVisibility::kPositions),
+         .io = ResourceIOType::READ,
+         .usage = ResourceUsage::STORAGE_BUFFER,
+         .kind = ResourceKind::BUFFER},
+        {.handle = ResourceHandle(RerbrOpaqueVisibility::kInstances),
+         .io = ResourceIOType::READ,
+         .usage = ResourceUsage::STORAGE_BUFFER,
+         .kind = ResourceKind::BUFFER},
+        {.handle = ResourceHandle(RerbrOpaqueVisibility::kColor),
+         .io = ResourceIOType::READ_WRITE,
+         .usage = ResourceUsage::STORAGE_IMAGE,
+         .kind = ResourceKind::IMAGE},
+    };
+    resolve.shaderNames = {"rerbrOpaqueResolve.comp.heap"};
+    resolve.execute = [extent](RenderGraphNodeContext& context)
+    {
+        OpaqueResolvePush push{};
+        push.visibilityMeshlet =
+            glm::uvec2(RequiredHeapIndex(context, RerbrOpaqueVisibility::kVisibilityMeshlet, ResourceUsage::STORAGE_IMAGE), 0);
+        push.visibilityTriangle = glm::uvec2(
+            RequiredHeapIndex(context, RerbrOpaqueVisibility::kVisibilityTriangle, ResourceUsage::STORAGE_IMAGE), 0);
+        push.meshlets =
+            glm::uvec2(RequiredHeapIndex(context, RerbrOpaqueVisibility::kMeshlets, ResourceUsage::STORAGE_BUFFER), 0);
+        push.meshletVertexIndices = glm::uvec2(
+            RequiredHeapIndex(context, RerbrOpaqueVisibility::kMeshletVertexIndices, ResourceUsage::STORAGE_BUFFER), 0);
+        push.meshletTriangles = glm::uvec2(
+            RequiredHeapIndex(context, RerbrOpaqueVisibility::kMeshletTriangles, ResourceUsage::STORAGE_BUFFER), 0);
+        push.positions =
+            glm::uvec2(RequiredHeapIndex(context, RerbrOpaqueVisibility::kPositions, ResourceUsage::STORAGE_BUFFER), 0);
+        push.instances =
+            glm::uvec2(RequiredHeapIndex(context, RerbrOpaqueVisibility::kInstances, ResourceUsage::STORAGE_BUFFER), 0);
+        push.color = glm::uvec2(RequiredHeapIndex(context, RerbrOpaqueVisibility::kColor, ResourceUsage::STORAGE_IMAGE), 0);
+        push.width = extent.width;
+        push.height = extent.height;
+        context.PushData(0, std::as_bytes(std::span{&push, 1}));
+        vkCmdDispatch(context.commandBuffer, (extent.width + 7) / 8, (extent.height + 7) / 8, 1);
+    };
+
     builder.AddNode(cull);
     builder.AddNode(mesh);
+    builder.AddNode(resolve);
+    if (!uploads.empty()) builder.AddDependency(RerbrOpaqueVisibility::kUploadNode, RerbrOpaqueVisibility::kCullNode);
     builder.AddDependency(RerbrOpaqueVisibility::kCullNode, RerbrOpaqueVisibility::kMeshNode);
+    builder.AddDependency(RerbrOpaqueVisibility::kMeshNode, RerbrOpaqueVisibility::kResolveNode);
 }
