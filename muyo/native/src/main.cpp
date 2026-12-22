@@ -1,5 +1,3 @@
-#include <vulkan/vulkan.h>
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -17,6 +15,16 @@
 #include <unordered_map>
 #include <vector>
 
+// windows.h must precede vulkan.h for the Win32 surface; NOMINMAX keeps
+// glm's min/max working.
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+#include <vulkan/vulkan.h>
+
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_access.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -31,6 +39,7 @@
 #include "VkRenderDevice.h"
 
 #include "opaque_visibility.h"
+#include "present.h"
 #include "scene.h"
 #include "stage_package.h"
 #include "shared/RenderGraph/Meshlets.h"
@@ -159,10 +168,12 @@ std::vector<float> ReadRgba32fImage(VkRenderDevice& device, IGraphResourceAlloca
 
 uint8_t EncodeSrgb(float linear)
 {
+    // The resolve samples stage textures as UNORM (gamma-space values, as the
+    // game's D3D9 fixed output did) and shades in that space; writing those
+    // values straight keeps the reference look. Do NOT re-encode here: that
+    // double-brightened every surface.
     linear = std::clamp(linear, 0.0F, 1.0F);
-    const float srgb =
-        linear <= 0.0031308F ? 12.92F * linear : 1.055F * std::pow(linear, 1.0F / 2.4F) - 0.055F;
-    return static_cast<uint8_t>(std::lround(srgb * 255.0F));
+    return static_cast<uint8_t>(std::lround(linear * 255.0F));
 }
 
 std::vector<uint32_t> ReadR32Image(VkRenderDevice& device, IGraphResourceAllocator& allocator, const IGraphImage* image,
@@ -279,9 +290,12 @@ struct FrameResult
     uint32_t litPixels = 0;
 };
 
+void PresentColourImage(PresentContext& present, VkRenderDevice& device, const IGraphImage* color, VkExtent2D extent);
+
 FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResourceAllocator& graphAllocator,
                         DescriptorHeapService& heap, const FileShaderSourceProvider& shaderSource, const Camera& camera,
-                        VkExtent2D extent, const std::filesystem::path& outputPath, bool debugVisibility = false)
+                        VkExtent2D extent, const std::filesystem::path& outputPath, bool debugVisibility = false,
+                        PresentContext* present = nullptr)
 {
     RenderGraphBuilder builder(RenderGraphServices{
         .device = &device,
@@ -554,6 +568,7 @@ FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResou
             }
         }
     }
+    if (present != nullptr) PresentColourImage(*present, device, colorResource, extent);
     WriteRgbaPpm(outputPath, extent.width, extent.height, result.color);
     return result;
 }
@@ -595,6 +610,88 @@ uint32_t OffscreenNodeSlot(const RenderScene& scene)
     }
     throw std::runtime_error("offscreen test node 300 is missing");
 }
+
+/// Blits the resolved colour image (already in TRANSFER_SRC_OPTIMAL after its
+/// readback) into the acquired swapchain image, presents, and keeps the
+/// window alive with repeat presents for a couple of seconds. The FIFO queue
+/// paces the loop at vsync.
+void PresentColourImage(PresentContext& present, VkRenderDevice& device, const IGraphImage* color, VkExtent2D extent)
+{
+    const auto blitAndFinish = [&](uint32_t imageIndex)
+    {
+        // The acquire semaphore must be waited on by the submission that
+        // touches the presentable image, so this records its own one-shot
+        // submit instead of ExecuteImmediateCommand (which takes no
+        // semaphores). The CPU waits for completion, so the present needs no
+        // wait semaphore of its own.
+        VkCommandBuffer commandBuffer = device.AllocateImmediateCommandBuffer();
+        VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(commandBuffer, &beginInfo);
+            {
+                VkImageMemoryBarrier2 destinationBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                destinationBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                destinationBarrier.dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+                destinationBarrier.srcAccessMask = VK_ACCESS_2_NONE;
+                destinationBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                destinationBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                destinationBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                destinationBarrier.image = present.GetImage(imageIndex);
+                destinationBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                VkDependencyInfo destinationDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                destinationDependency.imageMemoryBarrierCount = 1;
+                destinationDependency.pImageMemoryBarriers = &destinationBarrier;
+                vkCmdPipelineBarrier2(commandBuffer, &destinationDependency);
+
+                const VkOffset3D origin{0, 0, 0};
+                const VkOffset3D sourceEnd{static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height), 1};
+                VkImageBlit region{};
+                region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.srcOffsets[0] = origin;
+                region.srcOffsets[1] = sourceEnd;
+                region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.dstOffsets[0] = origin;
+                region.dstOffsets[1] = sourceEnd;
+                vkCmdBlitImage(commandBuffer, color->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               present.GetImage(imageIndex), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
+                               VK_FILTER_LINEAR);
+
+                VkImageMemoryBarrier2 presentBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                presentBarrier.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+                presentBarrier.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+                presentBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                presentBarrier.dstAccessMask = VK_ACCESS_2_NONE;
+                presentBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                presentBarrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                presentBarrier.image = present.GetImage(imageIndex);
+                presentBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                VkDependencyInfo presentDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                presentDependency.imageMemoryBarrierCount = 1;
+                presentDependency.pImageMemoryBarriers = &presentBarrier;
+                vkCmdPipelineBarrier2(commandBuffer, &presentDependency);
+        }
+        vkEndCommandBuffer(commandBuffer);
+
+        VkSemaphoreSubmitInfo waitSemaphoreInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        waitSemaphoreInfo.semaphore = present.GetAcquireSemaphore();
+        waitSemaphoreInfo.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkCommandBufferSubmitInfo commandBufferInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        commandBufferInfo.commandBuffer = commandBuffer;
+        VkSubmitInfo2 submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        submitInfo.waitSemaphoreInfoCount = 1;
+        submitInfo.pWaitSemaphoreInfos = &waitSemaphoreInfo;
+        submitInfo.commandBufferInfoCount = 1;
+        submitInfo.pCommandBufferInfos = &commandBufferInfo;
+        vkQueueSubmit2(device.GetImmediateQueue(), 1, &submitInfo, VK_NULL_HANDLE);
+        vkQueueWaitIdle(device.GetImmediateQueue());
+        device.FreeImmediateCommandBuffer(commandBuffer);
+
+        present.Present(device);
+    };
+
+    if (const uint32_t imageIndex = present.Acquire(device); imageIndex != UINT32_MAX) blitAndFinish(imageIndex);
+    present.PumpMessages();
+}
 }  // namespace
 
 int main(int argc, char** argv)
@@ -603,6 +700,8 @@ int main(int argc, char** argv)
     {
         std::filesystem::path output = "render.ppm";
         std::filesystem::path stagePackage;
+        bool presentMode = false;
+        bool validation = true;
         for (int i = 1; i < argc; ++i)
         {
             const std::string arg = argv[i];
@@ -610,13 +709,25 @@ int main(int argc, char** argv)
             {
                 stagePackage = argv[++i];
             }
+            else if (arg == "--present")
+            {
+                presentMode = true;
+            }
+            else if (arg == "--no-validation")
+            {
+                // Nsight capture injects its own layers, and its acquire
+                // handling trips this app's fail-fast validation callback;
+                // captures run with the app's layers off.
+                validation = false;
+            }
             else if (arg == "--out" && i + 1 < argc)
             {
                 output = argv[++i];
             }
             else if (arg == "--help")
             {
-                std::cout << "usage: rerbr-muyo-spike [--stage FILE.rerbrscene] [--out PATH]\n"
+                std::cout << "usage: rerbr-muyo-spike [--stage FILE.rerbrscene] [--present] [--out PATH]\n"
+                             "  --present: render into a window (also makes the frames Nsight-capturable)\n"
                              "  without --stage: the procedural three-frame dirty-graph test\n";
                 return 0;
             }
@@ -627,20 +738,38 @@ int main(int argc, char** argv)
         }
 
         VkRenderDevice device;
-        const std::vector<const char*> instanceExtensions = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
-        const std::vector<const char*> validationLayers = {"VK_LAYER_KHRONOS_validation"};
+        std::vector<const char*> instanceExtensions = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
+        std::vector<const char*> validationLayers;
+        if (validation) validationLayers.push_back("VK_LAYER_KHRONOS_validation");
+        if (presentMode) instanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+#ifdef _WIN32
+        if (presentMode) instanceExtensions.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+#endif
         device.Initialize(instanceExtensions, validationLayers);
-        device.InitializeDebugMessenger();
+        if (validation) device.InitializeDebugMessenger();
         VkExt::LoadInstanceFunctions(device.GetInstance());
 
         std::cout << "rerbr-muyo-spike: device " << device.GetPhysicalDeviceName() << "\n";
 
-        const std::vector<const char*> deviceExtensions = {
+        std::vector<const char*> deviceExtensions = {
             VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME,
             VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME,
             VK_EXT_MESH_SHADER_EXTENSION_NAME,
         };
-        device.CreateDevice(deviceExtensions, {}, nullptr, {});
+        // The surface goes in before device creation so a present queue is
+        // selected; the offscreen default keeps passing nullptr.
+        PresentContext present;
+        VkSurfaceKHR surface = VK_NULL_HANDLE;
+        if (presentMode && !stagePackage.empty())
+        {
+            deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#ifdef _WIN32
+            present.Initialize(GetModuleHandleW(nullptr), nullptr, device, 1280, 720);
+            surface = present.GetSurface();
+#endif
+        }
+        const VkSurfaceKHR* surfaceParameter = surface != VK_NULL_HANDLE ? &surface : nullptr;
+        device.CreateDevice(deviceExtensions, {}, surfaceParameter, {});
         std::cout << "rerbr-muyo-spike: descriptorHeap="
                   << (device.IsDescriptorHeapSupported() ? "supported" : "unsupported")
                   << ", untypedPointers=" << (device.IsShaderUntypedPointersSupported() ? "supported" : "unsupported")
@@ -678,6 +807,11 @@ int main(int argc, char** argv)
                           << " blended skipped), " << package.materials.size() << " materials, "
                           << package.textures.size() << " textures, " << package.width << "x" << package.height << "\n";
                 scene.BuildFromPackage(package, device, memoryAllocator, graphAllocator, heap);
+                if (presentMode)
+                {
+                    present.SetClientSize(package.width, package.height);
+                    present.CreateSwapchain(device);
+                }
                 std::cout << "rerbr-muyo-spike: preprocessed " << scene.Meshes().size() << " meshes into "
                           << scene.CandidateCount() << " meshlets\n";
                 const FileShaderSourceProvider shaderSource(ExecutableDirectory(argv[0]) / "shaders");
@@ -688,7 +822,15 @@ int main(int argc, char** argv)
                 camera.viewProjection = package.viewProjection;
                 camera.forward = package.forward;
                 const FrameResult start = RenderFrame(scene, device, graphAllocator, heap, shaderSource, camera, extent,
-                                                      FrameOutputPath(output, 0), /*debugVisibility=*/true);
+                                                      FrameOutputPath(output, 0), /*debugVisibility=*/true,
+                                                      presentMode ? &present : nullptr);
+                // A second full render of the same view: Nsight's --capture-frame
+                // trigger only accepts frames past the first, and frame 1 here
+                // is the pipeline warm-up (shader/heap first use).
+                const FrameResult startCaptured = presentMode
+                    ? RenderFrame(scene, device, graphAllocator, heap, shaderSource, camera, extent,
+                                  FrameOutputPath(output, 0), false, &present)
+                    : start;
                 std::cout << "start view: drawCount=" << start.drawCount << " of " << scene.CandidateCount()
                           << " meshlets, litPixels=" << start.litPixels << " of " << extent.width * extent.height
                           << " checksum=0x" << std::hex << start.checksum << std::dec << "\n";
@@ -703,7 +845,8 @@ int main(int argc, char** argv)
                 ahead.eye = package.eye + package.forward * 25.0F;
                 ahead.viewProjection = package.projection * StageViewMatrix(ahead.eye, package.forward);
                 const FrameResult moved = RenderFrame(scene, device, graphAllocator, heap, shaderSource, ahead, extent,
-                                                      FrameOutputPath(output, 1));
+                                                      FrameOutputPath(output, 1), /*debugVisibility=*/false,
+                                                      presentMode ? &present : nullptr);
                 if (scene.PendingUploadRanges().size() != 0)
                 {
                     throw std::runtime_error("a camera-only change scheduled a sparse upload");
@@ -717,6 +860,17 @@ int main(int argc, char** argv)
                           << moved.checksum << std::dec << "\n";
                 std::cout << "rerbr-muyo-spike: PASS real stage rendered through GPU-driven mesh shaders\n";
                 std::cout << "rerbr-muyo-spike: wrote " << output.parent_path().string() << "/*-frame*.ppm\n";
+                // Torn down while the device is alive, before StageSuccess
+                // unwinds the scene: the present window wants an explicit,
+                // ordered shutdown.
+                if (presentMode)
+                {
+                    // The last vkQueuePresentKHR may still be in flight; the
+                    // queue must drain before the swapchain dies.
+                    vkQueueWaitIdle(device.GetPresentQueue());
+                    present.DestroySwapchain(device);
+                    present.DestroyWindowAndSurface(device);
+                }
                 throw StageSuccess{};
             }
 

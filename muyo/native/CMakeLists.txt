@@ -104,6 +104,7 @@ add_executable(rerbr-muyo-spike
     src/main.cpp
     src/mesh_preprocess.cpp
     src/opaque_visibility.cpp
+    src/present.cpp
     src/scene.cpp
     src/stage_package.cpp
     src/texture.cpp)
@@ -113,6 +114,11 @@ target_include_directories(rerbr-muyo-spike PRIVATE
     "${RERBR_MUYO_SHADER_SOURCE}")
 target_include_directories(rerbr-muyo-spike SYSTEM PRIVATE "${RERBR_GLM_INCLUDE_DIR}")
 target_link_libraries(rerbr-muyo-spike PRIVATE muyo_rg)
+if (WIN32)
+    set_source_files_properties(src/main.cpp src/present.cpp PROPERTIES
+        COMPILE_DEFINITIONS "VK_USE_PLATFORM_WIN32_KHR;UNICODE;_UNICODE")
+    target_link_libraries(rerbr-muyo-spike PRIVATE user32 gdi32)
+endif()
 set_target_properties(rerbr-muyo-spike PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${RERBR_MUYO_BIN}"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${RERBR_MUYO_BIN}"

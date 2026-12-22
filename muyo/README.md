@@ -46,6 +46,20 @@ frustum, so most of it legitimately stays in front), the resolve lights 599 905 
 shows the start gantry, pine trees, guardrails, the road and spectators; a second camera 25 m along the heading
 re-renders with changed output and no sparse upload. Both paths exit cleanly.
 
+**Nsight Graphics validation (2026.4.0).** `--present` renders the frames into a window (Win32 surface +
+swapchain, colour blit to the acquired image, FIFO), which gives Nsight the frame boundary the offscreen mode
+lacks. `ngfx-capture --capture-frame 2 -n 1` catches the second full render (frame 1 is pipeline warm-up; the
+app's fail-fast validation layer must be off under capture with `--no-validation`, or Nsight's injected acquire
+handling trips it). The 50 MB capture imports into `ngfx-mcp` (workflow HTTP profile) and was inspected with a
+minimal Node MCP client (`build/ngfx/mcp-inspect.mjs` in the build tree): frame 2 contains exactly the intended
+submissions — two `vkCmdDispatch` (meshlet cull, visibility resolve), one draw (the indirect mesh-task draw), the
+present blit — plus all named GPU-resident scene buffers and 25 images, and imports/replays cleanly. Two captured
+findings fixed: the PPM writer applied a linear→sRGB encode onto already gamma-space samples (double-brightened
+every surface; the resolve samples textures as UNORM like the game's D3D9 output, so the writer now stores the
+values unchanged), and the present path needed its acquire semaphore waited in the touching submit plus a queue
+drain before swapchain destruction. Remaining visual gaps (mip filtering, real material/lighting model, sky,
+blended draws) are the next slices, not capture artefacts.
+
 Two cross-language bugs this surfaced, both worth remembering for the bridge:
 
 - **`glm::vecN(reader.F32(), ...)` reverses a sequential read** under MSVC (arguments evaluate right to left), so
