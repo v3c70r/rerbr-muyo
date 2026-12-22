@@ -9,13 +9,16 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <glm/glm.hpp>
+#include <glm/gtc/matrix_access.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
 #include "DescriptorHeapService.h"
@@ -29,6 +32,7 @@
 
 #include "opaque_visibility.h"
 #include "scene.h"
+#include "stage_package.h"
 #include "shared/RenderGraph/Meshlets.h"
 
 using namespace Muyo;
@@ -36,11 +40,17 @@ using namespace Muyo::RenderGraph;
 
 namespace
 {
+/// Thrown by the stage path after its PASS prints: unwinding destroys the
+/// scene/heap locals before the inner catch tears the device down, which the
+/// early return could not order correctly.
+struct StageSuccess {};
+
 constexpr uint32_t kExtent = 256;
 
 struct Camera
 {
     glm::vec3 eye{0.0F, 0.0F, 4.0F};
+    glm::vec3 forward{0.0F, 0.0F, 1.0F};
     glm::mat4 view{1.0F};
     glm::mat4 viewProjection{1.0F};
 };
@@ -61,6 +71,7 @@ Camera MakeCamera()
 {
     Camera camera;
     camera.view = glm::lookAt(camera.eye, glm::vec3(0.0F, 0.0F, 0.0F), glm::vec3(0.0F, 1.0F, 0.0F));
+    camera.forward = glm::normalize(-glm::vec3(camera.view[2]));
     camera.viewProjection = ReversedZProjection(glm::radians(60.0F), 1.0F, 0.5F, 20.0F) * camera.view;
     return camera;
 }
@@ -154,6 +165,54 @@ uint8_t EncodeSrgb(float linear)
     return static_cast<uint8_t>(std::lround(srgb * 255.0F));
 }
 
+std::vector<uint32_t> ReadR32Image(VkRenderDevice& device, IGraphResourceAllocator& allocator, const IGraphImage* image,
+                                   uint32_t width, uint32_t height, const char* name)
+{
+    if (image == nullptr) throw std::runtime_error(std::string("readback: image '") + name + "' did not resolve");
+    const size_t bytes = static_cast<size_t>(width) * height * sizeof(uint32_t);
+    auto readback = allocator.CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, GraphMemoryUsage::CpuToGpu,
+                                           std::string("rerbr readback ") + name, GraphBufferPool::Default);
+    device.ExecuteImmediateCommand(
+        [&](VkCommandBuffer commandBuffer)
+        {
+            VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            // The resolve's storage-image use leaves the visibility images in GENERAL.
+            barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barrier.image = image->getImage();
+            barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dependency.imageMemoryBarrierCount = 1;
+            dependency.pImageMemoryBarriers = &barrier;
+            vkCmdPipelineBarrier2(commandBuffer, &dependency);
+
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {width, height, 1};
+            vkCmdCopyImageToBuffer(commandBuffer, image->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   readback->buffer(), 1, &region);
+            VkMemoryBarrier2 hostBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            hostBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            hostBarrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+            hostBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            hostBarrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+            VkDependencyInfo hostDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            hostDependency.memoryBarrierCount = 1;
+            hostDependency.pMemoryBarriers = &hostBarrier;
+            vkCmdPipelineBarrier2(commandBuffer, &hostDependency);
+        });
+    std::vector<uint32_t> result(static_cast<size_t>(width) * height);
+    void* mapped = readback->Map();
+    if (mapped == nullptr) throw std::runtime_error(std::string("readback: '") + name + "' is not host-mapped");
+    std::memcpy(result.data(), mapped, bytes);
+    readback->Unmap();
+    return result;
+}
+
 void WriteRgbaPpm(const std::filesystem::path& path, uint32_t width, uint32_t height,
                   const std::vector<float>& rgba)
 {
@@ -222,7 +281,7 @@ struct FrameResult
 
 FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResourceAllocator& graphAllocator,
                         DescriptorHeapService& heap, const FileShaderSourceProvider& shaderSource, const Camera& camera,
-                        VkExtent2D extent, const std::filesystem::path& outputPath)
+                        VkExtent2D extent, const std::filesystem::path& outputPath, bool debugVisibility = false)
 {
     RenderGraphBuilder builder(RenderGraphServices{
         .device = &device,
@@ -271,6 +330,230 @@ FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResou
         }
     }
     result.checksum = Checksum(result.color);
+    if (debugVisibility)
+    {
+        const auto* meshletImage =
+            dynamic_cast<const IGraphImage*>(builder.ResolveResource(RerbrOpaqueVisibility::kVisibilityMeshlet));
+        const auto* topologyImage =
+            dynamic_cast<const IGraphImage*>(builder.ResolveResource(RerbrOpaqueVisibility::kVisibilityTriangle));
+        const std::vector<uint32_t> meshletIds =
+            ReadR32Image(device, graphAllocator, meshletImage, extent.width, extent.height, "debug meshlet ids");
+        const std::vector<uint32_t> topologyIds =
+            ReadR32Image(device, graphAllocator, topologyImage, extent.width, extent.height, "debug topology ids");
+        uint64_t background = 0;
+        uint64_t valid = 0;
+        uint64_t badTriangle = 0;
+        std::unordered_map<uint32_t, uint64_t> perMeshlet;
+        for (size_t pixel = 0; pixel < meshletIds.size(); ++pixel)
+        {
+            const uint32_t meshletId = meshletIds[pixel];
+            if (meshletId == RERBR_VISIBILITY_BACKGROUND)
+            {
+                ++background;
+                continue;
+            }
+            ++valid;
+            ++perMeshlet[meshletId];
+            const uint32_t triangleId = topologyIds[pixel] >> RERBR_TRIANGLE_ID_SHIFT;
+            if (triangleId >= 126) ++badTriangle;
+        }
+        std::cout << "visibility: background=" << background << " valid=" << valid
+                  << " badTriangle=" << badTriangle << " distinctMeshlets=" << perMeshlet.size() << "\n";
+        // A coarse occupancy grid (16x9 cells): where do fragments land?
+        for (uint32_t cellY = 0; cellY < 9; ++cellY)
+        {
+            std::string row;
+            for (uint32_t cellX = 0; cellX < 16; ++cellX)
+            {
+                uint64_t hits = 0;
+                const uint32_t x0 = cellX * extent.width / 16;
+                const uint32_t x1 = (cellX + 1) * extent.width / 16;
+                const uint32_t y0 = cellY * extent.height / 9;
+                const uint32_t y1 = (cellY + 1) * extent.height / 9;
+                for (uint32_t y = y0; y < y1; ++y)
+                {
+                    for (uint32_t x = x0; x < x1; ++x)
+                    {
+                        if (meshletIds[static_cast<size_t>(y) * extent.width + x] != RERBR_VISIBILITY_BACKGROUND) ++hits;
+                    }
+                }
+                row += hits == 0 ? '.' : (hits > (static_cast<uint64_t>(x1 - x0) * (y1 - y0)) / 2 ? '#' : '+');
+            }
+            std::cout << "  " << row << "\n";
+        }
+        // Where do the drawn meshlets actually sit? Print the drawn ones' sphere bounds.
+        const auto* meshletRecords =
+            dynamic_cast<const IGraphBuffer*>(builder.ResolveResource(RerbrOpaqueVisibility::kMeshlets));
+        const std::vector<MeshletGpuRecord> records = ReadBuffer<MeshletGpuRecord>(
+            device, graphAllocator, meshletRecords, result.draws.empty() ? 0 : [&]
+            {
+                uint32_t maxIndex = 0;
+                for (const MeshletDrawData& draw : result.draws) maxIndex = std::max(maxIndex, draw.meshletIndex);
+                return maxIndex + 1;
+            }(), "debug meshlet records");
+        if (!records.empty())
+        {
+            glm::vec3 minimum(std::numeric_limits<float>::max());
+            glm::vec3 maximum(std::numeric_limits<float>::lowest());
+            uint32_t farMeshlets = 0;
+            for (const MeshletDrawData& draw : result.draws)
+            {
+                const glm::vec3 center(records[draw.meshletIndex].sphere);
+                minimum = glm::min(minimum, center);
+                maximum = glm::max(maximum, center);
+                const float distance = glm::length(center - camera.eye);
+                if (distance > 600.0F) ++farMeshlets;
+            }
+            std::cout << "drawn meshlet centres: min=" << minimum.x << "," << minimum.y << "," << minimum.z
+                      << " max=" << maximum.x << "," << maximum.y << "," << maximum.z
+                      << " beyond600m=" << farMeshlets << " of " << result.draws.size() << "\n";
+            // Distance histogram of drawn meshlets: is anything near the camera at all?
+            {
+                uint32_t within50 = 0;
+                uint32_t within100 = 0;
+                uint32_t within200 = 0;
+                uint32_t within331 = 0;
+                for (const MeshletDrawData& draw : result.draws)
+                {
+                    const float distance = glm::length(glm::vec3(records[draw.meshletIndex].sphere) - camera.eye);
+                    within50 += distance < 50.0F;
+                    within100 += distance < 100.0F;
+                    within200 += distance < 200.0F;
+                    within331 += distance < 331.0F;
+                }
+                std::cout << "drawn within 50/100/200/331 m: " << within50 << "/" << within100 << "/" << within200
+                          << "/" << within331 << "\n";
+            }
+            // And the candidates: is there NEAR geometry in the scene at all?
+            {
+                const auto* candidatesResource =
+                    dynamic_cast<const IGraphBuffer*>(builder.ResolveResource(RerbrOpaqueVisibility::kCandidates));
+                const std::vector<MeshletDrawData> allCandidates =
+                    ReadBuffer<MeshletDrawData>(device, graphAllocator, candidatesResource, scene.CandidateCount(),
+                                                "debug candidates");
+                uint32_t within50 = 0;
+                uint32_t within100 = 0;
+                uint32_t within331 = 0;
+                float nearestDistance = std::numeric_limits<float>::max();
+                uint32_t nearestIndex = UINT32_MAX;
+                for (uint32_t index = 0; index < allCandidates.size(); ++index)
+                {
+                    const float distance =
+                        glm::length(glm::vec3(records[allCandidates[index].meshletIndex].sphere) - camera.eye);
+                    within50 += distance < 50.0F;
+                    within100 += distance < 100.0F;
+                    within331 += distance < 331.0F;
+                    if (distance < nearestDistance)
+                    {
+                        nearestDistance = distance;
+                        nearestIndex = index;
+                    }
+                }
+                std::cout << "candidates within 50/100/331 m: " << within50 << "/" << within100 << "/" << within331
+                          << " of " << allCandidates.size() << "; nearest at " << nearestDistance << " m (candidate "
+                          << nearestIndex << ", meshlet " << allCandidates[nearestIndex].meshletIndex << ", centre "
+                          << glm::vec3(records[allCandidates[nearestIndex].meshletIndex].sphere).x << ","
+                          << glm::vec3(records[allCandidates[nearestIndex].meshletIndex].sphere).y << ","
+                          << glm::vec3(records[allCandidates[nearestIndex].meshletIndex].sphere).z << ")\n";
+                // CPU-evaluate the cull test for the nearest candidate with the host's own plane extraction.
+                const MeshletGpuRecord& nearestRecord = records[allCandidates[nearestIndex].meshletIndex];
+                const glm::vec3 centre(nearestRecord.sphere);
+                const float radius = nearestRecord.sphere.w;
+                std::cout << std::fixed << std::setprecision(3);
+                std::cout << "  eye=" << camera.eye.x << "," << camera.eye.y << "," << camera.eye.z
+                          << " fwd=" << camera.forward.x << "," << camera.forward.y << "," << camera.forward.z
+                          << "\n";
+                for (int row = 0; row < 4; ++row)
+                {
+                    const glm::vec4 r = glm::row(camera.viewProjection, row);
+                    std::cout << "  VP row " << row << ": " << r.x << ", " << r.y << ", " << r.z << ", " << r.w
+                              << "\n";
+                }
+                const std::array<glm::vec4, 6> hostPlanes = ExtractReversedZFrustumPlanes(camera.viewProjection);
+                for (uint32_t planeIndex = 0; planeIndex < 6; ++planeIndex)
+                {
+                    const glm::vec4 plane = hostPlanes[planeIndex];
+                    const float signedDistance = glm::dot(glm::vec3(plane), centre) + plane.w;
+                    std::cout << "  plane " << planeIndex << ": n=(" << plane.x << "," << plane.y << "," << plane.z
+                              << ") w=" << plane.w << " sd=" << signedDistance << " vs -r=" << -radius
+                              << (signedDistance < -radius ? " REJECT" : " pass") << "\n";
+                }
+                // How many of the near candidates pass the CPU cull at all?
+                {
+                    uint32_t pass = 0;
+                    for (const MeshletDrawData& candidate : allCandidates)
+                    {
+                        const glm::vec3 candidateCentre(glm::vec3(records[candidate.meshletIndex].sphere));
+                        const float candidateRadius = records[candidate.meshletIndex].sphere.w;
+                        if (glm::length(candidateCentre - camera.eye) > 60.0F) continue;
+                        bool visible = true;
+                        for (const glm::vec4& plane : hostPlanes)
+                        {
+                            if (glm::dot(glm::vec3(plane), candidateCentre) + plane.w < -candidateRadius)
+                            {
+                                visible = false;
+                                break;
+                            }
+                        }
+                        pass += visible;
+                    }
+                    std::cout << "  near candidates passing CPU cull: " << pass << "\n";
+                }
+                std::cout.unsetf(std::ios::fixed);
+                std::cout.precision(6);
+            }
+            // Project the nearest drawn meshlet's first triangle on the CPU: is its NDC sane?
+            const MeshletDrawData* nearest = nullptr;
+            float nearestDistance = std::numeric_limits<float>::max();
+            for (const MeshletDrawData& draw : result.draws)
+            {
+                const float distance = glm::length(glm::vec3(records[draw.meshletIndex].sphere) - camera.eye);
+                if (distance < nearestDistance)
+                {
+                    nearestDistance = distance;
+                    nearest = &draw;
+                }
+            }
+            if (nearest != nullptr)
+            {
+                const auto* positionsResource =
+                    dynamic_cast<const IGraphBuffer*>(builder.ResolveResource(RerbrOpaqueVisibility::kPositions));
+                const auto* trianglesResource =
+                    dynamic_cast<const IGraphBuffer*>(builder.ResolveResource(RerbrOpaqueVisibility::kMeshletTriangles));
+                const MeshletGpuRecord& record = records[nearest->meshletIndex];
+                const std::vector<uint32_t> triangles =
+                    ReadBuffer<uint32_t>(device, graphAllocator, trianglesResource, record.range.w, "debug triangles");
+                const std::vector<glm::vec4> positions = ReadBuffer<glm::vec4>(
+                    device, graphAllocator, positionsResource,
+                    [&]
+                    {
+                        uint32_t maxVertex = 0;
+                        const uint32_t packed = triangles[0];
+                        for (uint32_t local : {packed & 0xFFu, (packed >> 8) & 0xFFu, (packed >> 16) & 0xFFu})
+                        {
+                            maxVertex = std::max(maxVertex, record.range.x + local + 1);
+                        }
+                        return maxVertex;
+                    }(), "debug positions");
+                std::cout << "nearest drawn meshlet " << nearest->meshletIndex << " at "
+                          << glm::vec3(record.sphere).x << "," << glm::vec3(record.sphere).y << ","
+                          << glm::vec3(record.sphere).z << " (d=" << nearestDistance << ") verts="
+                          << record.range.z << " tris=" << record.range.w << "\n";
+                const uint32_t packed = triangles[0];
+                const uint32_t local[3] = {packed & 0xFFu, (packed >> 8) & 0xFFu, (packed >> 16) & 0xFFu};
+                for (uint32_t corner = 0; corner < 3; ++corner)
+                {
+                    const glm::vec4 world = positions[record.range.x + local[corner]];
+                    const glm::vec4 clip = camera.viewProjection * world;
+                    std::cout << "  v" << corner << ": world=" << world.x << "," << world.y << "," << world.z
+                              << " clip=" << clip.x << "," << clip.y << "," << clip.z << "," << clip.w << " ndc="
+                              << (clip.w != 0.0F ? clip.x / clip.w : 0.0F) << ","
+                              << (clip.w != 0.0F ? clip.y / clip.w : 0.0F) << ","
+                              << (clip.w != 0.0F ? clip.z / clip.w : 0.0F) << "\n";
+                }
+            }
+        }
+    }
     WriteRgbaPpm(outputPath, extent.width, extent.height, result.color);
     return result;
 }
@@ -319,16 +602,22 @@ int main(int argc, char** argv)
     try
     {
         std::filesystem::path output = "render.ppm";
+        std::filesystem::path stagePackage;
         for (int i = 1; i < argc; ++i)
         {
             const std::string arg = argv[i];
-            if (arg == "--out" && i + 1 < argc)
+            if (arg == "--stage" && i + 1 < argc)
+            {
+                stagePackage = argv[++i];
+            }
+            else if (arg == "--out" && i + 1 < argc)
             {
                 output = argv[++i];
             }
             else if (arg == "--help")
             {
-                std::cout << "usage: rerbr-muyo-spike [--out PATH]\n";
+                std::cout << "usage: rerbr-muyo-spike [--stage FILE.rerbrscene] [--out PATH]\n"
+                             "  without --stage: the procedural three-frame dirty-graph test\n";
                 return 0;
             }
             else
@@ -376,9 +665,61 @@ int main(int argc, char** argv)
         try
         {
             DescriptorHeapService heap;
-            heap.Initialize(&device, DescriptorHeapService::Config{.inFlightCount = 1});
+            // A stage package holds one static texture per texture slot; the rings cover a frame's uses.
+            heap.Initialize(&device, DescriptorHeapService::Config{.ringSlots = 64, .inFlightCount = 1});
             VkGraphResourceAllocator graphAllocator(device, memoryAllocator);
             RenderScene scene;
+
+            if (!stagePackage.empty())
+            {
+                const StagePackage package = LoadStagePackage(stagePackage.string());
+                std::cout << "rerbr-muyo-spike: stage " << stagePackage.filename().string() << ": "
+                          << package.meshes.size() << " opaque meshes (" << package.blendedMeshes
+                          << " blended skipped), " << package.materials.size() << " materials, "
+                          << package.textures.size() << " textures, " << package.width << "x" << package.height << "\n";
+                scene.BuildFromPackage(package, device, memoryAllocator, graphAllocator, heap);
+                std::cout << "rerbr-muyo-spike: preprocessed " << scene.Meshes().size() << " meshes into "
+                          << scene.CandidateCount() << " meshlets\n";
+                const FileShaderSourceProvider shaderSource(ExecutableDirectory(argv[0]) / "shaders");
+                const VkExtent2D extent{package.width, package.height};
+
+                Camera camera;
+                camera.eye = package.eye;
+                camera.viewProjection = package.viewProjection;
+                camera.forward = package.forward;
+                const FrameResult start = RenderFrame(scene, device, graphAllocator, heap, shaderSource, camera, extent,
+                                                      FrameOutputPath(output, 0), /*debugVisibility=*/true);
+                std::cout << "start view: drawCount=" << start.drawCount << " of " << scene.CandidateCount()
+                          << " meshlets, litPixels=" << start.litPixels << " of " << extent.width * extent.height
+                          << " checksum=0x" << std::hex << start.checksum << std::dec << "\n";
+                if (start.drawCount == 0 || start.litPixels < extent.width * extent.height / 20)
+                {
+                    throw std::runtime_error("the stage's start view drew nothing");
+                }
+
+                // A second camera along the start heading with the same (static) geometry: only the push
+                // constants change, so no sparse upload is expected and the cull count is free to differ.
+                Camera ahead = camera;
+                ahead.eye = package.eye + package.forward * 25.0F;
+                ahead.viewProjection = package.projection * StageViewMatrix(ahead.eye, package.forward);
+                const FrameResult moved = RenderFrame(scene, device, graphAllocator, heap, shaderSource, ahead, extent,
+                                                      FrameOutputPath(output, 1));
+                if (scene.PendingUploadRanges().size() != 0)
+                {
+                    throw std::runtime_error("a camera-only change scheduled a sparse upload");
+                }
+                if (moved.litPixels < extent.width * extent.height / 20)
+                {
+                    throw std::runtime_error("the moved view drew nothing");
+                }
+                std::cout << "moved view: drawCount=" << moved.drawCount << " of " << scene.CandidateCount()
+                          << " meshlets, litPixels=" << moved.litPixels << " checksum=0x" << std::hex
+                          << moved.checksum << std::dec << "\n";
+                std::cout << "rerbr-muyo-spike: PASS real stage rendered through GPU-driven mesh shaders\n";
+                std::cout << "rerbr-muyo-spike: wrote " << output.parent_path().string() << "/*-frame*.ppm\n";
+                throw StageSuccess{};
+            }
+
             const SceneDescription description = MakeRenderableTestScene();
             scene.Build(description, graphAllocator);
             const FileShaderSourceProvider shaderSource(ExecutableDirectory(argv[0]) / "shaders");
@@ -500,6 +841,10 @@ int main(int argc, char** argv)
         device.DestroyCommandPools();
         device.DestroyDevice();
         device.Unintialize();
+        return 0;
+    }
+    catch (const StageSuccess&)
+    {
         return 0;
     }
     catch (const std::exception& error)

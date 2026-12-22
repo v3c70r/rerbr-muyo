@@ -104,7 +104,9 @@ add_executable(rerbr-muyo-spike
     src/main.cpp
     src/mesh_preprocess.cpp
     src/opaque_visibility.cpp
-    src/scene.cpp)
+    src/scene.cpp
+    src/stage_package.cpp
+    src/texture.cpp)
 add_dependencies(rerbr-muyo-spike rerbr_muyo_shaders)
 target_include_directories(rerbr-muyo-spike PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"

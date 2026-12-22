@@ -20,7 +20,7 @@ static const GPU_UINT RERBR_INSTANCE_ID_MASK = 0x00FFFFFFu;
 
 struct MeshletGpuRecord
 {
-    // x = meshletVertexIndices offset, y = packed triangle offset, z = vertex count, w = triangle count.
+    // x = first vertex in the shared attribute streams, y = packed triangle offset, z = vertex count, w = triangle count.
     GPU_UINT4 range;
     // x = mesh index, y = material index, z = flags, w = reserved.
     GPU_UINT4 info;
@@ -74,26 +74,45 @@ struct MeshletMeshPush
     GPU_UINT2 drawData;
     GPU_UINT2 instances;
     GPU_UINT2 meshlets;
-    GPU_UINT2 meshletVertexIndices;
     GPU_UINT2 meshletTriangles;
     GPU_UINT2 positions;
+    GPU_UINT2 colors;
+    GPU_UINT2 uv0;
 };
 
 struct OpaqueResolvePush
 {
+    GPU_MAT4 viewProj;
     GPU_UINT2 visibilityMeshlet;
     GPU_UINT2 visibilityTriangle;
     GPU_UINT2 meshlets;
-    GPU_UINT2 meshletVertexIndices;
     GPU_UINT2 meshletTriangles;
     GPU_UINT2 positions;
+    GPU_UINT2 colors;
+    GPU_UINT2 uv0;
     GPU_UINT2 instances;
     GPU_UINT2 color;
+    GPU_UINT2 materials;
+    GPU_UINT2 textureTable;
+    GPU_UINT sampler;
     GPU_UINT width;
     GPU_UINT height;
-    GPU_UINT padding0;
-    GPU_UINT padding1;
 };
+
+/// One export material, scalars only (no array-typed members: #262).
+struct OpaqueMaterial
+{
+    /// Static sampled-image heap indices; `NO_TEXTURE` when the slot is unused.
+    GPU_UINT texture0;
+    GPU_UINT texture1;
+    /// Alpha test threshold in 1/255, or `NO_TEXTURE` when opaque.
+    GPU_UINT alphaRef;
+    GPU_UINT flags;
+};
+
+static const GPU_UINT RERBR_MATERIAL_BLEND = 1u << 0;
+static const GPU_UINT RERBR_MATERIAL_CULL_BACK = 1u << 1;
+static const GPU_UINT RERBR_NO_TEXTURE = 0xFFFFFFFFu;
 
 #if !defined(SHADER_CODE)
 #include <cstddef>
@@ -106,7 +125,9 @@ static_assert(sizeof(MeshTaskCommand) == sizeof(VkDrawMeshTasksIndirectCommandEX
 static_assert(sizeof(MeshletCullPush) == 176, "MeshletCullPush must fit the 256-byte push-data floor");
 static_assert(offsetof(MeshletCullPush, cameraPosition) == 96, "MeshletCullPush camera offset");
 static_assert(offsetof(MeshletCullPush, candidateCount) == 160, "MeshletCullPush candidateCount offset");
-static_assert(sizeof(MeshletMeshPush) == 112, "MeshletMeshPush must fit the 256-byte push-data floor");
+static_assert(sizeof(MeshletMeshPush) == 120, "MeshletMeshPush must fit the 256-byte push-data floor");
 static_assert(offsetof(MeshletMeshPush, drawData) == 64, "MeshletMeshPush drawData offset");
-static_assert(sizeof(OpaqueResolvePush) == 80, "OpaqueResolvePush layout");
+static_assert(offsetof(OpaqueResolvePush, sampler) == 152, "OpaqueResolvePush sampler offset");
+static_assert(sizeof(OpaqueResolvePush) == 164, "OpaqueResolvePush layout");
+static_assert(sizeof(OpaqueMaterial) == 16, "OpaqueMaterial layout");
 #endif

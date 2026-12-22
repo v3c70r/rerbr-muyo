@@ -9,7 +9,17 @@
 
 #include "RenderGraph/RenderGraphResources.h"
 #include "mesh_preprocess.h"
+#include "stage_package.h"
 #include "shared/RenderGraph/Meshlets.h"
+
+namespace Muyo
+{
+class DescriptorHeapService;
+class VkMemoryAllocator;
+class VkRenderDevice;
+class VkGraphResourceAllocator;
+}  // namespace
+class SceneTexture;
 
 struct NodeDesc
 {
@@ -54,7 +64,20 @@ struct RenderNode
 class RenderScene
 {
 public:
+    RenderScene();
+    ~RenderScene();
+    RenderScene(const RenderScene&) = delete;
+    RenderScene& operator=(const RenderScene&) = delete;
+
     void Build(const SceneDescription& description, Muyo::RenderGraph::IGraphResourceAllocator& allocator);
+
+    /// Builds the scene from an exported stage package: every opaque draw is
+    /// one node at the identity transform, materials and textures become GPU
+    /// tables and sampled images. The node graph has a single root so a camera
+    /// change never dirties geometry.
+    void BuildFromPackage(const StagePackage& package, Muyo::VkRenderDevice& device,
+                          Muyo::VkMemoryAllocator& memoryAllocator, Muyo::VkGraphResourceAllocator& allocator,
+                          Muyo::DescriptorHeapService& heap);
 
     /// Set a node's local transform and dirty that node and all descendants.
     /// Returns false when the id is unknown. A changed node is updated once
@@ -79,14 +102,27 @@ public:
     const std::vector<MeshletInstance>& StagingRecords() const { return stagingRecords_; }
     uint32_t CandidateCount() const { return static_cast<uint32_t>(candidates_.size()); }
 
+    /// The start camera's view-projection, already in Vulkan clip space.
+    const glm::mat4& StartViewProjection() const { return startViewProjection_; }
+    const glm::vec3& StartEye() const { return startEye_; }
+    uint32_t Width() const { return width_; }
+    uint32_t Height() const { return height_; }
+    bool HasTextures() const { return !textures_.empty(); }
+
     // Persistent, GPU-resident inputs imported by the opaque frame pass.
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> positionsBuffer;
-    std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> meshletVertexIndicesBuffer;
+    std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> colorsBuffer;
+    std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> uv0Buffer;
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> meshletTrianglesBuffer;
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> meshletsBuffer;
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> instancesBuffer;
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> candidatesBuffer;
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> stagingBuffer;
+    /// Stage packages only: the material table and the texture-0 heap-index table.
+    std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> materialsBuffer;
+    std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> textureTableBuffer;
+    /// The sampler heap index the resolve samples with (`HasTextures()`).
+    uint32_t samplerIndex = 0;
 
 private:
     std::vector<MeshAssetInfo> meshes_;
@@ -98,6 +134,11 @@ private:
     std::vector<uint32_t> dirtySlots_;
     std::unordered_map<uint32_t, uint32_t> nodeById_;
     std::unordered_map<uint32_t, uint32_t> meshById_;
+    std::vector<std::unique_ptr<SceneTexture>> textures_;
+    glm::mat4 startViewProjection_{1.0F};
+    glm::vec3 startEye_{0.0F};
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
 
     void MarkSubtreeDirty(uint32_t slot);
 };

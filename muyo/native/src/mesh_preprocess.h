@@ -12,6 +12,9 @@ struct MeshAsset
     uint32_t id = 0;
     uint32_t materialId = 0;
     std::vector<glm::vec3> positions;
+    /// Per vertex, parallel to `positions`.
+    std::vector<glm::vec4> colors;
+    std::vector<glm::vec2> uv0;
     std::vector<uint32_t> indices;
 };
 
@@ -30,7 +33,8 @@ struct MeshAssetInfo
 struct MeshStreams
 {
     std::vector<glm::vec4> positions;
-    std::vector<uint32_t> meshletVertexIndices;
+    std::vector<glm::vec4> colors;
+    std::vector<glm::vec2> uv0;
     std::vector<uint32_t> meshletTriangles;
     std::vector<MeshletGpuRecord> meshlets;
     std::vector<MeshAssetInfo> meshes;

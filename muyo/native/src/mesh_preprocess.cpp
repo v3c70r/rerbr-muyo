@@ -39,6 +39,7 @@ MeshStreams PreprocessMeshes(const std::vector<MeshAsset>& meshes)
         {
             Fail("mesh " + std::to_string(mesh.id) + " indices must describe complete triangles");
         }
+        if (mesh.colors.empty() && !mesh.uv0.empty()) Fail("mesh " + std::to_string(mesh.id) + " has uvs but no colours");
         if (!meshIds.emplace(mesh.id, meshIndex).second)
         {
             Fail("duplicate mesh id " + std::to_string(mesh.id));
@@ -52,14 +53,8 @@ MeshStreams PreprocessMeshes(const std::vector<MeshAsset>& meshes)
             }
         }
 
-        const uint32_t meshVertexBase = static_cast<uint32_t>(streams.positions.size());
-        for (const glm::vec3& position : mesh.positions)
-        {
-            streams.positions.emplace_back(position.x, position.y, position.z, 1.0F);
-        }
-
         const uint32_t meshletOffset = static_cast<uint32_t>(streams.meshlets.size());
-        std::vector<uint32_t> localVertices;  // positions-stream indices
+        std::vector<uint32_t> localVertices;  // mesh-local vertex indices
         std::vector<std::array<uint8_t, 3>> localTriangles;
         std::unordered_map<uint32_t, uint8_t> localIndexByVertex;
         uint32_t trianglesInMeshlets = 0;
@@ -73,10 +68,17 @@ MeshStreams PreprocessMeshes(const std::vector<MeshAsset>& meshes)
                 Fail("internal meshlet size overflow in mesh " + std::to_string(mesh.id));
             }
 
-            const uint32_t vertexOffset = static_cast<uint32_t>(streams.meshletVertexIndices.size());
+            // Every meshlet owns its vertices: positions, colours and uvs are appended in the meshlet's
+            // own vertex order, so the shader reads them straight through `range.x + i`.
+            const uint32_t vertexOffset = static_cast<uint32_t>(streams.positions.size());
             const uint32_t triangleOffset = static_cast<uint32_t>(streams.meshletTriangles.size());
-            streams.meshletVertexIndices.insert(streams.meshletVertexIndices.end(), localVertices.begin(),
-                                                localVertices.end());
+            for (uint32_t vertex : localVertices)
+            {
+                const glm::vec3& position = mesh.positions[vertex];
+                streams.positions.emplace_back(position.x, position.y, position.z, 1.0F);
+                streams.colors.push_back(vertex < mesh.colors.size() ? mesh.colors[vertex] : glm::vec4(1.0F));
+                streams.uv0.push_back(vertex < mesh.uv0.size() ? mesh.uv0[vertex] : glm::vec2(0.0F));
+            }
             for (const std::array<uint8_t, 3>& triangle : localTriangles)
             {
                 streams.meshletTriangles.push_back(static_cast<uint32_t>(triangle[0]) |
@@ -84,17 +86,15 @@ MeshStreams PreprocessMeshes(const std::vector<MeshAsset>& meshes)
                                                    (static_cast<uint32_t>(triangle[2]) << 16));
             }
 
-            std::vector<uint32_t> meshLocalIndices;
-            meshLocalIndices.reserve(localVertices.size());
-            for (uint32_t vertex : localVertices) meshLocalIndices.push_back(vertex - meshVertexBase);
-            const glm::vec3 center = BoundsCenter(mesh.positions, meshLocalIndices);
+            const glm::vec3 center = BoundsCenter(mesh.positions, localVertices);
             float radius = 0.0F;
-            for (uint32_t vertex : meshLocalIndices)
+            for (uint32_t vertex : localVertices)
             {
                 radius = std::max(radius, glm::length(mesh.positions[vertex] - center));
             }
 
             MeshletGpuRecord record{};
+            // `range.x` is the first vertex of this meshlet in the shared attribute streams.
             record.range = glm::uvec4(vertexOffset, triangleOffset, static_cast<uint32_t>(localVertices.size()),
                                       static_cast<uint32_t>(localTriangles.size()));
             record.info = glm::uvec4(meshIndex, mesh.materialId, RERBR_MESHLET_FLAG_DOUBLE_SIDED, 0u);
@@ -111,13 +111,13 @@ MeshStreams PreprocessMeshes(const std::vector<MeshAsset>& meshes)
 
         for (size_t triangle = 0; triangle < mesh.indices.size() / 3; ++triangle)
         {
-            const uint32_t global[3] = {
-                meshVertexBase + mesh.indices[triangle * 3 + 0],
-                meshVertexBase + mesh.indices[triangle * 3 + 1],
-                meshVertexBase + mesh.indices[triangle * 3 + 2],
+            const uint32_t corner[3] = {
+                mesh.indices[triangle * 3 + 0],
+                mesh.indices[triangle * 3 + 1],
+                mesh.indices[triangle * 3 + 2],
             };
             uint32_t newVertices = 0;
-            for (uint32_t vertex : global)
+            for (uint32_t vertex : corner)
             {
                 if (localIndexByVertex.find(vertex) == localIndexByVertex.end()) ++newVertices;
             }
@@ -129,12 +129,12 @@ MeshStreams PreprocessMeshes(const std::vector<MeshAsset>& meshes)
             }
 
             std::array<uint8_t, 3> packed{};
-            for (uint32_t corner = 0; corner < 3; ++corner)
+            for (uint32_t c = 0; c < 3; ++c)
             {
-                const uint32_t vertex = global[corner];
+                const uint32_t vertex = corner[c];
                 auto inserted = localIndexByVertex.emplace(vertex, static_cast<uint8_t>(localVertices.size()));
                 if (inserted.second) localVertices.push_back(vertex);
-                packed[corner] = inserted.first->second;
+                packed[c] = inserted.first->second;
             }
             localTriangles.push_back(packed);
         }

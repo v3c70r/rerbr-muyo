@@ -1,6 +1,8 @@
 // ReRBR opaque visibility resolve. The geometry pass stops at IDs; this compute
-// pass reconstructs the triangle, reads its material id and writes a diagnostic
-// colour so the scene is visually renderable before the full PBR resolve lands.
+// pass reconstructs the triangle's vertex attributes, samples the draw's
+// texture through the material table, applies the stage's alpha test, and
+// lights the surface by the sky light baked into the vertex colour plus a
+// simple sun term along the face normal.
 
 #include "shared/RenderGraph/Meshlets.h"
 
@@ -19,21 +21,24 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     RWTexture2D<float4> color = RWTexture2D<float4>.Handle(push.color);
 
     const uint meshletId = visibilityMeshlet[pixel];
+    const uint topology = visibilityTriangle[pixel];
     if (meshletId == RERBR_VISIBILITY_BACKGROUND)
     {
         color[pixel] = float4(0.015, 0.02, 0.035, 1.0);
         return;
     }
 
-    const uint topology = visibilityTriangle[pixel];
     const uint instanceIndex = topology & RERBR_INSTANCE_ID_MASK;
     const uint triangleId = topology >> RERBR_TRIANGLE_ID_SHIFT;
 
     StructuredBuffer<MeshletGpuRecord> meshlets = StructuredBuffer<MeshletGpuRecord>.Handle(push.meshlets);
-    StructuredBuffer<uint> meshletVertexIndices = StructuredBuffer<uint>.Handle(push.meshletVertexIndices);
     StructuredBuffer<uint> meshletTriangles = StructuredBuffer<uint>.Handle(push.meshletTriangles);
     StructuredBuffer<float4> positions = StructuredBuffer<float4>.Handle(push.positions);
+    StructuredBuffer<float4> colors = StructuredBuffer<float4>.Handle(push.colors);
+    StructuredBuffer<float2> uv0 = StructuredBuffer<float2>.Handle(push.uv0);
     StructuredBuffer<MeshletInstance> instances = StructuredBuffer<MeshletInstance>.Handle(push.instances);
+    StructuredBuffer<OpaqueMaterial> materials = StructuredBuffer<OpaqueMaterial>.Handle(push.materials);
+    StructuredBuffer<uint> textureTable = StructuredBuffer<uint>.Handle(push.textureTable);
 
     const MeshletGpuRecord meshlet = meshlets[meshletId];
     if (triangleId >= meshlet.range.w)
@@ -46,36 +51,65 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     const uint local0 = packed & 0xFFu;
     const uint local1 = (packed >> 8) & 0xFFu;
     const uint local2 = (packed >> 16) & 0xFFu;
-    const float4 localPosition0 = positions[meshletVertexIndices[meshlet.range.x + local0]];
-    const float4 localPosition1 = positions[meshletVertexIndices[meshlet.range.x + local1]];
-    const float4 localPosition2 = positions[meshletVertexIndices[meshlet.range.x + local2]];
-    const float4 worldPosition0 = mul(instances[instanceIndex].world, localPosition0);
-    const float4 worldPosition1 = mul(instances[instanceIndex].world, localPosition1);
-    const float4 worldPosition2 = mul(instances[instanceIndex].world, localPosition2);
+    const MeshletInstance instance = instances[instanceIndex];
 
-    const float3 normal = normalize(cross(worldPosition1.xyz - worldPosition0.xyz,
-                                          worldPosition2.xyz - worldPosition0.xyz));
+    // The resolve has no varyings, so the pixel's barycentrics come from the
+    // clip positions of the triangle's three vertices, projected again here.
+    const float4 clip0 = mul(push.viewProj, mul(instance.world, positions[meshlet.range.x + local0]));
+    const float4 clip1 = mul(push.viewProj, mul(instance.world, positions[meshlet.range.x + local1]));
+    const float4 clip2 = mul(push.viewProj, mul(instance.world, positions[meshlet.range.x + local2]));
+    const float2 screen0 = clip0.xy / clip0.w;
+    const float2 screen1 = clip1.xy / clip1.w;
+    const float2 screen2 = clip2.xy / clip2.w;
+    // The exported view-projection carries Vulkan's clip-y flip, so NDC +y is
+    // the top of the image: map the pixel centre accordingly.
+    const float2 point = float2((float(pixel.x) + 0.5) / float(push.width) * 2.0 - 1.0,
+                                1.0 - (float(pixel.y) + 0.5) / float(push.height) * 2.0);
+    const float area = (screen1.x - screen0.x) * (screen2.y - screen0.y) -
+                      (screen2.x - screen0.x) * (screen1.y - screen0.y);
+    float3 barycentric = float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+    if (abs(area) > 1e-9)
+    {
+        const float w0 = ((screen1.x - point.x) * (screen2.y - point.y) -
+                          (screen2.x - point.x) * (screen1.y - point.y)) / area;
+        const float w1 = ((screen2.x - point.x) * (screen0.y - point.y) -
+                          (screen0.x - point.x) * (screen2.y - point.y)) / area;
+        barycentric = float3(w0, w1, 1.0 - w0 - w1);
+    }
+
+    const float4 vertexColor = colors[meshlet.range.x + local0] * barycentric.x +
+                               colors[meshlet.range.x + local1] * barycentric.y +
+                               colors[meshlet.range.x + local2] * barycentric.z;
+    const float2 uv = uv0[meshlet.range.x + local0] * barycentric.x +
+                      uv0[meshlet.range.x + local1] * barycentric.y +
+                      uv0[meshlet.range.x + local2] * barycentric.z;
+
+    const OpaqueMaterial material = materials[meshlet.info.y];
+    float3 albedoRgb = vertexColor.rgb;
+    float testAlpha = vertexColor.a;
+    if (material.texture0 != RERBR_NO_TEXTURE)
+    {
+        const uint textureIndex = textureTable[material.texture0];
+        // A compute shader has no derivatives: sample mip 0 explicitly (this slice uploads one level).
+        const float4 texel = Sampler2D.Handle(uint2(textureIndex, push.sampler)).SampleLevel(uv, 0.0);
+        albedoRgb *= texel.rgb;
+        // The stage's alpha test reads the texture's alpha only: opaque ground
+        // vertices carry D3DCOLOR alpha 0, which the game's opaque shaders ignore.
+        testAlpha = texel.a;
+    }
+    if (material.alphaRef != RERBR_NO_TEXTURE && testAlpha * 255.0 <= float(material.alphaRef))
+    {
+        // Texels at or below the reference are dropped, as the stage's object items are.
+        color[pixel] = float4(0.015, 0.02, 0.035, 1.0);
+        return;
+    }
+
+    const float3 normal = normalize(cross(mul(instance.world, positions[meshlet.range.x + local1]).xyz -
+                                              mul(instance.world, positions[meshlet.range.x + local0]).xyz,
+                                          mul(instance.world, positions[meshlet.range.x + local2]).xyz -
+                                              mul(instance.world, positions[meshlet.range.x + local0]).xyz));
     const float3 lightDirection = normalize(float3(0.42, 0.38, 0.82));
-    const float lighting = 0.28 + 0.72 * abs(dot(normal, lightDirection));
+    const float lighting = 0.6 + 0.4 * abs(dot(normal, lightDirection));
 
-    float3 baseColor;
-    const uint materialId = meshlet.info.y;
-    if (materialId == 0)
-    {
-        baseColor = float3(0.20, 0.34, 0.24);
-    }
-    else if (materialId == 1)
-    {
-        baseColor = float3(0.32, 0.56, 0.94);
-    }
-    else if (materialId == 2)
-    {
-        baseColor = float3(0.94, 0.42, 0.18);
-    }
-    else
-    {
-        baseColor = float3(0.72, 0.42, 0.86);
-    }
-
-    color[pixel] = float4(baseColor * lighting, 1.0);
+    color[pixel] = float4(albedoRgb * lighting, 1.0);
 }

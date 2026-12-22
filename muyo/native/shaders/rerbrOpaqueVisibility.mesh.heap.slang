@@ -30,7 +30,6 @@ void main(uint3 groupThreadId : SV_GroupThreadID, uint drawIndex : SV_DrawIndex,
     StructuredBuffer<MeshletDrawData> drawData = StructuredBuffer<MeshletDrawData>.Handle(push.drawData);
     StructuredBuffer<MeshletInstance> instances = StructuredBuffer<MeshletInstance>.Handle(push.instances);
     StructuredBuffer<MeshletGpuRecord> meshlets = StructuredBuffer<MeshletGpuRecord>.Handle(push.meshlets);
-    StructuredBuffer<uint> meshletVertexIndices = StructuredBuffer<uint>.Handle(push.meshletVertexIndices);
     StructuredBuffer<uint> meshletTriangles = StructuredBuffer<uint>.Handle(push.meshletTriangles);
     StructuredBuffer<float4> positions = StructuredBuffer<float4>.Handle(push.positions);
 
@@ -42,8 +41,7 @@ void main(uint3 groupThreadId : SV_GroupThreadID, uint drawIndex : SV_DrawIndex,
 
     for (uint vertex = groupThreadId.x; vertex < meshlet.range.z; vertex += RERBR_MESHLET_WORKGROUP_SIZE)
     {
-        const uint globalVertex = meshletVertexIndices[meshlet.range.x + vertex];
-        const float4 localPosition = positions[globalVertex];
+        const float4 localPosition = positions[meshlet.range.x + vertex];
         const float4 worldPosition = mul(instance.world, float4(localPosition.xyz, 1.0));
         VisibilityVertexOut output;
         output.position = mul(push.viewProj, worldPosition);

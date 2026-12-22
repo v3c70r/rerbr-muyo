@@ -23,11 +23,24 @@ replays.
   writes a diagnostic colour image. On the RTX 3060 the 3-mesh/8-node/7-candidate test draws 6 candidates across
   three frames, uploads `[200,210,220,230]` after a pivot change and `[220,230]` after an arm change, and its GPU
   instance readback matches all CPU worlds; validation stays clean.
-- Finding: Muyo `39b83a9`'s `QueueType::COPY` segment triggers a descriptor-heap read-barrier validation error on the
-  NVIDIA transfer queue. The shaderless sparse copy node currently runs on the graphics queue; revisit the Muyo path.
-- Not yet implemented: the Rust RBR stage/car adapter and meshlet builder, the C ABI bridge, real textured/PBR opaque
-  material resolve, Hi-Z/cone culling, backend selection in the viewer and wgpu A/B parity. The wgpu backend remains
-  the shipping one.
+- **Real stage rendered (same day).** `muyo-export` (`crates/rbr-render`) loads a stage through
+  `rbr_render::stage` (the wgpu renderer's own load path), splits each draw into a flat position/colour/uv mesh,
+  decodes all DDS layouts to RGBA8 (`rbr_image`) and writes a versioned `.rerbrscene` package with the start
+  camera's Vulkan-clip view-projection (y-flip applied) plus the flipped projection for recomposing other cameras.
+  track-10_O: 852 opaque draws, 14 materials, 13 textures, 316k triangles -> 15 505 meshlets; on the RTX 3060 the
+  start view draws 10 621 meshlets (a 3 km road runs down the frustum, so most stays in front), lights 599 905 of
+  921 600 pixels, and the image shows the start gantry, pines, guardrails, road and spectators; a camera 25 m
+  along the heading re-renders with changed output and no sparse upload. Both test paths exit cleanly with
+  validation on.
+- Findings: `glm::vecN(reader.F32(), ...)` reverses a sequential read under MSVC (right-to-left argument
+  evaluation) — the package reader swapped every vertex's x/z and the eye/forward's x/z until scalars were read
+  into locals; and the stage's alpha test must read the texture alpha only (opaque ground vertices carry
+  D3DCOLOR alpha 0, which the game's opaque shaders ignore) — multiplying the vertex alpha in discarded every
+  opaque pixel. Also: Muyo `39b83a9`'s `QueueType::COPY` segment triggers a descriptor-heap read-barrier
+  validation error on the NVIDIA transfer queue, so the shaderless sparse copy node runs on the graphics queue.
+- Not yet implemented: the C ABI bridge, real textured/PBR opaque material resolve (mips, sRGB, the game's
+  material model), sky/blended layers, Hi-Z/cone culling, backend selection in the viewer and wgpu A/B parity.
+  The wgpu backend remains the shipping one.
 
 ## Starting point
 

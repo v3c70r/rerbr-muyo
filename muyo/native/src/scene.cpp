@@ -7,6 +7,12 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 
+#include "DescriptorHeapService.h"
+#include "texture.h"
+#include "VkGraphResourceAllocator.h"
+#include "VkMemoryAllocator.h"
+#include "VkRenderDevice.h"
+
 using namespace Muyo::RenderGraph;
 
 namespace
@@ -119,7 +125,6 @@ void RenderScene::Build(const SceneDescription& description, IGraphResourceAlloc
     nodeById_.clear();
     meshById_.clear();
     positionsBuffer.reset();
-    meshletVertexIndicesBuffer.reset();
     meshletTrianglesBuffer.reset();
     meshletsBuffer.reset();
     instancesBuffer.reset();
@@ -206,8 +211,9 @@ void RenderScene::Build(const SceneDescription& description, IGraphResourceAlloc
     for (const RenderNode& node : nodes_) instances.push_back(MeshletInstance{node.world});
 
     positionsBuffer = UploadStorage(allocator, streams.positions, "rerbr scene positions");
-    meshletVertexIndicesBuffer =
-        UploadStorage(allocator, streams.meshletVertexIndices, "rerbr scene meshlet vertex indices");
+    // The attribute streams are parallel to the positions (white, uv 0 where a mesh has none).
+    colorsBuffer = UploadStorage(allocator, streams.colors, "rerbr scene colours");
+    uv0Buffer = UploadStorage(allocator, streams.uv0, "rerbr scene uvs");
     meshletTrianglesBuffer =
         UploadStorage(allocator, streams.meshletTriangles, "rerbr scene meshlet triangles");
     meshletsBuffer = UploadStorage(allocator, streams.meshlets, "rerbr scene meshlets");
@@ -218,7 +224,104 @@ void RenderScene::Build(const SceneDescription& description, IGraphResourceAlloc
     stagingBuffer = allocator.CreateBuffer(stagingBytes,
                                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                           GraphMemoryUsage::GpuOnly, "rerbr scene instance staging");
+                                           GraphMemoryUsage::GpuOnly, "rerbr scene instance staging",
+                                           GraphBufferPool::Default);
+
+    // Every meshlet's material id indexes this table. A procedural scene gets a debug palette; a
+    // stage package replaces it (`BuildFromPackage`).
+    uint32_t materialCount = 0;
+    for (const MeshAssetInfo& mesh : meshes_) materialCount = std::max(materialCount, mesh.materialId + 1);
+    materialCount = std::max(materialCount, 1u);
+    std::vector<OpaqueMaterial> materials(materialCount);
+    for (uint32_t index = 0; index < materialCount; ++index)
+    {
+        materials[index].texture0 = RERBR_NO_TEXTURE;
+        materials[index].texture1 = RERBR_NO_TEXTURE;
+        materials[index].alphaRef = RERBR_NO_TEXTURE;
+        materials[index].flags = 0;
+    }
+    materialsBuffer = UploadStorage(allocator, materials, "rerbr scene materials");
+    std::vector<uint32_t> emptyTable(1, RERBR_NO_TEXTURE);
+    textureTableBuffer = UploadStorage(allocator, emptyTable, "rerbr scene texture table");
+}
+
+RenderScene::RenderScene() = default;
+
+// Defined here, where `SceneTexture` is complete for the vector's destructor.
+RenderScene::~RenderScene() = default;
+
+void RenderScene::BuildFromPackage(const StagePackage& package, Muyo::VkRenderDevice& device,
+                                   Muyo::VkMemoryAllocator& memoryAllocator, Muyo::VkGraphResourceAllocator& allocator,
+                                   Muyo::DescriptorHeapService& heap)
+{
+    textures_.clear();
+    materialsBuffer.reset();
+    textureTableBuffer.reset();
+    colorsBuffer.reset();
+    uv0Buffer.reset();
+
+    SceneDescription description;
+    description.meshes = package.meshes;
+    description.nodes.reserve(package.meshes.size());
+    for (uint32_t index = 0; index < package.meshes.size(); ++index)
+    {
+        // Every exported draw is a root node at the identity transform.
+        description.nodes.push_back(NodeDesc{index + 1, std::nullopt, package.meshes[index].id, glm::mat4(1.0F)});
+    }
+    Build(description, allocator);
+
+    const auto upload = [&](const auto& values, const char* name) -> std::unique_ptr<IGraphBuffer>
+    {
+        const size_t bytes = values.size() * sizeof(values[0]);
+        auto buffer = allocator.CreateBuffer(
+            bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            GraphMemoryUsage::GpuOnly, name, GraphBufferPool::Default);
+        buffer->SetData(values.data(), bytes);
+        return buffer;
+    };
+    std::vector<OpaqueMaterial> materials;
+    materials.reserve(package.materials.size());
+    for (const ExportedMaterial& source : package.materials)
+    {
+        OpaqueMaterial material{};
+        material.texture0 = source.texture0;
+        material.texture1 = source.texture1;
+        material.alphaRef = source.alphaRef;
+        material.flags = (source.blend ? RERBR_MATERIAL_BLEND : 0u) | (source.cullBack ? RERBR_MATERIAL_CULL_BACK : 0u);
+        materials.push_back(material);
+    }
+    materialsBuffer = upload(materials, "rerbr scene materials");
+
+    std::vector<uint32_t> textureTable(package.textures.size(), RERBR_NO_TEXTURE);
+    for (uint32_t index = 0; index < package.textures.size(); ++index)
+    {
+        const ExportedTexture& source = package.textures[index];
+        auto texture = std::make_unique<SceneTexture>(device, memoryAllocator, source.width, source.height,
+                                                      source.rgba.data(), "rerbr stage texture");
+        // A static sampled-image slot; the graph never barriers these read-only images.
+        const Muyo::DescriptorSlot slot =
+            heap.AcquireImage(texture->GetImageViewCreateInfo(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, /*bRing=*/false);
+        textureTable[index] = slot.index;
+        textures_.push_back(std::move(texture));
+    }
+    textureTableBuffer = upload(textureTable, "rerbr scene texture table");
+
+    VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    samplerInfo.magFilter = VK_FILTER_LINEAR;
+    samplerInfo.minFilter = VK_FILTER_LINEAR;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.maxLod = 0.0F;
+    samplerIndex = heap.AcquireSampler(samplerInfo).index;
+
+    startViewProjection_ = package.viewProjection;
+    startEye_ = package.eye;
+    width_ = package.width;
+    height_ = package.height;
 }
 
 void RenderScene::MarkSubtreeDirty(uint32_t slot)

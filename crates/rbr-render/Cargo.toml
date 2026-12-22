@@ -13,6 +13,10 @@ path = "src/bin/viewer/main.rs"
 name = "texture-pack"
 path = "src/bin/texture-pack.rs"
 
+[[bin]]
+name = "muyo-export"
+path = "src/bin/muyo-export.rs"
+
 [lib]
 name = "rbr_render"
 path = "src/lib.rs"

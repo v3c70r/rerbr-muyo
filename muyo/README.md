@@ -14,32 +14,47 @@ The first renderable, GPU-driven opaque scene is implemented in `muyo/native`:
   preprocessed mesh streams and persistent GPU buffers for positions, meshlet streams, meshlet records, node
   instances and candidates. The buffers stay GPU-resident across frames; a per-frame graph only reuses them.
 - **All meshes preprocessed up front.** `PreprocessMeshes` deterministically splits every input mesh into
-  fixed-profile 64v/126t meshlets (greedy in triangle order). It flattens the shared position stream, meshlet vertex
-  indices, packed local triangles and bounds, and validates every index. The demo preprocesses 3 meshes: a
-  128-triangle backdrop grid becomes 2 meshlets, a cube 1 and a pyramid 1.
+  fixed-profile 64v/126t meshlets (greedy in triangle order), flattening the shared position, colour and uv streams
+  (attributes are appended in each meshlet's own vertex order, so the shader reads them straight through
+  `range.x + i`). Every input index is validated and every input triangle lands in exactly one meshlet.
 - **Graph dirty + sparse uploads.** `SetNodeLocal` dirties a node and walks its child lists to mark the full
   descendant subtree. `FlushDirty` recomputes only those world transforms in parent-before-child order, writes only
-  those `MeshletInstance` records to a persistent staging buffer, and supplies ranges for a graph COPY node that
+  those `MeshletInstance` records to a persistent staging buffer, and supplies ranges for a graph copy node that
   copies just those slices into the resident instance buffer. No unrelated node data is touched.
 - **GPU-driven geometry.** Compute culling writes `VkDrawMeshTasksIndirectCommandEXT` commands, a count and draw
   data; `vkCmdDrawMeshTasksIndirectCountEXT` runs mesh shaders that write two `R32_UINT` visibility IDs and D32
   reversed-Z depth. No CPU per-object draw list reaches the GPU.
-- **Diagnostic resolve.** A compute pass reads the visibility buffer, reconstructs the winning triangle and instance,
-  and writes an RGBA32F colour image using debug material colours, simple face lighting and a visible background.
-  This is a renderability/debug pass, not the final opaque material resolve.
+- **Visibility resolve with textures.** A compute pass reads the visibility buffer, reconstructs the winning
+  triangle's barycentrics by re-projecting its three vertices, interpolates vertex colour and uv0, samples the
+  draw's texture through a static descriptor-heap image slot plus a shared sampler
+  (`SampleLevel`, mip 0), applies the stage's alpha test against the texture alpha only (the game's opaque shaders
+  ignore the ground vertices' D3DCOLOR alpha, which is 0), and lights by a simple sun term along the face normal.
 
-The test scene has 8 nodes and 7 node-meshlet candidates (a backdrop, cube, pyramid, two-level pivot/arm/cube
-hierarchy and an off-screen node). Each run renders three frames at 256x256: initial, pivot rotated 22 degrees, then
-arm rotated -28 degrees. It asserts the sparse upload sets, GPU world matrices against the CPU scene, the culled node,
-and changing colour output.
+### Real stage: track-10_O
 
-On Windows with an NVIDIA GeForce RTX 3060 (driver 621.14), Vulkan validation enabled and Muyo `39b83a9`, the run
-passes:
+`muyo-export` (a Rust binary in `crates/rbr-render`) loads a real stage through the same code the wgpu renderer
+uses (`rbr_render::stage::load` + `load_textures`), splits every exported draw into its own mesh with a flat
+position/colour/uv vertex stream, decodes every DDS layout to RGBA8 (`rbr_image`), and writes a self-describing
+`.rerbrscene` package with the start camera's view-projection already resolved for Vulkan's clip space (stage space
+is y-up; Vulkan's clip y points down, so the exporter applies the flip and also stores the flipped projection so
+the backend can recompose any camera as `projection * view`).
 
-- 6 of 7 candidates are drawn (the off-screen node is rejected);
-- pivot rotation uploads exactly `[200, 210, 220, 230]` (its whole descendant subtree);
-- arm rotation uploads exactly `[220, 230]` (the arm and its child, not its parent or siblings);
-- all three GPU instance-buffer readbacks match the scene's CPU world matrices.
+track-10_O exports 852 opaque draws (154 far/conditional draws skipped), 14 materials and 13 textures (0 missing),
+316k triangles; the native side preprocesses them into 15 505 meshlets. Rendered on the RTX 3060 with validation
+enabled: 10 621 of 15 505 meshlets pass culling in the start view (the stage is a 3 km road running down the
+frustum, so most of it legitimately stays in front), the resolve lights 599 905 of 921 600 pixels and the image
+shows the start gantry, pine trees, guardrails, the road and spectators; a second camera 25 m along the heading
+re-renders with changed output and no sparse upload. Both paths exit cleanly.
+
+Two cross-language bugs this surfaced, both worth remembering for the bridge:
+
+- **`glm::vecN(reader.F32(), ...)` reverses a sequential read** under MSVC (arguments evaluate right to left), so
+  the reader of the package swapped every vertex's x/z and the eye/forward's x/z. Read scalars into locals first.
+- **Alpha test reads the texture alpha only.** RBR's opaque ground vertices carry D3DCOLOR alpha 0; multiplying
+  the vertex colour into the tested alpha discarded every opaque pixel.
+
+The visual look is not final: textures sample without mip chains or sRGB handling, the lighting is a placeholder
+sun term, the sky is the clear colour, and blended draws are skipped. Those are the next slices.
 
 ## Build and run
 
@@ -48,26 +63,37 @@ generator, GLM headers, and a Muyo checkout at `39b83a9` with its submodules (`S
 initialized. The Muyo and GLM locations default to the sibling `../muyo-renderer` checkout; override them with
 `-DRERBR_MUYO_SOURCE_DIR=...` and `-DRERBR_GLM_INCLUDE_DIR=...`.
 
+Build the exporter first (needs `RBR_DATA` at export time only):
+
+```sh
+cargo build --release -p rbr-render --bin muyo-export
+RBR_DATA=<install> target/release/muyo-export track-10_O --out stage.rerbrscene --width 1280 --height 720
+```
+
 On Windows:
 
 ```powershell
 cmake -S muyo/native -B build/muyo-native -A x64 `
   -DFETCHCONTENT_SOURCE_DIR_VMA=C:/Users/mcvec/Projects/muyo-renderer/build-Release/_deps/vma-src
 cmake --build build/muyo-native --config Release --target rerbr-muyo-spike --parallel 1
-build/muyo-native/bin/rerbr-muyo-spike.exe --out build/muyo-native/render.ppm
+build/muyo-native/bin/rerbr-muyo-spike.exe --stage stage.rerbrscene --out build/stage.ppm
+build/muyo-native/bin/rerbr-muyo-spike.exe --out build/render.ppm   # the procedural three-frame test
 ```
 
-`-DFETCHCONTENT_SOURCE_DIR_VMA` is optional when CMake can fetch Muyo's pinned VMA revision. The executable writes
-`<stem>-frame0.ppm`, `<stem>-frame1.ppm` and `<stem>-frame2.ppm` beside the requested output. It returns non-zero with
-a named message when the device lacks `VK_EXT_descriptor_heap`, `VK_KHR_shader_untyped_pointers`,
-`VK_EXT_mesh_shader`, or the 64v/126t mesh-shader limits.
+`-DFETCHCONTENT_SOURCE_DIR_VMA` is optional when CMake can fetch Muyo's pinned VMA revision. The stage run writes
+`<stem>-frame0.ppm` (the start view) and `<stem>-frame1.ppm` (25 m along the heading); the procedural run writes
+three frames. Both return non-zero with a named message when the device lacks `VK_EXT_descriptor_heap`,
+`VK_KHR_shader_untyped_pointers`, `VK_EXT_mesh_shader`, or the 64v/126t mesh-shader limits.
 
 ## Known limits of this slice
 
-- Mesh inputs are still the procedural test scene; the Rust RBR stage/car adapter and C ABI bridge are next.
+- The visual look is a first pass: textures sample at mip 0 without sRGB handling, the lighting is a placeholder
+  sun term, the sky is the clear colour, blended draws and the sky layer are skipped, and spectators/trees come
+  through their alpha test but without the game's material model.
+- The procedural dirty-graph test still runs (`--out` without `--stage`) and passes: pivot rotation uploads exactly
+  `[200, 210, 220, 230]`, arm rotation `[220, 230]`, and the GPU instance readbacks match the CPU worlds.
 - The meshlet builder is a simple greedy serializer. It marks generated meshlets double-sided and does not yet
   compute normal cones or Hi-Z data.
-- The debug resolve uses per-material colours and face lighting; it does not read real textures/lighting yet.
 - On this RTX 3060 + Muyo `39b83a9` combination, putting the sparse COPY on Muyo's `QueueType::COPY` transfer queue
   hit a validation error in the graph's descriptor-heap barrier; this slice keeps that shaderless copy node on the
   graphics queue (the graph still orders it before culling). Revisit when Muyo's NVIDIA transfer-queue path is fixed.
