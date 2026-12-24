@@ -80,18 +80,50 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float4 vertexColor = colors[meshlet.range.x + local0] * barycentric.x +
                                colors[meshlet.range.x + local1] * barycentric.y +
                                colors[meshlet.range.x + local2] * barycentric.z;
-    const float2 uv = uv0[meshlet.range.x + local0] * barycentric.x +
-                      uv0[meshlet.range.x + local1] * barycentric.y +
-                      uv0[meshlet.range.x + local2] * barycentric.z;
+    const float2 cornerUv0 = uv0[meshlet.range.x + local0];
+    const float2 cornerUv1 = uv0[meshlet.range.x + local1];
+    const float2 cornerUv2 = uv0[meshlet.range.x + local2];
+    const float2 uv = cornerUv0 * barycentric.x + cornerUv1 * barycentric.y + cornerUv2 * barycentric.z;
 
     const OpaqueMaterial material = materials[meshlet.info.y];
     float3 albedoRgb = vertexColor.rgb;
     float testAlpha = vertexColor.a;
     if (material.texture0 != RERBR_NO_TEXTURE)
     {
-        const uint textureIndex = textureTable[material.texture0];
-        // A compute shader has no derivatives: sample mip 0 explicitly (this slice uploads one level).
-        const float4 texel = Sampler2D.Handle(uint2(textureIndex, push.sampler)).SampleLevel(uv, 0.0);
+        // The table entry packs the heap slot, log2 of the larger texture
+        // dimension (for the analytic LOD below) and the mip count.
+        const uint32_t packed = textureTable[material.texture0];
+        const uint32_t textureIndex = packed & 0xFFFF;
+        const uint32_t texLog2 = (packed >> 16) & 0xFF;
+        const uint32_t mipCount = (packed >> 24) & 0xFF;
+
+        // Analytic LOD: a compute shader has no derivatives, so derive the UV
+        // gradient from the screen-space triangle (an affine UV map: solve the
+        // 2x2 edge system, then scale to texels per pixel).
+        float lod = 0.0;
+        const float2 e1 = screen1 - screen0;
+        const float2 e2 = screen2 - screen0;
+        const float2 uvE1 = cornerUv1 - cornerUv0;
+        const float2 uvE2 = cornerUv2 - cornerUv0;
+        const float det = e1.x * e2.y - e2.x * e1.y;
+        if (mipCount > 1 && abs(det) > 1e-12)
+        {
+            const float2 duvPerPixelX =
+                (uvE1 * (e2.y / det) - uvE2 * (e1.y / det)) / (0.5 * float(push.width));
+            const float2 duvPerPixelY =
+                (uvE2 * (e1.x / det) - uvE1 * (e2.x / det)) / (0.5 * float(push.height));
+            const float texelDensityX = length(duvPerPixelX) * exp2(float(texLog2));
+            const float texelDensityY = length(duvPerPixelY) * exp2(float(texLog2));
+            lod = clamp(log2(max(max(texelDensityX, texelDensityY), 1.0)), 0.0, float(mipCount - 1));
+        }
+
+        // Trilinear: blend the two adjacent levels at the fractional LOD.
+        const float lodFloor = floor(lod);
+        const float lodFraction = lod - lodFloor;
+        const float4 texelLow = Sampler2D.Handle(uint2(textureIndex, push.sampler)).SampleLevel(uv, lodFloor);
+        const float4 texelHigh = Sampler2D.Handle(uint2(textureIndex, push.sampler))
+                                     .SampleLevel(uv, min(lodFloor + 1.0, float(mipCount - 1)));
+        const float4 texel = lerp(texelLow, texelHigh, lodFraction);
         albedoRgb *= texel.rgb;
         // The stage's alpha test reads the texture's alpha only: opaque ground
         // vertices carry D3DCOLOR alpha 0, which the game's opaque shaders ignore.

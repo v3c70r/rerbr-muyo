@@ -316,7 +316,14 @@ void RenderScene::BuildFromPackage(const StagePackage& package, Muyo::VkRenderDe
         const Muyo::DescriptorSlot slot =
             heap.AcquireImage(texture->GetImageViewCreateInfo(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                               VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, /*bRing=*/false);
-        textureTable[index] = slot.index;
+        // Pack the slot, log2 of the larger dimension (for the resolve's
+        // analytic LOD) and the mip count into the table entry: the shader's
+        // SampleLevel needs an explicit LOD, and it derives that LOD from
+        // these two numbers.
+        const uint32_t texLog2 =
+            static_cast<uint32_t>(std::floor(std::log2(static_cast<double>(std::max(source.width, source.height)))));
+        const uint32_t mipCount = texLog2 + 1;
+        textureTable[index] = slot.index | (texLog2 << 16) | (mipCount << 24);
         textures_.push_back(std::move(texture));
     }
     textureTableBuffer = upload(textureTable, "rerbr scene texture table");
@@ -324,11 +331,13 @@ void RenderScene::BuildFromPackage(const StagePackage& package, Muyo::VkRenderDe
     VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     samplerInfo.magFilter = VK_FILTER_LINEAR;
     samplerInfo.minFilter = VK_FILTER_LINEAR;
-    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    // Trilinear: the resolve samples an explicit fractional LOD and the
+    // sampler blends the two adjacent levels.
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    samplerInfo.maxLod = 0.0F;
+    samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
     samplerIndex = heap.AcquireSampler(samplerInfo).index;
 
     startViewProjection_ = package.viewProjection;
