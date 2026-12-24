@@ -39,12 +39,18 @@ position/colour/uv vertex stream, decodes every DDS layout to RGBA8 (`rbr_image`
 is y-up; Vulkan's clip y points down, so the exporter applies the flip and also stores the flipped projection so
 the backend can recompose any camera as `projection * view`).
 
-track-10_O exports 852 opaque draws (154 far/conditional draws skipped), 14 materials and 13 textures (0 missing),
-316k triangles; the native side preprocesses them into 15 505 meshlets. Rendered on the RTX 3060 with validation
-enabled: 10 621 of 15 505 meshlets pass culling in the start view (the stage is a 3 km road running down the
-frustum, so most of it legitimately stays in front), the resolve lights 599 905 of 921 600 pixels and the image
+track-10_O exports 1021 opaque draws (everything: sky layer, near and far LOD lists), 29 materials and 24 textures
+(0 missing), 321k triangles; the native side preprocesses them into 15 831 meshlets. Rendered on the RTX 3060 with
+validation enabled: the GPU cull applies the game's per-block LOD gates per meshlet (near shows below 600 m, far
+above 550 m, always draws; sky faces exempt — they sit far outside every gate) and splits the visible mesh tasks
+into two indirect streams, opaque and sky, consumed by two mesh nodes. The resolve skips the sun term for sky
+materials (their light is baked into the vertex colours) and exempts them from the alpha test (the panorama
+strips' alpha is not an object cutout). At the start position: 5985 opaque + 58 sky mesh tasks draw; the image
 shows the start gantry, pine trees, guardrails, the road and spectators; a second camera 25 m along the heading
 re-renders with changed output and no sparse upload. Both paths exit cleanly.
+
+The sky strips are fully occluded by the forest in this view (correct depth behaviour); the wgpu renderer's
+procedurally based sky fills the region above the treeline and is the next visual slice for the Muyo backend.
 
 **Nsight Graphics validation (2026.4.0).** `--present` renders the frames into a window (Win32 surface +
 swapchain, colour blit to the acquired image, FIFO), which gives Nsight the frame boundary the offscreen mode

@@ -27,20 +27,26 @@ replays.
   `rbr_render::stage` (the wgpu renderer's own load path), splits each draw into a flat position/colour/uv mesh,
   decodes all DDS layouts to RGBA8 (`rbr_image`) and writes a versioned `.rerbrscene` package with the start
   camera's Vulkan-clip view-projection (y-flip applied) plus the flipped projection for recomposing other cameras.
-  track-10_O: 852 opaque draws, 14 materials, 13 textures, 316k triangles -> 15 505 meshlets; on the RTX 3060 the
-  start view draws 10 621 meshlets (a 3 km road runs down the frustum, so most stays in front), lights 599 905 of
-  921 600 pixels, and the image shows the start gantry, pines, guardrails, road and spectators; a camera 25 m
-  along the heading re-renders with changed output and no sparse upload. Both test paths exit cleanly with
-  validation on.
+  track-10_O: 1021 draws (sky layer + near/far LOD lists), 29 materials, 24 textures, 321k triangles -> 15 831
+  meshlets. The GPU cull applies the game's per-block LOD gates per meshlet (near <600 m, far >550 m, always; sky
+  exempt) and splits visible mesh tasks into two indirect streams (opaque + sky) consumed by two mesh nodes; the
+  resolve exempts sky materials from the sun term and the alpha test. On the RTX 3060 the start view draws 5985
+  opaque + 58 sky mesh tasks, lights 599 905 of 921 600 pixels, and the image shows the start gantry, pines,
+  guardrails, road and spectators; a camera 25 m along the heading re-renders with changed output and no sparse
+  upload. Both test paths exit cleanly with validation on.
 - Findings: `glm::vecN(reader.F32(), ...)` reverses a sequential read under MSVC (right-to-left argument
   evaluation) — the package reader swapped every vertex's x/z and the eye/forward's x/z until scalars were read
   into locals; and the stage's alpha test must read the texture alpha only (opaque ground vertices carry
   D3DCOLOR alpha 0, which the game's opaque shaders ignore) — multiplying the vertex alpha in discarded every
   opaque pixel. Also: Muyo `39b83a9`'s `QueueType::COPY` segment triggers a descriptor-heap read-barrier
   validation error on the NVIDIA transfer queue, so the shaderless sparse copy node runs on the graphics queue.
-- Not yet implemented: the C ABI bridge, real textured/PBR opaque material resolve (mips, sRGB, the game's
-  material model), sky/blended layers, Hi-Z/cone culling, backend selection in the viewer and wgpu A/B parity.
-  The wgpu backend remains the shipping one.
+  And: the stage's Layer::Sky geometry (backdrop strips) carries LOD-list values that place it outside every
+  gate — the exporter pins sky draws to LOD-always, and the sky must be exempt from the alpha test (its
+  panorama alpha is not an object cutout).
+- The sky strips are fully occluded by the forest at the start position (correct depth behaviour); the region
+  above the treeline is where the wgpu renderer's procedural sky would draw. That procedural sky, the C ABI
+  bridge, mip filtering/sRGB, the real material model, Hi-Z/cone culling, backend selection in the viewer and
+  wgpu A/B parity are the next slices. The wgpu backend remains the shipping one.
 
 ## Starting point
 
