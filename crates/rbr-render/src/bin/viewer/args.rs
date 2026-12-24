@@ -28,6 +28,10 @@ use std::path::{Path, PathBuf};
 
 pub struct Args {
     pub stage: Option<String>,
+    /// `--backend wgpu|muyo` (or `--muyo`): which renderer draws the session. The Muyo backend is the
+    /// experimental GPU-driven backend (`muyo/native`), stage-only in this slice; wgpu, the default, is the
+    /// shipping one.
+    pub backend: Backend,
     /// A stage folder's latitude and longitude when it states them, country code, name and whether it is a snow
     /// stage, where the clock places it (`relight::site`).
     pub stage_place: (Option<(f32, f32)>, Option<String>, String, bool),
@@ -238,6 +242,17 @@ pub enum QuitFrom {
     End,
 }
 
+/// Which renderer the viewer drives (`--backend`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Backend {
+    /// The shipping wgpu renderer (the default).
+    #[default]
+    Wgpu,
+    /// The Muyo backend (`muyo/native`, GPU-driven mesh-shader visibility
+    /// buffer): stage-only in this slice, drawn by its own Vulkan device.
+    Muyo,
+}
+
 /// Whether the HUD is drawn, its speed unit, and whether it shows the frame rate.
 #[derive(Debug, Clone, Copy)]
 pub struct HudOptions {
@@ -276,6 +291,7 @@ impl Default for Args {
     fn default() -> Self {
         Args {
             stage: None,
+            backend: Backend::Wgpu,
             stage_place: (None, None, String::new(), false),
             car: None,
             rsf_car: None,
@@ -536,6 +552,15 @@ pub fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String
                 let path = args.next().ok_or("--screenshot needs a path")?;
                 a.screenshot = Some(PathBuf::from(path));
             }
+            "--backend" => {
+                let value = args.next().ok_or("--backend needs wgpu or muyo")?;
+                a.backend = match value.as_str() {
+                    "wgpu" => Backend::Wgpu,
+                    "muyo" => Backend::Muyo,
+                    other => return Err(format!("--backend: unknown backend {other} (wgpu or muyo)")),
+                };
+            }
+            "--muyo" => a.backend = Backend::Muyo,
             "--camera" => {
                 let value = args.next().ok_or("--camera needs ex,ey,ez,fx,fy,fz")?;
                 let numbers = value
@@ -1050,6 +1075,16 @@ mod tests {
         assert_eq!(quit("--quit-after go+90"), Some((90.0, QuitFrom::Go)));
         assert_eq!(quit("--quit-after end+2.5"), Some((2.5, QuitFrom::End)));
         assert!(parse("--quit-after start+5").is_err());
+    }
+
+    /// `--backend muyo` (and the `--muyo` shorthand) picks the Muyo backend; wgpu stays the default.
+    #[test]
+    fn the_backend_defaults_to_wgpu_and_accepts_muyo() {
+        assert_eq!(parse("track-10_O").unwrap().backend, Backend::Wgpu);
+        assert_eq!(parse("track-10_O --backend wgpu").unwrap().backend, Backend::Wgpu);
+        assert_eq!(parse("track-10_O --backend muyo").unwrap().backend, Backend::Muyo);
+        assert_eq!(parse("track-10_O --muyo").unwrap().backend, Backend::Muyo);
+        assert!(parse("track-10_O --backend vulkan").is_err());
     }
 
     #[test]

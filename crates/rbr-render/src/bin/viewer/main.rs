@@ -175,6 +175,7 @@ mod args;
 mod draw;
 mod latency;
 mod loading;
+mod muyo;
 mod pacer;
 mod perf;
 mod replay;
@@ -315,6 +316,9 @@ fn run() -> Result<(), String> {
         }
     }
     let result = match (&args.video, &args.screenshot) {
+        // `--backend muyo`: the experimental GPU-driven backend draws the stage through its own Vulkan device
+        // (`muyo/native`, loaded as `rerbr_muyo.dll`); the wgpu path below stays the default and shipping one.
+        _ if args.backend == args::Backend::Muyo => muyo::run(&args, &data).map_err(|error| format!("muyo: {error}")),
         (Some(path), _) => {
             let mut scene = scene::load(&args, &data, &mut |_| {})?;
             video::render(&mut scene, &args, &data, fmod_bank.as_deref(), default_fmod, path).map_err(|e| e.to_string())

@@ -40,6 +40,8 @@ futures-executor = "0.3"
 glam = "0.33"
 # The rescue helicopter's model (`rescue::model`), a glb in the binary.
 gltf = { version = "1.4", default-features = false, features = ["names", "utils"] }
+# Loads the Muyo backend shared library (`rerbr_muyo.dll`) at run time.
+libloading = "0.8"
 png = "0.18"
 sha2 = "0.10"
 wgpu = "30"

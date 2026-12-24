@@ -42,6 +42,8 @@ pub mod lights;
 pub mod live;
 pub mod mirrors;
 mod motion_blur;
+pub mod muyo;
+pub mod muyo_package;
 pub mod needles;
 mod parallel;
 mod particle_target;
