@@ -58,6 +58,29 @@ replays.
   outcomes) and the distant forest reads as smooth texture instead of per-texel noise; both test paths PASS
   with validation on (the initial transition had to cover every level to TRANSFER_DST and the final one runs
   per group — SRC levels vs the last DST level — or the blit destinations stayed UNDEFINED).
+- **C ABI + the viewer's `--backend muyo` (done).** `muyo/native` now builds a third target, `rerbr_muyo`
+  (`rerbr_muyo.dll`), beside the spike: `include/rerbr_muyo.h` is the versioned POD-only boundary
+  (`rerbr_muyo_abi_version`/`probe`/`create`/`destroy`/`load_package`/`set_view`/`render_rgba`/`present_frame`/
+  `last_frame_stats`; every entry catches C++ exceptions into the caller's error buffer). A session owns its
+  own Vulkan device; `windowed` adds the Win32 window + swapchain (`present_frame` pumps messages, applies a
+  fly camera — W/A/S/D, Space/C, Shift, left-mouse look — renders and presents; returns 0 when the window
+  closes or Escape is pressed). The reusable render core (Camera, RenderFrame, readbacks, present blit) moved
+  to `render_core.h/.cpp`, shared by the spike and the C ABI; `main.cpp`'s procedural and stage tests are
+  unchanged (same checksums). Rust side: `rbr_render::muyo_package` (the exporter moved out of the
+  `muyo-export` binary, with `camera_matrices`/`EYE_HEIGHT`) and `rbr_render::muyo` (loads the DLL with
+  `libloading` at run time, so no link-time dependency; `find_library` = `RERBR_MUYO_DLL`, beside the exe, or
+  `build/muyo-native-vs2/bin`). `viewer` adds `--backend wgpu|muyo` (and `--muyo`): `--screenshot` renders an
+  off-screen RGBA8 frame through the ABI and writes a PNG, without it the Muyo window opens (fly camera;
+  `--quit-after S` closes it; `--camera`, `--size`, `--fov` apply). Stage-only slice: `--car`, `--live`,
+  `--drive`, `--replay`, `--video`, `--flyby` are refused; wgpu stays the default. The viewer builds the
+  package in-process as a temporary `.rerbrscene` (removed after `load_package`), because `%TEMP%` may be
+  unwritable — `RERBR_MUYO_PACKAGE_DIR` overrides, else the first writable of temp/cwd/screenshot dir/exe dir.
+  Evidence: a Python ctypes smoke test and the viewer's `--muyo --screenshot` PNG are pixel-identical to the
+  spike's start frame (5985 opaque + 58 sky mesh tasks, 15831 candidates, 608130 lit); `--camera` 25 m ahead
+  reproduces the spike's moved view except a few thousand pixels at the tolerance boundary (free-fly yaw/pitch
+  round trip); `--size 640x360` OK; `--quit-after 3` presented 3.4 s then exited 0; the default wgpu
+  screenshot still runs and exits 0. Present path still reads the colour back each frame (RenderFrame's
+  existing readback); the shipping frame path will drop that.
 
 ## Starting point
 

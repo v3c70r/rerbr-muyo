@@ -1,7 +1,8 @@
 # ReRBR Muyo backend
 
-Experimental native work for the Muyo rendering backend. It is isolated from the Rust workspace and the shipping
-wgpu renderer; nothing here builds unless `muyo/native` is configured explicitly.
+Experimental native work for the Muyo rendering backend. It is isolated from the Rust workspace's wgpu renderer;
+the Rust viewer reaches it through a C ABI shared library (`rerbr_muyo.dll`, `--backend muyo`) that is built
+separately and loaded at run time. The wgpu backend stays the default and shipping renderer.
 
 The backend links only `muyo_rg` and `muyo_device` from Muyo. It does not link or include `muyo_renderer`'s
 `helloVulkan` pipeline, scene importer or resource managers.
@@ -26,9 +27,12 @@ The first renderable, GPU-driven opaque scene is implemented in `muyo/native`:
   reversed-Z depth. No CPU per-object draw list reaches the GPU.
 - **Visibility resolve with textures.** A compute pass reads the visibility buffer, reconstructs the winning
   triangle's barycentrics by re-projecting its three vertices, interpolates vertex colour and uv0, samples the
-  draw's texture through a static descriptor-heap image slot plus a shared sampler
-  (`SampleLevel`, mip 0), applies the stage's alpha test against the texture alpha only (the game's opaque shaders
-  ignore the ground vertices' D3DCOLOR alpha, which is 0), and lights by a simple sun term along the face normal.
+  draw's texture through a static descriptor-heap image slot plus a shared sampler, applies the stage's alpha test
+  against the texture alpha only (the game's opaque shaders ignore the ground vertices' D3DCOLOR alpha, which is
+  0), and lights by a simple sun term along the face normal. Every stage texture gets a full mip chain generated at
+  upload (`vkCmdBlitImage` per level); a compute shader has no derivatives, so the resolve derives the LOD from the
+  screen-space triangle analytically (solve the 2x2 edge system between NDC positions and corner UVs, scale to
+  texels per pixel) and blends two adjacent levels (trilinear).
 
 ### Real stage: track-10_O
 
@@ -73,8 +77,47 @@ Two cross-language bugs this surfaced, both worth remembering for the bridge:
 - **Alpha test reads the texture alpha only.** RBR's opaque ground vertices carry D3DCOLOR alpha 0; multiplying
   the vertex colour into the tested alpha discarded every opaque pixel.
 
-The visual look is not final: textures sample without mip chains or sRGB handling, the lighting is a placeholder
-sun term, the sky is the clear colour, and blended draws are skipped. Those are the next slices.
+The visual look is not final: the lighting is a placeholder sun term, the sky is the clear colour (the stage's
+sky strips are occluded by the forest at this view), and blended draws are skipped.
+
+## C ABI and the viewer (`--backend muyo`)
+
+`muyo/native` builds `rerbr_muyo.dll` (target `rerbr_muyo`) alongside the spike executable. The header
+`include/rerbr_muyo.h` is the boundary: versioned (`rerbr_muyo_abi_version`), POD-only, opaque session handle, and
+every entry point catches C++ exceptions into the caller's error buffer. The Rust binding is
+`crates/rbr-render/src/muyo.rs` (loads the DLL with `libloading` at run time, so a viewer build has no link-time
+dependency on it) and `muyo_package.rs` (the `.rerbrscene` exporter, shared by `muyo-export` and the viewer).
+
+The session API: `rerbr_muyo_probe` (capability mask: mesh shader, descriptor heap, untyped pointers, present),
+`rerbr_muyo_create` (own Vulkan device; `windowed` adds a Win32 window + swapchain), `rerbr_muyo_load_package`,
+`rerbr_muyo_set_view` (column-major view-projection + projection + eye + forward), `rerbr_muyo_render_rgba`
+(off-screen RGBA8 readback), `rerbr_muyo_present_frame` (window: pumps messages, fly camera, renders, presents;
+returns 0 when the window closes) and `rerbr_muyo_last_frame_stats`.
+
+The viewer selects it for a session:
+
+```powershell
+$env:RBR_DATA = '<install>'
+target/release/viewer track-10_O --backend muyo --screenshot build/muyo.png     # off-screen PNG
+target/release/viewer track-10_O --muyo --size 1280x720 --camera ex,ey,ez,fx,fy,fz --screenshot out.png
+target/release/viewer track-10_O --muyo --quit-after 10                           # Muyo window, fly camera
+```
+
+`--screenshot` renders one frame off-screen through the C ABI and writes a PNG; without it the Muyo window opens
+with a fly camera (W/A/S/D move, Space/C up/down, Shift fast, left mouse drag looks, Escape or the close button
+ends it; `--quit-after S` closes it after S seconds). `--camera`, `--size` and `--fov` apply as for wgpu
+screenshots. This slice is stage-only: `--car`, `--live`, `--drive`, `--replay`, `--video` and `--flyby` are
+refused. The viewer builds the package in-process (a temporary `.rerbrscene`, removed after the native library
+loads it) and looks for the DLL via `RERBR_MUYO_DLL`, beside the executable, or `build/muyo-native-vs2/bin`.
+`RERBR_MUYO_VALIDATION=1` turns the Vulkan validation layers on; `RERBR_MUYO_PACKAGE_DIR` sets where the temporary
+package goes.
+
+Evidence on the RTX 3060 (driver 621.14): the viewer's `--muyo --screenshot` PNG is pixel-identical to the spike's
+start frame (`muyo-export` package + `rerbr-muyo-spike --stage`), the stats read 5985 opaque + 58 sky mesh tasks,
+15831 candidate meshlets, 608130 pixels lit; a `--camera` 25 m along the heading matches the spike's moved view
+(a few thousand pixels differ at the tolerance boundary from the free-fly camera's yaw/pitch round trip);
+`--size 640x360` works; the window path presented for 3.4 s and closed by `--quit-after 3` with exit 0; the default
+(`--backend wgpu`) screenshot is unchanged and still exits 0.
 
 ## Build and run
 
@@ -95,10 +138,13 @@ On Windows:
 ```powershell
 cmake -S muyo/native -B build/muyo-native -A x64 `
   -DFETCHCONTENT_SOURCE_DIR_VMA=C:/Users/mcvec/Projects/muyo-renderer/build-Release/_deps/vma-src
-cmake --build build/muyo-native --config Release --target rerbr-muyo-spike --parallel 1
+cmake --build build/muyo-native --config Release --target rerbr-muyo-spike rerbr_muyo --parallel 1
 build/muyo-native/bin/rerbr-muyo-spike.exe --stage stage.rerbrscene --out build/stage.ppm
 build/muyo-native/bin/rerbr-muyo-spike.exe --out build/render.ppm   # the procedural three-frame test
 ```
+
+`rerbr_muyo` is the viewer's shared library (same `bin/` directory, with the compiled `shaders/` beside it). The
+viewer then runs against it with `--backend muyo` (see above); `RERBR_MUYO_DLL` overrides the library path.
 
 `-DFETCHCONTENT_SOURCE_DIR_VMA` is optional when CMake can fetch Muyo's pinned VMA revision. The stage run writes
 `<stem>-frame0.ppm` (the start view) and `<stem>-frame1.ppm` (25 m along the heading); the procedural run writes
@@ -107,15 +153,20 @@ three frames. Both return non-zero with a named message when the device lacks `V
 
 ## Known limits of this slice
 
-- The visual look is a first pass: textures sample at mip 0 without sRGB handling, the lighting is a placeholder
-  sun term, the sky is the clear colour, blended draws and the sky layer are skipped, and spectators/trees come
-  through their alpha test but without the game's material model.
+- The visual look is a first pass: the lighting is a placeholder sun term (vertex colour x texture, alpha test,
+  no normal maps or material properties), the sky is the clear colour, blended draws (water, glass) are skipped,
+  and spectators/trees come through their alpha test but without the game's material model.
+- The viewer integration is a stage-only slice: the `--backend muyo` path draws the stage from its own Vulkan
+  device, not in a wgpu shared swapchain, and does not yet run cars, HUD, weather, particles, shadows or post.
+  The wgpu renderer is untouched and remains the default and the shipping backend.
 - The procedural dirty-graph test still runs (`--out` without `--stage`) and passes: pivot rotation uploads exactly
   `[200, 210, 220, 230]`, arm rotation `[220, 230]`, and the GPU instance readbacks match the CPU worlds.
 - The meshlet builder is a simple greedy serializer. It marks generated meshlets double-sided and does not yet
   compute normal cones or Hi-Z data.
+- The present path still reads the resolved colour back on the CPU every frame (the shared `RenderFrame` does the
+  readback for the spike's tests); the shipping path will present without a readback.
 - On this RTX 3060 + Muyo `39b83a9` combination, putting the sparse COPY on Muyo's `QueueType::COPY` transfer queue
   hit a validation error in the graph's descriptor-heap barrier; this slice keeps that shaderless copy node on the
   graphics queue (the graph still orders it before culling). Revisit when Muyo's NVIDIA transfer-queue path is fixed.
-- The production Muyo backend must still sit behind ReRBR's backend-neutral presentation boundary before `viewer` can
-  select it; the wgpu backend remains the shipping one.
+- The macOS/Linux viewer window path has no present implementation yet (the C ABI reports no `PRESENT` capability);
+  `--screenshot` is off-screen and portable. The wgpu backend remains the shipping one.

@@ -142,12 +142,11 @@ pub fn camera_matrices(eye: [f32; 3], forward: [f32; 3], fov: f32, aspect: f32) 
 }
 
 /// The view-projection of the camera at the car's start, as the backend's shader multiplies it
-/// (`push.viewProj * float4(position, 1)`), already corrected for Vulkan's clip axes.
-fn start_view_projection(
-    stage: &stage::Stage,
-    width: u32,
-    height: u32,
-) -> ([[f32; 4]; 4], [[f32; 4]; 4], [f32; 3], [f32; 3]) {
+/// (`push.viewProj * float4(position, 1)`), already corrected for Vulkan's clip axes: the
+/// view-projection, the flipped projection, the eye and the forward direction.
+type StartView = ([[f32; 4]; 4], [[f32; 4]; 4], [f32; 3], [f32; 3]);
+
+fn start_view_projection(stage: &stage::Stage, width: u32, height: u32) -> StartView {
     use glam::Vec3;
     let (eye, forward) = match stage.start {
         Some(pose) => (pose.position + Vec3::Y * EYE_HEIGHT, pose.forward),
@@ -199,7 +198,9 @@ fn build_package(
     };
 
     let mut materials: Vec<ExportMaterial> = Vec::new();
-    let mut material_index: BTreeMap<(Option<u32>, Option<u32>, Option<u8>, bool, bool, bool), u32> = BTreeMap::new();
+    // (texture, texture2, alpha reference, blend, cull back, sky)
+    type MaterialKey = (Option<u32>, Option<u32>, Option<u8>, bool, bool, bool);
+    let mut material_index: BTreeMap<MaterialKey, u32> = BTreeMap::new();
     let mut meshes: Vec<ExportMesh> = Vec::new();
     let mut stats = (0usize, 0usize, 0usize); // (draws, skipped draws, alpha-tested draws)
 
