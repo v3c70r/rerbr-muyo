@@ -132,6 +132,7 @@ void RenderScene::Build(const SceneDescription& description, IGraphResourceAlloc
     stagingBuffer.reset();
 
     MeshStreams streams = PreprocessMeshes(description.meshes);
+    meshletsCpu_ = streams.meshlets;
     meshes_ = streams.meshes;
     for (uint32_t slot = 0; slot < meshes_.size(); ++slot)
     {
@@ -275,7 +276,7 @@ void RenderScene::BuildFromPackage(const StagePackage& package, Muyo::VkRenderDe
         const size_t bytes = values.size() * sizeof(values[0]);
         auto buffer = allocator.CreateBuffer(
             bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
             GraphMemoryUsage::GpuOnly, name, GraphBufferPool::Default);
         buffer->SetData(values.data(), bytes);
         return buffer;
@@ -288,10 +289,22 @@ void RenderScene::BuildFromPackage(const StagePackage& package, Muyo::VkRenderDe
         material.texture0 = source.texture0;
         material.texture1 = source.texture1;
         material.alphaRef = source.alphaRef;
-        material.flags = (source.blend ? RERBR_MATERIAL_BLEND : 0u) | (source.cullBack ? RERBR_MATERIAL_CULL_BACK : 0u);
+        material.flags = (source.blend ? RERBR_MATERIAL_BLEND : 0u) |
+                         (source.cullBack ? RERBR_MATERIAL_CULL_BACK : 0u) |
+                         (source.sky ? RERBR_MATERIAL_SKY : 0u);
         materials.push_back(material);
     }
     materialsBuffer = upload(materials, "rerbr scene materials");
+    materialFlags_.clear();
+    for (const OpaqueMaterial& material : materials) materialFlags_.push_back(material.flags);
+
+    // How many candidates reference a sky material: the cull sends those to
+    // the sky stream.
+    skyCandidateCount_ = 0;
+    for (const MeshletDrawData& candidate : candidates_)
+    {
+        if (materials[candidate.materialIndex].flags & RERBR_MATERIAL_SKY) ++skyCandidateCount_;
+    }
 
     std::vector<uint32_t> textureTable(package.textures.size(), RERBR_NO_TEXTURE);
     for (uint32_t index = 0; index < package.textures.size(); ++index)

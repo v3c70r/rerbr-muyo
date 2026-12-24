@@ -17,9 +17,13 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     StructuredBuffer<MeshletDrawData> candidates = StructuredBuffer<MeshletDrawData>.Handle(push.candidates);
     StructuredBuffer<MeshletInstance> instances = StructuredBuffer<MeshletInstance>.Handle(push.instances);
     StructuredBuffer<MeshletGpuRecord> meshlets = StructuredBuffer<MeshletGpuRecord>.Handle(push.meshlets);
+    StructuredBuffer<OpaqueMaterial> materials = StructuredBuffer<OpaqueMaterial>.Handle(push.materials);
     RWStructuredBuffer<MeshletDrawData> drawData = RWStructuredBuffer<MeshletDrawData>.Handle(push.drawData);
     RWStructuredBuffer<MeshTaskCommand> commands = RWStructuredBuffer<MeshTaskCommand>.Handle(push.commands);
     RWStructuredBuffer<uint> drawCount = RWStructuredBuffer<uint>.Handle(push.count);
+    RWStructuredBuffer<MeshletDrawData> skyDrawData = RWStructuredBuffer<MeshletDrawData>.Handle(push.skyDrawData);
+    RWStructuredBuffer<MeshTaskCommand> skyCommands = RWStructuredBuffer<MeshTaskCommand>.Handle(push.skyCommands);
+    RWStructuredBuffer<uint> skyCount = RWStructuredBuffer<uint>.Handle(push.skyCount);
 
     const MeshletDrawData candidate = candidates[candidateIndex];
     const MeshletGpuRecord meshlet = meshlets[candidate.meshletIndex];
@@ -79,14 +83,41 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     if (!visible) return;
 
-    uint slot = 0;
-    InterlockedAdd(drawCount[0], 1, slot);
-    if (slot >= push.maxCommands) return;
+    // Sky geometry appends into its own indirect stream behind the opaque
+    // one; the sky mesh node consumes that stream. The sky is always drawn
+    // (its baked-light faces sit far from the camera, outside every LOD
+    // gate), so the sky check comes before the LOD gates.
+    const OpaqueMaterial material = materials[candidate.materialIndex];
+    const bool sky = (material.flags & RERBR_MATERIAL_SKY) != 0;
 
+    // The game's per-block LOD gates, applied on the view distance to the
+    // transformed bound centre: near shows below the distance, far above
+    // distance minus band, both inside the band.
+    const uint lod = meshlet.info.w;
+    const float viewDistance = distance(worldCenter, push.cameraPosition.xyz);
+    if (!sky)
+    {
+        if (lod == RERBR_LOD_NEAR && viewDistance >= RERBR_LOD_DISTANCE) return;
+        if (lod == RERBR_LOD_FAR && viewDistance <= RERBR_LOD_DISTANCE - RERBR_LOD_BAND) return;
+    }
+
+    uint slot = 0;
     MeshTaskCommand command;
     command.groupCountX = 1;
     command.groupCountY = 1;
     command.groupCountZ = 1;
-    commands[slot] = command;
-    drawData[slot] = candidate;
+    if (sky)
+    {
+        InterlockedAdd(skyCount[0], 1, slot);
+        if (slot >= push.maxCommands) return;
+        skyCommands[slot] = command;
+        skyDrawData[slot] = candidate;
+    }
+    else
+    {
+        InterlockedAdd(drawCount[0], 1, slot);
+        if (slot >= push.maxCommands) return;
+        commands[slot] = command;
+        drawData[slot] = candidate;
+    }
 }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <iostream>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -147,7 +148,37 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
         builder.AddNode(upload);
     }
 
+    // Opaque and sky draws append into two halves of the same command/draw
+    // streams, with two counters: [0, capacity) opaque, [capacity, 2*capacity)
+    // sky. The count buffer holds both counters (8 bytes).
     builder.AddResource(RerbrOpaqueVisibility::kDrawCommands,
+                        BufferResourceDesc{
+                            .count = commandCapacity * 2,
+                            .stride = sizeof(MeshTaskCommand),
+                            .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                            .memoryProperties = GraphMemoryUsage::GpuOnly,
+                        });
+    builder.AddResource(RerbrOpaqueVisibility::kDrawCount,
+                        BufferResourceDesc{
+                            .count = 2,
+                            .stride = sizeof(uint32_t),
+                            .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                            .memoryProperties = GraphMemoryUsage::GpuOnly,
+                        });
+    builder.AddResource(RerbrOpaqueVisibility::kDrawData,
+                        BufferResourceDesc{
+                            .count = commandCapacity * 2,
+                            .stride = sizeof(MeshletDrawData),
+                            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                            .memoryProperties = GraphMemoryUsage::GpuOnly,
+                        });
+    // The sky indirect stream: separate buffers, because a heap handle binds
+    // a whole buffer and the shader's [slot] indexes from its start.
+    builder.AddResource(RerbrOpaqueVisibility::kSkyDrawCommands,
                         BufferResourceDesc{
                             .count = commandCapacity,
                             .stride = sizeof(MeshTaskCommand),
@@ -155,7 +186,7 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
                                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                             .memoryProperties = GraphMemoryUsage::GpuOnly,
                         });
-    builder.AddResource(RerbrOpaqueVisibility::kDrawCount,
+    builder.AddResource(RerbrOpaqueVisibility::kSkyDrawCount,
                         BufferResourceDesc{
                             .count = 1,
                             .stride = sizeof(uint32_t),
@@ -164,7 +195,7 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
                                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                             .memoryProperties = GraphMemoryUsage::GpuOnly,
                         });
-    builder.AddResource(RerbrOpaqueVisibility::kDrawData,
+    builder.AddResource(RerbrOpaqueVisibility::kSkyDrawData,
                         BufferResourceDesc{
                             .count = commandCapacity,
                             .stride = sizeof(MeshletDrawData),
@@ -210,9 +241,13 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
         BufferUse(RerbrOpaqueVisibility::kCandidates, ResourceIOType::READ, ResourceUsage::STORAGE_BUFFER),
         BufferUse(RerbrOpaqueVisibility::kInstances, ResourceIOType::READ, ResourceUsage::STORAGE_BUFFER),
         BufferUse(RerbrOpaqueVisibility::kMeshlets, ResourceIOType::READ, ResourceUsage::STORAGE_BUFFER),
+        BufferUse(RerbrOpaqueVisibility::kMaterials, ResourceIOType::READ, ResourceUsage::STORAGE_BUFFER),
         BufferUse(RerbrOpaqueVisibility::kDrawCommands, ResourceIOType::WRITE, ResourceUsage::DRAW_COMMAND_BUFFER),
         BufferUse(RerbrOpaqueVisibility::kDrawCount, ResourceIOType::READ_WRITE, ResourceUsage::DRAW_COMMAND_BUFFER),
         BufferUse(RerbrOpaqueVisibility::kDrawData, ResourceIOType::WRITE, ResourceUsage::STORAGE_BUFFER),
+        BufferUse(RerbrOpaqueVisibility::kSkyDrawCommands, ResourceIOType::WRITE, ResourceUsage::DRAW_COMMAND_BUFFER),
+        BufferUse(RerbrOpaqueVisibility::kSkyDrawCount, ResourceIOType::READ_WRITE, ResourceUsage::DRAW_COMMAND_BUFFER),
+        BufferUse(RerbrOpaqueVisibility::kSkyDrawData, ResourceIOType::WRITE, ResourceUsage::STORAGE_BUFFER),
     };
     cull.shaderNames = {"rerbrOpaqueCull.comp.heap"};
     cull.execute = [frustumPlanes, camera, candidateCount, commandCapacity](RenderGraphNodeContext& context)
@@ -220,6 +255,9 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
         const auto* count = context.GetResource<IGraphBuffer>(RerbrOpaqueVisibility::kDrawCount);
         if (count == nullptr) Fail("draw-count resource does not resolve as a buffer");
         vkCmdFillBuffer(context.commandBuffer, count->buffer(), 0, sizeof(uint32_t), 0);
+        const auto* skyCountBuffer = context.GetResource<IGraphBuffer>(RerbrOpaqueVisibility::kSkyDrawCount);
+        if (skyCountBuffer == nullptr) Fail("sky draw-count resource does not resolve as a buffer");
+        vkCmdFillBuffer(context.commandBuffer, skyCountBuffer->buffer(), 0, sizeof(uint32_t), 0);
         VkMemoryBarrier2 fillBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         fillBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         fillBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -240,6 +278,11 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
             HeapIndex2(context, RerbrOpaqueVisibility::kDrawCommands, ResourceUsage::DRAW_COMMAND_BUFFER);
         push.count = HeapIndex2(context, RerbrOpaqueVisibility::kDrawCount, ResourceUsage::DRAW_COMMAND_BUFFER);
         push.drawData = HeapIndex2(context, RerbrOpaqueVisibility::kDrawData, ResourceUsage::STORAGE_BUFFER);
+        push.materials = HeapIndex2(context, RerbrOpaqueVisibility::kMaterials, ResourceUsage::STORAGE_BUFFER);
+        push.skyCommands =
+            HeapIndex2(context, RerbrOpaqueVisibility::kSkyDrawCommands, ResourceUsage::DRAW_COMMAND_BUFFER);
+        push.skyCount = HeapIndex2(context, RerbrOpaqueVisibility::kSkyDrawCount, ResourceUsage::DRAW_COMMAND_BUFFER);
+        push.skyDrawData = HeapIndex2(context, RerbrOpaqueVisibility::kSkyDrawData, ResourceUsage::STORAGE_BUFFER);
         push.candidateCount = candidateCount;
         push.maxCommands = commandCapacity;
         context.PushData(0, std::as_bytes(std::span{&push, 1}));
@@ -307,6 +350,43 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
                                                   candidateCount, sizeof(VkDrawMeshTasksIndirectCommandEXT));
     };
 
+    // The sky mesh node draws the sky half of the indirect streams. The sky
+    // buffers are separate resources (a heap handle binds a whole buffer), so
+    // no offsets here.
+    RenderGraphNodeCreateInfo skyMesh{};
+    skyMesh.nodeName = RerbrOpaqueVisibility::kSkyMeshNode;
+    skyMesh.queueType = QueueType::GRAPHICS;
+    skyMesh.resourceUses = mesh.resourceUses;
+    skyMesh.resourceUses.push_back(
+        BufferUse(RerbrOpaqueVisibility::kSkyDrawData, ResourceIOType::READ, ResourceUsage::STORAGE_BUFFER));
+    skyMesh.resourceUses.push_back(
+        BufferUse(RerbrOpaqueVisibility::kSkyDrawCommands, ResourceIOType::READ, ResourceUsage::INDIRECT_BUFFER));
+    skyMesh.resourceUses.push_back(
+        BufferUse(RerbrOpaqueVisibility::kSkyDrawCount, ResourceIOType::READ, ResourceUsage::INDIRECT_BUFFER));
+    skyMesh.shaderNames = mesh.shaderNames;
+    skyMesh.psoDesc = mesh.psoDesc;
+    skyMesh.attachmentClearValues = mesh.attachmentClearValues;
+    skyMesh.depthStencilClearValue = mesh.depthStencilClearValue;
+    skyMesh.execute = [viewProjection, candidateCount](RenderGraphNodeContext& context)
+    {
+        MeshletMeshPush push{};
+        push.viewProj = viewProjection;
+        push.drawData = HeapIndex2(context, RerbrOpaqueVisibility::kSkyDrawData, ResourceUsage::STORAGE_BUFFER);
+        push.instances = HeapIndex2(context, RerbrOpaqueVisibility::kInstances, ResourceUsage::STORAGE_BUFFER);
+        push.meshlets = HeapIndex2(context, RerbrOpaqueVisibility::kMeshlets, ResourceUsage::STORAGE_BUFFER);
+        push.meshletTriangles =
+            HeapIndex2(context, RerbrOpaqueVisibility::kMeshletTriangles, ResourceUsage::STORAGE_BUFFER);
+        push.positions = HeapIndex2(context, RerbrOpaqueVisibility::kPositions, ResourceUsage::STORAGE_BUFFER);
+        context.PushData(0, std::as_bytes(std::span{&push, 1}));
+        if (candidateCount == 0) return;
+
+        const auto* commands = context.GetResource<IGraphBuffer>(RerbrOpaqueVisibility::kSkyDrawCommands);
+        const auto* count = context.GetResource<IGraphBuffer>(RerbrOpaqueVisibility::kSkyDrawCount);
+        if (commands == nullptr || count == nullptr) Fail("indirect mesh-task buffers do not resolve as buffers");
+        VkExt::vkCmdDrawMeshTasksIndirectCountEXT(context.commandBuffer, commands->buffer(), 0, count->buffer(), 0,
+                                                  candidateCount, sizeof(VkDrawMeshTasksIndirectCommandEXT));
+    };
+
     RenderGraphNodeCreateInfo resolve{};
     resolve.nodeName = RerbrOpaqueVisibility::kResolveNode;
     resolve.queueType = QueueType::COMPUTE;
@@ -354,8 +434,11 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
 
     builder.AddNode(cull);
     builder.AddNode(mesh);
+    builder.AddNode(skyMesh);
     builder.AddNode(resolve);
     if (!uploads.empty()) builder.AddDependency(RerbrOpaqueVisibility::kUploadNode, RerbrOpaqueVisibility::kCullNode);
     builder.AddDependency(RerbrOpaqueVisibility::kCullNode, RerbrOpaqueVisibility::kMeshNode);
+    builder.AddDependency(RerbrOpaqueVisibility::kCullNode, RerbrOpaqueVisibility::kSkyMeshNode);
     builder.AddDependency(RerbrOpaqueVisibility::kMeshNode, RerbrOpaqueVisibility::kResolveNode);
+    builder.AddDependency(RerbrOpaqueVisibility::kSkyMeshNode, RerbrOpaqueVisibility::kResolveNode);
 }

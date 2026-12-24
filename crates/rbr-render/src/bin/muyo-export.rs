@@ -22,12 +22,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const MAGIC: &[u8; 8] = b"RERBRSCN";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// One mesh as the backend consumes it: a flat vertex stream with everything its shader reads.
 struct ExportMesh {
     layer: u32,
     material: u32,
+    /// The game's LOD list: 0 always, 1 near (<600 m), 3 far (>550 m).
+    lod: u32,
     /// Position (3), colour (4), uv0 (2), uv1 (2), uv1 present (1).
     vertices: Vec<f32>,
     indices: Vec<u32>,
@@ -39,6 +41,9 @@ struct ExportMaterial {
     alpha_ref: Option<u8>,
     blend: bool,
     cull_back: bool,
+    /// Layer::Sky geometry: the resolve skips the sun term (the vertex
+    /// colours carry the baked sky light).
+    sky: bool,
 }
 
 struct ExportTexture {
@@ -213,13 +218,21 @@ fn build_package(stage: &stage::Stage, textures: &BTreeMap<TextureRef, StageText
     };
 
     let mut materials: Vec<ExportMaterial> = Vec::new();
-    let mut material_index: BTreeMap<(Option<u32>, Option<u32>, Option<u8>, bool, bool), u32> = BTreeMap::new();
+    let mut material_index: BTreeMap<(Option<u32>, Option<u32>, Option<u8>, bool, bool, bool), u32> =
+        BTreeMap::new();
     let mut meshes: Vec<ExportMesh> = Vec::new();
     let mut stats = (0usize, 0usize, 0usize); // (draws, skipped draws, alpha-tested draws)
 
-    for mesh in stage.meshes.iter().filter(|m| m.layer == Layer::Solid) {
+    // Sky first (drawn behind everything), then solid: the exported mesh
+    // order is the candidate order, and the sky material's flag keeps the
+    // resolve from applying the sun term to the sky's baked vertex colours.
+    for mesh in stage
+        .meshes
+        .iter()
+        .filter(|m| matches!(m.layer, Layer::Sky | Layer::Solid))
+    {
         for draw in &mesh.draws {
-            if !matches!(draw.lod, Lod::Always | Lod::Near) {
+            if !matches!(draw.lod, Lod::Always | Lod::Near | Lod::Far) {
                 stats.1 += 1;
                 continue;
             }
@@ -232,7 +245,8 @@ fn build_package(stage: &stage::Stage, textures: &BTreeMap<TextureRef, StageText
                 Some(reference) if state.second_texture => decode(reference)?,
                 _ => None,
             };
-            let key = (texture, texture2, state.alpha_ref, state.blend, state.cull_back);
+            let sky = mesh.layer == Layer::Sky;
+            let key = (texture, texture2, state.alpha_ref, state.blend, state.cull_back, sky);
             let material = *material_index.entry(key).or_insert_with(|| {
                 let index = materials.len() as u32;
                 materials.push(ExportMaterial {
@@ -241,6 +255,7 @@ fn build_package(stage: &stage::Stage, textures: &BTreeMap<TextureRef, StageText
                     alpha_ref: state.alpha_ref,
                     blend: state.blend,
                     cull_back: state.cull_back,
+                    sky,
                 });
                 index
             });
@@ -266,7 +281,21 @@ fn build_package(stage: &stage::Stage, textures: &BTreeMap<TextureRef, StageText
             }
             let indices: Vec<u32> = (0..draw.indices.len() as u32).collect();
             let layer = if state.blend { 2u32 } else { 1u32 };
-            meshes.push(ExportMesh { layer, material, vertices, indices });
+            // The game's per-block LOD rule: list 1 (near) shows below 600 m,
+            // list 3 (far) above 550 m, list 2 always. The backend's cull
+            // applies the same gates per meshlet.
+            let lod = if sky {
+                // The game draws the sky faces unconditionally, at any
+                // distance; the LOD lists only gate the ground's two copies.
+                0u32
+            } else {
+                match draw.lod {
+                    Lod::Near => 1u32,
+                    Lod::Far => 3u32,
+                    _ => 0u32,
+                }
+            };
+            meshes.push(ExportMesh { layer, material, lod, vertices, indices });
         }
     }
     eprintln!(
@@ -317,10 +346,12 @@ fn write_package(path: &std::path::Path, package: &Package) -> Result<(), String
         write_u32(&mut file, material.alpha_ref.map_or(u32::MAX, u32::from)).map_err(io)?;
         write_u32(&mut file, material.blend as u32).map_err(io)?;
         write_u32(&mut file, material.cull_back as u32).map_err(io)?;
+        write_u32(&mut file, material.sky as u32).map_err(io)?;
     }
     for mesh in &package.meshes {
         write_u32(&mut file, mesh.layer).map_err(io)?;
         write_u32(&mut file, mesh.material).map_err(io)?;
+        write_u32(&mut file, mesh.lod).map_err(io)?;
         write_u32(&mut file, (mesh.vertices.len() / 12) as u32).map_err(io)?;
         write_u32(&mut file, mesh.indices.len() as u32).map_err(io)?;
         for value in &mesh.vertices {

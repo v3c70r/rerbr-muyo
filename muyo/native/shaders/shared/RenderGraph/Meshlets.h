@@ -62,6 +62,10 @@ struct MeshletCullPush
     GPU_UINT2 commands;
     GPU_UINT2 count;
     GPU_UINT2 drawData;
+    GPU_UINT2 materials;
+    GPU_UINT2 skyCommands;
+    GPU_UINT2 skyCount;
+    GPU_UINT2 skyDrawData;
     GPU_UINT candidateCount;
     GPU_UINT maxCommands;
     GPU_UINT padding0;
@@ -112,7 +116,18 @@ struct OpaqueMaterial
 
 static const GPU_UINT RERBR_MATERIAL_BLEND = 1u << 0;
 static const GPU_UINT RERBR_MATERIAL_CULL_BACK = 1u << 1;
+static const GPU_UINT RERBR_MATERIAL_SKY = 1u << 2;
 static const GPU_UINT RERBR_NO_TEXTURE = 0xFFFFFFFFu;
+
+/// The game's per-block LOD lists, carried in MeshletGpuRecord.info.w, with
+/// the near-to-far switch distance and band width, metres (the game's high
+/// preset and 0x10027590): near shows below the distance, far above distance
+/// minus band, both inside the band.
+static const GPU_UINT RERBR_LOD_ALWAYS = 0u;
+static const GPU_UINT RERBR_LOD_NEAR = 1u;
+static const GPU_UINT RERBR_LOD_FAR = 3u;
+static const GPU_FLOAT RERBR_LOD_DISTANCE = 600.0;
+static const GPU_FLOAT RERBR_LOD_BAND = 50.0;
 
 #if !defined(SHADER_CODE)
 #include <cstddef>
@@ -122,9 +137,10 @@ static_assert(sizeof(MeshletInstance) == 64, "MeshletInstance must match the sha
 static_assert(sizeof(MeshletDrawData) == 16, "MeshletDrawData must match the shader layout");
 static_assert(sizeof(MeshTaskCommand) == sizeof(VkDrawMeshTasksIndirectCommandEXT),
               "MeshTaskCommand must match VkDrawMeshTasksIndirectCommandEXT");
-static_assert(sizeof(MeshletCullPush) == 176, "MeshletCullPush must fit the 256-byte push-data floor");
+static_assert(sizeof(MeshletCullPush) == 208, "MeshletCullPush must fit the 256-byte push-data floor");
 static_assert(offsetof(MeshletCullPush, cameraPosition) == 96, "MeshletCullPush camera offset");
-static_assert(offsetof(MeshletCullPush, candidateCount) == 160, "MeshletCullPush candidateCount offset");
+static_assert(offsetof(MeshletCullPush, candidateCount) == 192, "MeshletCullPush candidateCount offset");
+static_assert(offsetof(MeshletCullPush, materials) == 160, "MeshletCullPush materials offset");
 static_assert(sizeof(MeshletMeshPush) == 120, "MeshletMeshPush must fit the 256-byte push-data floor");
 static_assert(offsetof(MeshletMeshPush, drawData) == 64, "MeshletMeshPush drawData offset");
 static_assert(offsetof(OpaqueResolvePush, sampler) == 152, "OpaqueResolvePush sampler offset");

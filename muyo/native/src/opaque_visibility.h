@@ -30,6 +30,9 @@ inline constexpr const char* kStaging = "RerbrOpaqueInstanceStaging";
 inline constexpr const char* kDrawCommands = "RerbrOpaqueDrawCommands";
 inline constexpr const char* kDrawCount = "RerbrOpaqueDrawCount";
 inline constexpr const char* kDrawData = "RerbrOpaqueDrawData";
+inline constexpr const char* kSkyDrawCommands = "RerbrOpaqueSkyDrawCommands";
+inline constexpr const char* kSkyDrawCount = "RerbrOpaqueSkyDrawCount";
+inline constexpr const char* kSkyDrawData = "RerbrOpaqueSkyDrawData";
 inline constexpr const char* kVisibilityMeshlet = "RerbrOpaqueVisibilityMeshlet";
 inline constexpr const char* kVisibilityTriangle = "RerbrOpaqueVisibilityTriangle";
 inline constexpr const char* kVisibilityDepth = "RerbrOpaqueVisibilityDepth";
@@ -37,6 +40,7 @@ inline constexpr const char* kColor = "RerbrOpaqueColor";
 inline constexpr const char* kUploadNode = "RerbrOpaqueSparseInstanceUpload";
 inline constexpr const char* kCullNode = "RerbrOpaqueMeshletCull";
 inline constexpr const char* kMeshNode = "RerbrOpaqueVisibility";
+inline constexpr const char* kSkyMeshNode = "RerbrOpaqueVisibilitySky";
 inline constexpr const char* kResolveNode = "RerbrOpaqueResolve";
 }  // namespace RerbrOpaqueVisibility
 

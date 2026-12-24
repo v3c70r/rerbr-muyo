@@ -94,6 +94,11 @@ public:
 
     const RenderNode& Node(uint32_t nodeId) const;
     const MeshAssetInfo& Mesh(uint32_t meshId) const;
+    /// The flags of material `index` (the GPU table's CPU copy).
+    uint32_t MaterialFlags(uint32_t index) const { return materialFlags_.at(index); }
+    uint32_t MaterialCount() const { return static_cast<uint32_t>(materialFlags_.size()); }
+    /// The CPU copy of meshlet `index` (bounds for CPU-side cull checks).
+    const MeshletGpuRecord& Meshlet(uint32_t index) const { return meshletsCpu_.at(index); }
     const std::vector<MeshAssetInfo>& Meshes() const { return meshes_; }
     const std::vector<RenderNode>& Nodes() const { return nodes_; }
     const std::vector<MeshletDrawData>& Candidates() const { return candidates_; }
@@ -101,6 +106,8 @@ public:
     const std::vector<uint32_t>& LastUploadedNodeIds() const { return lastUploadedNodeIds_; }
     const std::vector<MeshletInstance>& StagingRecords() const { return stagingRecords_; }
     uint32_t CandidateCount() const { return static_cast<uint32_t>(candidates_.size()); }
+    /// Candidates whose material is a sky material (`BuildFromPackage`).
+    uint32_t SkyCandidateCount() const { return skyCandidateCount_; }
 
     /// The start camera's view-projection, already in Vulkan clip space.
     const glm::mat4& StartViewProjection() const { return startViewProjection_; }
@@ -132,6 +139,9 @@ private:
     std::vector<UploadRange> pendingUploadRanges_;
     std::vector<uint32_t> lastUploadedNodeIds_;
     std::vector<uint32_t> dirtySlots_;
+    uint32_t skyCandidateCount_ = 0;
+    std::vector<uint32_t> materialFlags_;
+    std::vector<MeshletGpuRecord> meshletsCpu_;
     std::unordered_map<uint32_t, uint32_t> nodeById_;
     std::unordered_map<uint32_t, uint32_t> meshById_;
     std::vector<std::unique_ptr<SceneTexture>> textures_;

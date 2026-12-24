@@ -11,6 +11,8 @@ struct MeshAsset
 {
     uint32_t id = 0;
     uint32_t materialId = 0;
+    /// The game's LOD list: 0 always, 1 near (<600 m), 3 far (>550 m).
+    uint32_t lod = 0;
     std::vector<glm::vec3> positions;
     /// Per vertex, parallel to `positions`.
     std::vector<glm::vec4> colors;

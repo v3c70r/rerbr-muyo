@@ -97,9 +97,12 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         // vertices carry D3DCOLOR alpha 0, which the game's opaque shaders ignore.
         testAlpha = texel.a;
     }
-    if (material.alphaRef != RERBR_NO_TEXTURE && testAlpha * 255.0 <= float(material.alphaRef))
+    if (material.alphaRef != RERBR_NO_TEXTURE && (material.flags & RERBR_MATERIAL_SKY) == 0 &&
+        testAlpha * 255.0 <= float(material.alphaRef))
     {
-        // Texels at or below the reference are dropped, as the stage's object items are.
+        // Texels at or below the reference are dropped, as the stage's object
+        // items are. Sky materials keep every texel: the panorama strips'
+        // alpha is not an object cutout.
         color[pixel] = float4(0.015, 0.02, 0.035, 1.0);
         return;
     }
@@ -109,7 +112,10 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                                           mul(instance.world, positions[meshlet.range.x + local2]).xyz -
                                               mul(instance.world, positions[meshlet.range.x + local0]).xyz));
     const float3 lightDirection = normalize(float3(0.42, 0.38, 0.82));
-    const float lighting = 0.6 + 0.4 * abs(dot(normal, lightDirection));
+    // Sky geometry carries its light baked into the vertex colours (the game's
+    // sky shader is texture x colour): no sun term.
+    const float lighting = (material.flags & RERBR_MATERIAL_SKY) != 0 ? 1.0
+                                                                     : 0.6 + 0.4 * abs(dot(normal, lightDirection));
 
     color[pixel] = float4(albedoRgb * lighting, 1.0);
 }

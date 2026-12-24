@@ -24,6 +24,8 @@ struct ExportedMaterial
     uint32_t alphaRef = NO_TEXTURE;
     bool blend = false;
     bool cullBack = false;
+    /// Layer::Sky geometry: the resolve skips the sun term.
+    bool sky = false;
 
     static constexpr uint32_t NO_TEXTURE = 0xFFFFFFFFu;
 };

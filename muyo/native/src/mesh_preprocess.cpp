@@ -97,7 +97,7 @@ MeshStreams PreprocessMeshes(const std::vector<MeshAsset>& meshes)
             // `range.x` is the first vertex of this meshlet in the shared attribute streams.
             record.range = glm::uvec4(vertexOffset, triangleOffset, static_cast<uint32_t>(localVertices.size()),
                                       static_cast<uint32_t>(localTriangles.size()));
-            record.info = glm::uvec4(meshIndex, mesh.materialId, RERBR_MESHLET_FLAG_DOUBLE_SIDED, 0u);
+            record.info = glm::uvec4(meshIndex, mesh.materialId, RERBR_MESHLET_FLAG_DOUBLE_SIDED, mesh.lod);
             record.sphere = glm::vec4(center, radius);
             record.coneApex = glm::vec4(center, 0.5F);
             record.coneAxis = glm::vec4(0.0F, 0.0F, 1.0F, 0.0F);

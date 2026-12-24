@@ -7,7 +7,7 @@
 namespace
 {
 constexpr char kMagic[8] = {'R', 'E', 'R', 'B', 'R', 'S', 'C', 'N'};
-constexpr uint32_t kVersion = 2;
+constexpr uint32_t kVersion = 3;
 
 struct Reader
 {
@@ -88,6 +88,7 @@ StagePackage LoadStagePackage(const std::string& path)
         material.alphaRef = reader.U32();
         material.blend = reader.U32() != 0;
         material.cullBack = reader.U32() != 0;
+        material.sky = reader.U32() != 0;
         if ((material.texture0 != ExportedMaterial::NO_TEXTURE && material.texture0 >= textureCount) ||
             (material.texture1 != ExportedMaterial::NO_TEXTURE && material.texture1 >= textureCount))
         {
@@ -100,6 +101,7 @@ StagePackage LoadStagePackage(const std::string& path)
     {
         const uint32_t layer = reader.U32();
         const uint32_t materialIndex = reader.U32();
+        const uint32_t lod = reader.U32();
         const uint32_t vertexCount = reader.U32();
         const uint32_t indexCount = reader.U32();
         if (materialIndex >= materialCount) Fail("mesh names a material outside the table");
@@ -109,6 +111,7 @@ StagePackage LoadStagePackage(const std::string& path)
         MeshAsset mesh;
         mesh.id = index + 1;
         mesh.materialId = materialIndex;
+        mesh.lod = lod;
         mesh.positions.resize(vertexCount);
         mesh.colors.resize(vertexCount);
         mesh.uv0.resize(vertexCount);

@@ -98,6 +98,19 @@ std::vector<T> ReadBuffer(VkRenderDevice& device, IGraphResourceAllocator& alloc
     device.ExecuteImmediateCommand(
         [&](VkCommandBuffer commandBuffer)
         {
+            // Shader writes (compute atomics, shader stores) must be made
+            // visible to the transfer read: without this the copy can read
+            // the buffer's filled-but-unincremented state.
+            VkMemoryBarrier2 shaderBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            shaderBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            shaderBarrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            shaderBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+            shaderBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            VkDependencyInfo shaderDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            shaderDependency.memoryBarrierCount = 1;
+            shaderDependency.pMemoryBarriers = &shaderBarrier;
+            vkCmdPipelineBarrier2(commandBuffer, &shaderDependency);
+
             VkBufferCopy region{};
             region.size = bytes;
             vkCmdCopyBuffer(commandBuffer, source->buffer(), readback->buffer(), 1, &region);
@@ -282,6 +295,7 @@ float MaxAbsDifference(const glm::mat4& a, const glm::mat4& b)
 
 struct FrameResult
 {
+    uint32_t skyCount = 0;
     uint32_t drawCount = 0;
     std::vector<MeshletDrawData> draws;
     std::vector<float> color;
@@ -320,6 +334,15 @@ FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResou
     const std::vector<uint32_t> count =
         ReadBuffer<uint32_t>(device, graphAllocator, countResource, 1, "opaque draw count");
     result.drawCount = count[0];
+    {
+        // The sky stream's count lives in its own buffer (a heap handle binds
+        // a whole buffer).
+        const auto* skyCountResource =
+            dynamic_cast<const IGraphBuffer*>(builder.ResolveResource(RerbrOpaqueVisibility::kSkyDrawCount));
+        const std::vector<uint32_t> skyCounts =
+            ReadBuffer<uint32_t>(device, graphAllocator, skyCountResource, 1, "sky draw count");
+        result.skyCount = skyCounts[0];
+    }
     if (result.drawCount > scene.CandidateCount())
     {
         throw std::runtime_error("GPU emitted more mesh tasks than scene candidates");
@@ -346,6 +369,19 @@ FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResou
     result.checksum = Checksum(result.color);
     if (debugVisibility)
     {
+        const auto* materialsResource =
+            dynamic_cast<const IGraphBuffer*>(builder.ResolveResource(RerbrOpaqueVisibility::kMaterials));
+        const std::vector<OpaqueMaterial> gpuMaterials =
+            ReadBuffer<OpaqueMaterial>(device, graphAllocator, materialsResource, scene.MaterialCount(),
+                                       "debug materials");
+        uint32_t skyFlagged = 0;
+        for (const OpaqueMaterial& material : gpuMaterials) skyFlagged += (material.flags & RERBR_MATERIAL_SKY) != 0;
+        std::cout << "debug materials: " << gpuMaterials.size() << " entries, " << skyFlagged << " sky-flagged, flags:";
+        for (size_t index = 0; index < gpuMaterials.size() && index < 8; ++index)
+        {
+            std::cout << " " << gpuMaterials[index].flags;
+        }
+        std::cout << "\n";
         const auto* meshletImage =
             dynamic_cast<const IGraphImage*>(builder.ResolveResource(RerbrOpaqueVisibility::kVisibilityMeshlet));
         const auto* topologyImage =
@@ -813,7 +849,18 @@ int main(int argc, char** argv)
                     present.CreateSwapchain(device);
                 }
                 std::cout << "rerbr-muyo-spike: preprocessed " << scene.Meshes().size() << " meshes into "
-                          << scene.CandidateCount() << " meshlets\n";
+                          << scene.CandidateCount() << " meshlets (" << scene.SkyCandidateCount()
+                          << " sky candidates)\n";
+                {
+                    const MeshletGpuRecord& m0 = scene.Meshlet(0);
+                    const MeshletGpuRecord& m1 = scene.Meshlet(1);
+                    std::cout << "meshlet 0: range=" << m0.range[0] << "," << m0.range[1] << "," << m0.range[2] << ","
+                              << m0.range[3] << " info=" << m0.info[0] << "," << m0.info[1] << "," << m0.info[2] << ","
+                              << m0.info[3] << " sphere=" << m0.sphere[3] << "\n";
+                    std::cout << "meshlet 1: range=" << m1.range[0] << "," << m1.range[1] << "," << m1.range[2] << ","
+                              << m1.range[3] << " info=" << m1.info[0] << "," << m1.info[1] << "," << m1.info[2] << ","
+                              << m1.info[3] << " sphere=" << m1.sphere[3] << "\n";
+                }
                 const FileShaderSourceProvider shaderSource(ExecutableDirectory(argv[0]) / "shaders");
                 const VkExtent2D extent{package.width, package.height};
 
@@ -821,6 +868,31 @@ int main(int argc, char** argv)
                 camera.eye = package.eye;
                 camera.viewProjection = package.viewProjection;
                 camera.forward = package.forward;
+                // How many sky candidates pass the CPU frustum test? Same math
+                // as the cull shader.
+                uint32_t skyVisible = 0;
+                {
+                    const std::array<glm::vec4, 6> planes = ExtractReversedZFrustumPlanes(camera.viewProjection);
+                    for (uint32_t index = 0; index < scene.CandidateCount(); ++index)
+                    {
+                        const MeshletDrawData& candidate = scene.Candidates()[index];
+                        if (!(scene.MaterialFlags(candidate.materialIndex) & RERBR_MATERIAL_SKY)) continue;
+                        const MeshletGpuRecord meshlet = scene.Meshlet(candidate.meshletIndex);
+                        const glm::vec3 center = glm::vec3(scene.Nodes()[candidate.instanceIndex].world *
+                                                           glm::vec4(glm::vec3(meshlet.sphere), 1.0F));
+                        const float radius = meshlet.sphere.w;
+                        bool inFrustum = true;
+                        for (const glm::vec4& plane : planes)
+                        {
+                            if (glm::dot(glm::vec3(plane), center) + plane.w < -radius)
+                            {
+                                inFrustum = false;
+                                break;
+                            }
+                        }
+                        skyVisible += inFrustum;
+                    }
+                }
                 const FrameResult start = RenderFrame(scene, device, graphAllocator, heap, shaderSource, camera, extent,
                                                       FrameOutputPath(output, 0), /*debugVisibility=*/true,
                                                       presentMode ? &present : nullptr);
@@ -831,7 +903,9 @@ int main(int argc, char** argv)
                     ? RenderFrame(scene, device, graphAllocator, heap, shaderSource, camera, extent,
                                   FrameOutputPath(output, 0), false, &present)
                     : start;
-                std::cout << "start view: drawCount=" << start.drawCount << " of " << scene.CandidateCount()
+                std::cout << "start view: drawCount=" << start.drawCount << " skyCount=" << start.skyCount << " of "
+                          << scene.CandidateCount() << " (" << scene.SkyCandidateCount()
+                          << " sky candidates, " << skyVisible << " passing CPU frustum)"
                           << " meshlets, litPixels=" << start.litPixels << " of " << extent.width * extent.height
                           << " checksum=0x" << std::hex << start.checksum << std::dec << "\n";
                 if (start.drawCount == 0 || start.litPixels < extent.width * extent.height / 20)
