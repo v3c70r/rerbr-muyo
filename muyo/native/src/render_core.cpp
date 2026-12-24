@@ -236,7 +236,6 @@ float MaxAbsDifference(const glm::mat4& a, const glm::mat4& b)
 }
 
 
-void PresentColourImage(PresentContext& present, VkRenderDevice& device, const IGraphImage* color, VkExtent2D extent);
 
 FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResourceAllocator& graphAllocator,
                         DescriptorHeapService& heap, const FileShaderSourceProvider& shaderSource, const Camera& camera,
@@ -249,7 +248,10 @@ FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResou
         .descriptorHeap = &heap,
         .shaderSource = &shaderSource,
     });
-    AddOpaqueVisibilityPass(builder, device, scene, extent, camera.viewProjection, camera.eye);
+    auto view = std::make_shared<FrameView>();
+    view->viewProjection = camera.viewProjection;
+    view->eye = camera.eye;
+    AddOpaqueVisibilityPass(builder, device, scene, extent, view);
     builder.Build();
     builder.Execute();
 
@@ -547,7 +549,8 @@ FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResou
 /// readback) into the acquired swapchain image, presents, and keeps the
 /// window alive with repeat presents for a couple of seconds. The FIFO queue
 /// paces the loop at vsync.
-void PresentColourImage(PresentContext& present, VkRenderDevice& device, const IGraphImage* color, VkExtent2D extent)
+void PresentColourImage(PresentContext& present, VkRenderDevice& device, const IGraphImage* color, VkExtent2D extent,
+                        VkImageLayout colorLayout)
 {
     const auto blitAndFinish = [&](uint32_t imageIndex)
     {
@@ -560,6 +563,33 @@ void PresentColourImage(PresentContext& present, VkRenderDevice& device, const I
         VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(commandBuffer, &beginInfo);
+        const bool fromGeneral = colorLayout == VK_IMAGE_LAYOUT_GENERAL;
+        if (fromGeneral)
+        {
+            // Straight after the resolve the colour image is a GENERAL storage
+            // write; the blit reads it as a transfer source.
+            const auto colourBarrier = [&](VkImageLayout oldLayout, VkImageLayout newLayout,
+                                            VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+                                            VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess)
+            {
+                VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                barrier.srcStageMask = srcStage;
+                barrier.dstStageMask = dstStage;
+                barrier.srcAccessMask = srcAccess;
+                barrier.dstAccessMask = dstAccess;
+                barrier.oldLayout = oldLayout;
+                barrier.newLayout = newLayout;
+                barrier.image = color->getImage();
+                barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                dependency.imageMemoryBarrierCount = 1;
+                dependency.pImageMemoryBarriers = &barrier;
+                vkCmdPipelineBarrier2(commandBuffer, &dependency);
+            };
+            colourBarrier(VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        }
             {
                 VkImageMemoryBarrier2 destinationBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
                 destinationBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
@@ -601,6 +631,23 @@ void PresentColourImage(PresentContext& present, VkRenderDevice& device, const I
                 presentDependency.imageMemoryBarrierCount = 1;
                 presentDependency.pImageMemoryBarriers = &presentBarrier;
                 vkCmdPipelineBarrier2(commandBuffer, &presentDependency);
+        }
+        if (fromGeneral)
+        {
+            // Back to the layout the graph's resolve left, for the next execution.
+            VkImageMemoryBarrier2 restore{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            restore.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+            restore.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            restore.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            restore.dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
+            restore.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            restore.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            restore.image = color->getImage();
+            restore.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkDependencyInfo restoreDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            restoreDependency.imageMemoryBarrierCount = 1;
+            restoreDependency.pImageMemoryBarriers = &restore;
+            vkCmdPipelineBarrier2(commandBuffer, &restoreDependency);
         }
         vkEndCommandBuffer(commandBuffer);
 

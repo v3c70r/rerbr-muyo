@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <glm/glm.hpp>
 #include <vulkan/vulkan.h>
 
@@ -48,9 +49,18 @@ inline constexpr const char* kResolveNode = "RerbrOpaqueResolve";
 /// the opaque pass pushes the same planes to the cull shader.
 std::array<glm::vec4, 6> ExtractReversedZFrustumPlanes(const glm::mat4& viewProjection);
 
+/// The camera one execution of the frame graph sees. The nodes read it when
+/// they execute, so a graph declared once renders every frame: the caller
+/// updates it between executions and never rebuilds the graph.
+struct FrameView
+{
+    glm::mat4 viewProjection{1.0F};
+    glm::vec3 eye{0.0F};
+};
+
 /// Declare one opaque frame graph over the persistent scene buffers:
-/// optional sparse instance COPY -> compute cull -> GPU-written indirect
-/// mesh-task count -> mesh-shader visibility buffer -> compute colour resolve.
+/// sparse instance COPY (the scene's pending ranges when the node executes)
+/// -> compute cull -> GPU-written indirect mesh-task count -> mesh-shader
+/// visibility buffer -> compute colour resolve.
 void AddOpaqueVisibilityPass(Muyo::RenderGraph::RenderGraphBuilder& builder, const Muyo::VkRenderDevice& device,
-                             RenderScene& scene, VkExtent2D extent, const glm::mat4& viewProjection,
-                             const glm::vec3& cameraPosition);
+                             RenderScene& scene, VkExtent2D extent, const std::shared_ptr<FrameView>& view);

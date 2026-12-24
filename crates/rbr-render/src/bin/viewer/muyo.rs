@@ -109,6 +109,7 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
     // Windowed: present frames until the window closes (Escape or its close button) or `--quit-after S` elapses.
     let opened = Instant::now();
     let deadline = args.quit_after.map(|(seconds, _)| seconds);
+    let mut frames = 0u64;
     loop {
         if let Some(seconds) = deadline {
             if opened.elapsed().as_secs_f32() >= seconds {
@@ -118,11 +119,18 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
         if !session.present_frame()? {
             break;
         }
+        frames += 1;
     }
+    // One readback of the last presented frame, for the closing report (the
+    // frame path itself reads nothing back).
+    let mut last = vec![0u8; width as usize * height as usize * 4];
+    session.readback_rgba(&mut last)?;
     let stats = session.stats();
     eprintln!(
-        "viewer: muyo: window closed after {:.1}s: {} opaque + {} sky mesh tasks, {} candidate meshlets, {} pixels lit",
+        "viewer: muyo: window closed after {:.1}s and {frames} frames ({:.0} frames/s): {} opaque + {} sky mesh \
+         tasks, {} candidate meshlets, {} pixels lit",
         opened.elapsed().as_secs_f32(),
+        frames as f32 / opened.elapsed().as_secs_f32().max(0.001),
         stats.opaque_draw_count,
         stats.sky_draw_count,
         stats.candidate_count,

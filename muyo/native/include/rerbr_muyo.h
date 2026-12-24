@@ -32,7 +32,7 @@ extern "C"
 #endif
 
 /* Bump on any ABI change (signature, struct layout, behaviour of an entry). */
-#define RERBR_MUYO_ABI_VERSION 1u
+#define RERBR_MUYO_ABI_VERSION 2u
 
 /* Capability bits returned by rerbr_muyo_probe. The backend is usable only
  * when all three Vulkan feature bits are present. */
@@ -106,6 +106,11 @@ RERBR_MUYO_API int rerbr_muyo_render_rgba(RerbrMuyo* handle, uint8_t* out, size_
  * closed (Escape or the close button), -1 on error. */
 RERBR_MUYO_API int rerbr_muyo_present_frame(RerbrMuyo* handle, char* error, uint32_t error_capacity);
 
+/* Reads the last frame's colour back as RGBA8 (width * height * 4 bytes), after a
+ * render_rgba or a presented frame. A readback: for screenshots and tests. */
+RERBR_MUYO_API int rerbr_muyo_readback_rgba(RerbrMuyo* handle, uint8_t* out, size_t out_capacity, char* error,
+                                           uint32_t error_capacity);
+
 /* Counters and geometry of the last rendered frame (debugging and tests):
  * what the GPU cull emitted and how many pixels the resolve lit. */
 typedef struct RerbrMuyoFrameStats
@@ -113,7 +118,10 @@ typedef struct RerbrMuyoFrameStats
     uint32_t opaque_draw_count;
     uint32_t sky_draw_count;
     uint32_t candidate_count;
+    /* Pixels the last colour readback lit (0 when none ran: lit_valid is 0). */
     uint32_t lit_pixels;
+    /* Non-zero once a colour readback (render_rgba, readback_rgba) filled lit_pixels. */
+    uint32_t lit_valid;
     uint32_t width;
     uint32_t height;
 } RerbrMuyoFrameStats;

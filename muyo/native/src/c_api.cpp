@@ -122,6 +122,9 @@ struct RerbrMuyo
     std::unique_ptr<VkGraphResourceAllocator> graphAllocator;
     std::unique_ptr<FileShaderSourceProvider> shaderSource;
     std::unique_ptr<RenderScene> scene;
+    // Declared once per loaded package and executed per frame. Destroyed
+    // first: it borrows the allocator, heap and shader source below it.
+    std::unique_ptr<rerbr::FrameRenderer> frame;
     std::unique_ptr<PresentContext> present;
     bool deviceReady = false;
     bool poolsReady = false;
@@ -159,6 +162,7 @@ RerbrMuyo::~RerbrMuyo()
             present->DestroyWindowAndSurface(device);
         }
         present.reset();
+        frame.reset();
         scene.reset();
         shaderSource.reset();
         graphAllocator.reset();
@@ -333,6 +337,7 @@ extern "C"
                                                         std::to_string(package.height) + " but the session is " +
                                                         std::to_string(handle->width) + "x" + std::to_string(handle->height));
                            }
+                           handle->frame.reset();
                            handle->scene.reset();
                            handle->scene = std::make_unique<RenderScene>();
                            handle->scene->BuildFromPackage(package, handle->device, handle->memoryAllocator,
@@ -342,6 +347,9 @@ extern "C"
                                handle->present->SetClientSize(package.width, package.height);
                                handle->present->CreateSwapchain(handle->device);
                            }
+                           handle->frame = std::make_unique<rerbr::FrameRenderer>(
+                               *handle->scene, handle->device, *handle->graphAllocator, *handle->heap,
+                               *handle->shaderSource, handle->extent);
                            handle->camera.eye = package.eye;
                            handle->camera.forward = glm::normalize(package.forward);
                            handle->camera.viewProjection = package.viewProjection;
@@ -397,22 +405,21 @@ extern "C"
                            {
                                throw std::runtime_error("out buffer is smaller than width*height*4");
                            }
-                           const rerbr::FrameResult frame =
-                               rerbr::RenderFrame(*handle->scene, handle->device, *handle->graphAllocator, *handle->heap,
-                                                  *handle->shaderSource, handle->camera, handle->extent,
-                                                  std::filesystem::path{}, /*debugVisibility=*/false, nullptr);
-                           const size_t pixels = static_cast<size_t>(handle->width) * handle->height;
-                           for (size_t pixel = 0; pixel < pixels; ++pixel)
-                           {
-                               out[pixel * 4 + 0] = rerbr::EncodeSrgb(frame.color[pixel * 4 + 0]);
-                               out[pixel * 4 + 1] = rerbr::EncodeSrgb(frame.color[pixel * 4 + 1]);
-                               out[pixel * 4 + 2] = rerbr::EncodeSrgb(frame.color[pixel * 4 + 2]);
-                               out[pixel * 4 + 3] = 255;
-                           }
-                           handle->stats.opaque_draw_count = frame.drawCount;
-                           handle->stats.sky_draw_count = frame.skyCount;
+                           // The frame path: execute, then read the colour back for the
+                           // caller (a screenshot, never a presented frame).
+                           handle->frame->Render(handle->camera);
+                           const std::vector<uint8_t> rgba = handle->frame->ReadColorRgba8();
+                           std::memcpy(out, rgba.data(), rgba.size());
+                           handle->frame->ReadDrawCounts(handle->stats.opaque_draw_count, handle->stats.sky_draw_count);
                            handle->stats.candidate_count = handle->scene->CandidateCount();
-                           handle->stats.lit_pixels = frame.litPixels;
+                           // The resolve's background colour quantises to (4, 5, 9).
+                           uint32_t lit = 0;
+                           for (size_t pixel = 0; pixel < rgba.size() / 4; ++pixel)
+                           {
+                               lit += rgba[pixel * 4 + 0] != 4 || rgba[pixel * 4 + 1] != 5 || rgba[pixel * 4 + 2] != 9;
+                           }
+                           handle->stats.lit_pixels = lit;
+                           handle->stats.lit_valid = 1;
                            handle->stats.width = handle->width;
                            handle->stats.height = handle->height;
                        });
@@ -487,16 +494,10 @@ extern "C"
             handle->camera.forward = ForwardOf(handle->yaw, handle->pitch);
             handle->camera.viewProjection = handle->projection * StageViewMatrix(handle->camera.eye, handle->camera.forward);
 #endif
-            const rerbr::FrameResult frame =
-                rerbr::RenderFrame(*handle->scene, handle->device, *handle->graphAllocator, *handle->heap,
-                                   *handle->shaderSource, handle->camera, handle->extent, std::filesystem::path{},
-                                   /*debugVisibility=*/false, handle->present.get());
-            handle->stats.opaque_draw_count = frame.drawCount;
-            handle->stats.sky_draw_count = frame.skyCount;
-            handle->stats.candidate_count = handle->scene->CandidateCount();
-            handle->stats.lit_pixels = frame.litPixels;
-            handle->stats.width = handle->width;
-            handle->stats.height = handle->height;
+            // The presented frame: execute and blit to the swapchain. No readback, so
+            // the GPU's counts stay on the GPU (rerbr_muyo_last_frame_stats reads them
+            // on request).
+            handle->frame->Render(handle->camera, handle->present.get());
             return 1;
         }
         catch (const std::exception& exception)
@@ -511,9 +512,47 @@ extern "C"
         }
     }
 
+    int rerbr_muyo_readback_rgba(RerbrMuyo* handle, uint8_t* out, size_t out_capacity, char* error,
+                                 uint32_t error_capacity)
+    {
+        return Guarded(error, error_capacity,
+                       [&]
+                       {
+                           if (handle == nullptr) throw std::runtime_error("handle is null");
+                           if (handle->frame == nullptr) throw std::runtime_error("no package loaded");
+                           if (out == nullptr) throw std::runtime_error("out is null");
+                           const size_t needed = static_cast<size_t>(handle->width) * handle->height * 4;
+                           if (out_capacity < needed) throw std::runtime_error("out buffer is smaller than width*height*4");
+                           handle->frame->WaitIdle();
+                           const std::vector<uint8_t> rgba = handle->frame->ReadColorRgba8();
+                           std::memcpy(out, rgba.data(), rgba.size());
+                           // The resolve's background colour quantises to (4, 5, 9).
+                           uint32_t lit = 0;
+                           for (size_t pixel = 0; pixel < rgba.size() / 4; ++pixel)
+                           {
+                               lit += rgba[pixel * 4 + 0] != 4 || rgba[pixel * 4 + 1] != 5 || rgba[pixel * 4 + 2] != 9;
+                           }
+                           handle->stats.lit_pixels = lit;
+                           handle->stats.lit_valid = 1;
+                       });
+    }
+
     int rerbr_muyo_last_frame_stats(RerbrMuyo* handle, RerbrMuyoFrameStats* stats)
     {
         if (handle == nullptr || stats == nullptr) return RERBR_MUYO_ERROR;
+        // An explicit debug readback of the last frame's GPU cull counts.
+        if (handle->frame != nullptr)
+        {
+            try
+            {
+                handle->frame->ReadDrawCounts(handle->stats.opaque_draw_count, handle->stats.sky_draw_count);
+                handle->stats.candidate_count = handle->scene == nullptr ? 0 : handle->scene->CandidateCount();
+            }
+            catch (...)
+            {
+                return RERBR_MUYO_ERROR;
+            }
+        }
         *stats = handle->stats;
         return RERBR_MUYO_OK;
     }

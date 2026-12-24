@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The ABI version this binding was written against (`RERBR_MUYO_ABI_VERSION`).
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 pub const CAP_MESH_SHADER: u32 = 1 << 0;
 pub const CAP_DESCRIPTOR_HEAP: u32 = 1 << 1;
 pub const CAP_UNTYPED_POINTERS: u32 = 1 << 2;
@@ -37,6 +37,9 @@ pub struct FrameStats {
     pub sky_draw_count: u32,
     pub candidate_count: u32,
     pub lit_pixels: u32,
+    /// Non-zero once a colour readback filled `lit_pixels` (a presented frame
+    /// alone does not: the window path reads nothing back).
+    pub lit_valid: u32,
     pub width: u32,
     pub height: u32,
 }
@@ -63,6 +66,7 @@ pub struct MuyoLibrary {
     load_package: FnLoadPackage,
     set_view: FnSetView,
     render_rgba: FnRenderRgba,
+    readback_rgba: FnRenderRgba,
     present_frame: FnPresentFrame,
     last_frame_stats: FnLastFrameStats,
     path: PathBuf,
@@ -82,7 +86,8 @@ impl MuyoLibrary {
         }
         let library =
             unsafe { libloading::Library::new(path) }.map_err(|error| format!("{}: {error}", path.display()))?;
-        let (abi_version, probe, create, destroy, load_package, set_view, render_rgba, present_frame, last_frame_stats) = unsafe {
+        let (abi_version, probe, create, destroy, load_package, set_view, render_rgba, readback_rgba, present_frame, last_frame_stats) =
+            unsafe {
             (
                 symbol::<FnAbiVersion>(&library, b"rerbr_muyo_abi_version\0")?,
                 symbol::<FnProbe>(&library, b"rerbr_muyo_probe\0")?,
@@ -91,6 +96,7 @@ impl MuyoLibrary {
                 symbol::<FnLoadPackage>(&library, b"rerbr_muyo_load_package\0")?,
                 symbol::<FnSetView>(&library, b"rerbr_muyo_set_view\0")?,
                 symbol::<FnRenderRgba>(&library, b"rerbr_muyo_render_rgba\0")?,
+                symbol::<FnRenderRgba>(&library, b"rerbr_muyo_readback_rgba\0")?,
                 symbol::<FnPresentFrame>(&library, b"rerbr_muyo_present_frame\0")?,
                 symbol::<FnLastFrameStats>(&library, b"rerbr_muyo_last_frame_stats\0")?,
             )
@@ -111,6 +117,7 @@ impl MuyoLibrary {
             load_package,
             set_view,
             render_rgba,
+            readback_rgba,
             present_frame,
             last_frame_stats,
             path: path.to_owned(),
@@ -241,24 +248,27 @@ impl Session {
     /// Renders one frame off-screen and fills `rgba_out` (`width * height * 4`
     /// bytes, R,G,B,255 per pixel).
     pub fn render_rgba(&self, rgba_out: &mut [u8]) -> Result<(), String> {
+        self.rgba(self.library.render_rgba, rgba_out, "render_rgba")
+    }
+
+    /// Reads the last frame's colour back as RGBA8 (`width * height * 4` bytes),
+    /// after a presented frame too. A readback, for screenshots and tests.
+    pub fn readback_rgba(&self, rgba_out: &mut [u8]) -> Result<(), String> {
+        self.rgba(self.library.readback_rgba, rgba_out, "readback_rgba")
+    }
+
+    fn rgba(&self, entry: FnRenderRgba, rgba_out: &mut [u8], name: &str) -> Result<(), String> {
         let needed = self.width as usize * self.height as usize * 4;
         if rgba_out.len() < needed {
-            return Err(format!("muyo: render_rgba buffer {} bytes, needs {needed}", rgba_out.len()));
+            return Err(format!("muyo: {name} buffer {} bytes, needs {needed}", rgba_out.len()));
         }
         let mut error = [0 as c_char; 1024];
-        let result = unsafe {
-            (self.library.render_rgba)(
-                self.handle,
-                rgba_out.as_mut_ptr(),
-                rgba_out.len(),
-                error.as_mut_ptr(),
-                error.len() as u32,
-            )
-        };
+        let result =
+            unsafe { entry(self.handle, rgba_out.as_mut_ptr(), rgba_out.len(), error.as_mut_ptr(), error.len() as u32) };
         if result == 0 {
             Ok(())
         } else {
-            Err(format!("muyo: render_rgba failed: {}", error_text(&error)))
+            Err(format!("muyo: {name} failed: {}", error_text(&error)))
         }
     }
 
@@ -275,7 +285,9 @@ impl Session {
         }
     }
 
-    /// Counters of the last rendered frame.
+    /// Counters of the last rendered frame. This reads the GPU cull's counts back
+    /// (waiting for the frame), so it is for debug output, not for every frame;
+    /// `lit_pixels` holds a value only after a colour readback (`lit_valid`).
     pub fn stats(&self) -> FrameStats {
         let mut stats = FrameStats::default();
         let result = unsafe { (self.library.last_frame_stats)(self.handle, &mut stats) };

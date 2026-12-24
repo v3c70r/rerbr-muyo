@@ -103,6 +103,7 @@ add_custom_target(rerbr_muyo_shaders DEPENDS ${RERBR_MUYO_SPIRV})
 set(RERBR_MUYO_CORE_SOURCES
     src/mesh_preprocess.cpp
     src/opaque_visibility.cpp
+    src/frame_renderer.cpp
     src/present.cpp
     src/render_core.cpp
     src/scene.cpp

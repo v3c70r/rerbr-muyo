@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -19,6 +20,7 @@
 #include <glm/glm.hpp>
 
 #include "DescriptorHeapService.h"
+#include "RenderGraph/RenderGraphBuilder.h"
 #include "RenderGraph/RenderGraphResources.h"
 #include "RenderGraph/ShaderSourceProvider.h"
 #include "VkGraphResourceAllocator.h"
@@ -77,12 +79,56 @@ struct FrameResult
     uint32_t litPixels = 0;
 };
 
-void PresentColourImage(PresentContext& present, VkRenderDevice& device, const IGraphImage* color, VkExtent2D extent);
+/// Blits the resolved colour into the acquired swapchain image and presents.
+/// `colorLayout` is the colour image's current layout: TRANSFER_SRC_OPTIMAL
+/// after a readback, GENERAL straight after the resolve; in the latter case
+/// the image is barriered to TRANSFER_SRC for the blit and back to GENERAL
+/// afterwards, so the graph finds the layout it left it in.
+void PresentColourImage(PresentContext& present, VkRenderDevice& device, const IGraphImage* color, VkExtent2D extent,
+                        VkImageLayout colorLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
 FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResourceAllocator& graphAllocator,
                         DescriptorHeapService& heap, const FileShaderSourceProvider& shaderSource, const Camera& camera,
                         VkExtent2D extent, const std::filesystem::path& outputPath, bool debugVisibility = false,
                         PresentContext* present = nullptr);
+
+/// A frame graph declared once and executed per frame: the session's render
+/// path. Every frame updates the camera and executes; nothing is read back, so
+/// the GPU's draw counts stay on the GPU (Muyo reuses the compiled pipelines
+/// and the transient arenas across executions of one builder). The readbacks
+/// below are for screenshots and explicit debug counters only.
+class FrameRenderer
+{
+public:
+    FrameRenderer(RenderScene& scene, VkRenderDevice& device, VkGraphResourceAllocator& graphAllocator,
+                  DescriptorHeapService& heap, const FileShaderSourceProvider& shaderSource, VkExtent2D extent);
+    ~FrameRenderer();
+    FrameRenderer(const FrameRenderer&) = delete;
+    FrameRenderer& operator=(const FrameRenderer&) = delete;
+
+    /// Executes one frame from `camera` and, with a present context, blits it
+    /// to the swapchain and presents. Returns once the frame is on screen.
+    void Render(const Camera& camera, PresentContext* present = nullptr);
+    /// Waits for every execution to finish (before a readback).
+    void WaitIdle();
+    /// The GPU cull's counts of the last executed frame (a readback).
+    void ReadDrawCounts(uint32_t& opaque, uint32_t& sky);
+    /// The last executed frame's colour as RGBA8 (`width * height * 4`; a
+    /// readback that leaves the colour image in TRANSFER_SRC_OPTIMAL).
+    std::vector<uint8_t> ReadColorRgba8();
+    uint32_t Width() const { return extent_.width; }
+    uint32_t Height() const { return extent_.height; }
+
+private:
+    VkExtent2D extent_{};
+    VkRenderDevice& device_;
+    VkGraphResourceAllocator& allocator_;
+    std::shared_ptr<FrameView> view_;
+    std::unique_ptr<RenderGraphBuilder> builder_;
+    const IGraphImage* ColorImage() const;
+    void TransitionColor(VkImageLayout oldLayout, VkImageLayout newLayout, VkPipelineStageFlags2 srcStage,
+                         VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess);
+};
 
 // The template body lives in the header so callers in both binaries can
 // instantiate it; the non-template functions are in render_core.cpp.
