@@ -389,6 +389,8 @@ impl Default for Args {
 /// `--help`'s text.
 pub const USAGE: &str = "usage: RBR_DATA=<install> [RBR_PATCH=<patch>] viewer [STAGE] [OPTIONS] [--live COMMAND...]
   STAGE: track-NN_X (default track-10_O), a RallySimFans stage folder, or the path of its files without the extension
+  renderer:   --backend wgpu|muyo (or --muyo): the shipping wgpu renderer (default), or the experimental GPU-driven
+              Muyo stage backend (stage-only, GPU-driven mesh shaders, rerbr_muyo.dll beside the build); see muyo/README.md
   car:        --car NAME [--rsf-car ID|PACK | --car-pack DIR|--car-spec FILE --car-model PATH [--car-bank PATH] [--car-volumes M,E,T,X,G,B,F,I,W,D] [--car-key KEY]] [--car-skin DIR|none]
               [--car-year YEAR]  --tyre 0..6  --tyres ours|model
               --damage ZONE:VALUE,...  --crack CODE:INDEX,...
