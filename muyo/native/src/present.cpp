@@ -17,6 +17,20 @@ namespace
 {
 constexpr wchar_t kWindowClassName[] = L"rerbr-muyo-spike-window";
 
+#ifdef _WIN32
+LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    if (message == WM_CLOSE || message == WM_DESTROY)
+    {
+        // The owner pumps messages and stops when WM_QUIT arrives; the window
+        // itself is destroyed in DestroyWindowAndSurface.
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+#endif
+
 [[noreturn]] void Fail(const std::string& message) { throw std::runtime_error("present: " + message); }
 }  // namespace
 
@@ -30,7 +44,7 @@ bool PresentContext::Initialize(void* hinstance, void* hwndParent, Muyo::VkRende
     {
         WNDCLASSEXW windowClass{sizeof(WNDCLASSEXW)};
         windowClass.style = CS_HREDRAW | CS_VREDRAW;
-        windowClass.lpfnWndProc = DefWindowProcW;
+        windowClass.lpfnWndProc = WindowProc;
         windowClass.hInstance = static_cast<HINSTANCE>(hinstance);
         windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         windowClass.lpszClassName = kWindowClassName;
@@ -161,12 +175,27 @@ void PresentContext::Present(Muyo::VkRenderDevice& device)
     acquired_ = UINT32_MAX;
 }
 
+void PresentContext::SetTitle(const char* utf8)
+{
+#ifdef _WIN32
+    if (hwnd_ == nullptr || utf8 == nullptr) return;
+    const int wide = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+    if (wide <= 0) return;
+    std::wstring title(static_cast<size_t>(wide - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, title.data(), wide);
+    SetWindowTextW(static_cast<HWND>(hwnd_), title.c_str());
+#else
+    (void)utf8;
+#endif
+}
+
 bool PresentContext::PumpMessages()
 {
 #ifdef _WIN32
     MSG message{};
     while (PeekMessageW(&message, static_cast<HWND>(hwnd_), 0, 0, PM_REMOVE))
     {
+        if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE) quit_ = true;
         TranslateMessage(&message);
         DispatchMessageW(&message);
         if (message.message == WM_QUIT) quit_ = true;

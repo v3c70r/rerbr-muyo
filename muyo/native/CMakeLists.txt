@@ -100,14 +100,18 @@ list(APPEND RERBR_MUYO_SPIRV "${_frag_out}")
 
 add_custom_target(rerbr_muyo_shaders DEPENDS ${RERBR_MUYO_SPIRV})
 
-add_executable(rerbr-muyo-spike
-    src/main.cpp
+set(RERBR_MUYO_CORE_SOURCES
     src/mesh_preprocess.cpp
     src/opaque_visibility.cpp
     src/present.cpp
+    src/render_core.cpp
     src/scene.cpp
     src/stage_package.cpp
     src/texture.cpp)
+
+add_executable(rerbr-muyo-spike
+    src/main.cpp
+    ${RERBR_MUYO_CORE_SOURCES})
 add_dependencies(rerbr-muyo-spike rerbr_muyo_shaders)
 target_include_directories(rerbr-muyo-spike PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -115,7 +119,7 @@ target_include_directories(rerbr-muyo-spike PRIVATE
 target_include_directories(rerbr-muyo-spike SYSTEM PRIVATE "${RERBR_GLM_INCLUDE_DIR}")
 target_link_libraries(rerbr-muyo-spike PRIVATE muyo_rg)
 if (WIN32)
-    set_source_files_properties(src/main.cpp src/present.cpp PROPERTIES
+    set_source_files_properties(src/main.cpp src/present.cpp src/render_core.cpp PROPERTIES
         COMPILE_DEFINITIONS "VK_USE_PLATFORM_WIN32_KHR;UNICODE;_UNICODE")
     target_link_libraries(rerbr-muyo-spike PRIVATE user32 gdi32)
 endif()
@@ -127,4 +131,35 @@ set_target_properties(rerbr-muyo-spike PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${RERBR_MUYO_BIN}")
 if (MSVC)
     target_compile_options(rerbr-muyo-spike PRIVATE /W4 /permissive-)
+endif()
+
+# The C ABI shared library the Rust viewer loads (`include/rerbr_muyo.h`,
+# `rerbr_muyo.dll`): the same core plus the session entry points. Its
+# compiled shaders live in `bin/shaders`, beside the DLL.
+add_library(rerbr_muyo SHARED
+    src/c_api.cpp
+    ${RERBR_MUYO_CORE_SOURCES})
+add_dependencies(rerbr_muyo rerbr_muyo_shaders)
+target_include_directories(rerbr_muyo PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${RERBR_MUYO_SHADER_SOURCE}")
+target_include_directories(rerbr_muyo SYSTEM PRIVATE "${RERBR_GLM_INCLUDE_DIR}")
+target_link_libraries(rerbr_muyo PRIVATE muyo_rg)
+target_compile_definitions(rerbr_muyo PRIVATE RERBR_MUYO_BUILDING_DLL)
+if (WIN32)
+    set_source_files_properties(src/c_api.cpp src/present.cpp src/render_core.cpp PROPERTIES
+        COMPILE_DEFINITIONS "VK_USE_PLATFORM_WIN32_KHR;UNICODE;_UNICODE")
+    target_link_libraries(rerbr_muyo PRIVATE user32 gdi32)
+endif()
+set_target_properties(rerbr_muyo PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${RERBR_MUYO_BIN}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${RERBR_MUYO_BIN}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${RERBR_MUYO_BIN}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${RERBR_MUYO_BIN}"
+    RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${RERBR_MUYO_BIN}"
+    LIBRARY_OUTPUT_DIRECTORY "${RERBR_MUYO_BIN}"
+    ARCHIVE_OUTPUT_DIRECTORY "${RERBR_MUYO_BIN}")
+if (MSVC)
+    target_compile_options(rerbr_muyo PRIVATE /W4 /permissive-)
 endif()

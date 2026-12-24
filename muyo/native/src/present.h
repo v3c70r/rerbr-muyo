@@ -37,8 +37,12 @@ public:
     /// completed (the spike waits on the GPU before presenting).
     void Present(Muyo::VkRenderDevice& device);
     /// Pumps the window's message queue. Returns false when the user closed
-    /// the window.
+    /// the window (close button or Escape).
     bool PumpMessages();
+    /// Sets the window title (UTF-8).
+    void SetTitle(const char* utf8);
+    /// The Win32 window handle (nullptr off Windows) for input queries.
+    void* GetWindow() const { return hwnd_; }
 
     VkSurfaceKHR GetSurface() const { return surface_; }
     /// The semaphore the last `Acquire` waits/signals on; a submission that
