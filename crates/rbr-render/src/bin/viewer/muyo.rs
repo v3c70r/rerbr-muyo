@@ -50,16 +50,17 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
         info.width, info.height, info.draws, info.skipped_draws, info.materials, info.textures, info.triangles
     );
 
-    // The camera: `--camera` as given, else the stage's start pose (eye raised as the viewer's free-fly does).
+    // The camera: `--camera` as given, else the stage's start pose (eye raised as the viewer's free-fly does);
+    // `--fov` is the horizontal field of view in both cases (its default is `coords::FOV_DEGREES`).
     let (eye, forward, fov) = match args.camera {
         Some(camera) => (camera.position.to_array(), camera.forward().to_array(), args.fov),
         None => match stage.start {
             Some(pose) => (
                 (pose.position + glam::Vec3::Y * muyo_package::EYE_HEIGHT).to_array(),
                 pose.forward.normalize_or_zero().to_array(),
-                rbr_render::coords::FOV_DEGREES.to_radians(),
+                args.fov,
             ),
-            None => ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], rbr_render::coords::FOV_DEGREES.to_radians()),
+            None => ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], args.fov),
         },
     };
     let aspect = width as f32 / height as f32;
