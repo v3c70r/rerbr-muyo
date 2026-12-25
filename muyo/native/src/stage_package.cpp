@@ -7,7 +7,7 @@
 namespace
 {
 constexpr char kMagic[8] = {'R', 'E', 'R', 'B', 'R', 'S', 'C', 'N'};
-constexpr uint32_t kVersion = 3;
+constexpr uint32_t kVersion = 4;
 
 struct Reader
 {
@@ -66,7 +66,23 @@ StagePackage LoadStagePackage(const std::string& path)
     const float fy = reader.F32();
     const float fz = reader.F32();
     package.forward = glm::vec3(fx, fy, fz);
-
+    // The atmosphere: six float4 rows, read into an array first (row order is the
+    // file's; argument evaluation order is not).
+    glm::vec4 rows[6];
+    for (glm::vec4& row : rows)
+    {
+        const float x = reader.F32();
+        const float y = reader.F32();
+        const float z = reader.F32();
+        const float w = reader.F32();
+        row = glm::vec4(x, y, z, w);
+    }
+    package.atmosphere.sun = rows[0];
+    package.atmosphere.fog = rows[1];
+    package.atmosphere.zenith = rows[2];
+    package.atmosphere.ambient = rows[3];
+    package.atmosphere.diffuse = rows[4];
+    package.atmosphere.params = rows[5];
     for (uint32_t index = 0; index < textureCount; ++index)
     {
         ExportedTexture texture;

@@ -43,6 +43,8 @@ struct StagePackage
     glm::mat4 projection{1.0F};
     glm::vec3 eye{0.0F};
     glm::vec3 forward{0.0F, 0.0F, 1.0F};
+    /// The stage's light and haze (the weather row): the sky, the fog and the sun.
+    Atmosphere atmosphere{};
     uint32_t width = 0;
     uint32_t height = 0;
     /// Meshes whose draws blend (layer 2); the opaque pass skips them.

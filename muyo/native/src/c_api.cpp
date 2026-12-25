@@ -408,18 +408,12 @@ extern "C"
                            // The frame path: execute, then read the colour back for the
                            // caller (a screenshot, never a presented frame).
                            handle->frame->Render(handle->camera);
-                           const std::vector<uint8_t> rgba = handle->frame->ReadColorRgba8();
+                           const std::vector<uint8_t> rgba =
+                               handle->frame->ReadColorRgba8(&handle->stats.covered_pixels);
                            std::memcpy(out, rgba.data(), rgba.size());
                            handle->frame->ReadDrawCounts(handle->stats.opaque_draw_count, handle->stats.sky_draw_count);
                            handle->stats.candidate_count = handle->scene->CandidateCount();
-                           // The resolve's background colour quantises to (4, 5, 9).
-                           uint32_t lit = 0;
-                           for (size_t pixel = 0; pixel < rgba.size() / 4; ++pixel)
-                           {
-                               lit += rgba[pixel * 4 + 0] != 4 || rgba[pixel * 4 + 1] != 5 || rgba[pixel * 4 + 2] != 9;
-                           }
-                           handle->stats.lit_pixels = lit;
-                           handle->stats.lit_valid = 1;
+                           handle->stats.coverage_valid = 1;
                            handle->stats.width = handle->width;
                            handle->stats.height = handle->height;
                        });
@@ -524,16 +518,10 @@ extern "C"
                            const size_t needed = static_cast<size_t>(handle->width) * handle->height * 4;
                            if (out_capacity < needed) throw std::runtime_error("out buffer is smaller than width*height*4");
                            handle->frame->WaitIdle();
-                           const std::vector<uint8_t> rgba = handle->frame->ReadColorRgba8();
+                           const std::vector<uint8_t> rgba =
+                               handle->frame->ReadColorRgba8(&handle->stats.covered_pixels);
                            std::memcpy(out, rgba.data(), rgba.size());
-                           // The resolve's background colour quantises to (4, 5, 9).
-                           uint32_t lit = 0;
-                           for (size_t pixel = 0; pixel < rgba.size() / 4; ++pixel)
-                           {
-                               lit += rgba[pixel * 4 + 0] != 4 || rgba[pixel * 4 + 1] != 5 || rgba[pixel * 4 + 2] != 9;
-                           }
-                           handle->stats.lit_pixels = lit;
-                           handle->stats.lit_valid = 1;
+                           handle->stats.coverage_valid = 1;
                        });
     }
 

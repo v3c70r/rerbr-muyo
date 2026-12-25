@@ -94,14 +94,14 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let stats = session.stats();
         eprintln!(
-            "viewer: muyo: wrote {} ({}x{}): {} opaque + {} sky mesh tasks, {} candidate meshlets, {} pixels lit",
+            "viewer: muyo: wrote {} ({}x{}): {} opaque + {} sky mesh tasks, {} candidate meshlets, {} pixels covered",
             path.display(),
             stats.width,
             stats.height,
             stats.opaque_draw_count,
             stats.sky_draw_count,
             stats.candidate_count,
-            stats.lit_pixels
+            stats.covered_pixels
         );
         return Ok(());
     }
@@ -128,13 +128,13 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
     let stats = session.stats();
     eprintln!(
         "viewer: muyo: window closed after {:.1}s and {frames} frames ({:.0} frames/s): {} opaque + {} sky mesh \
-         tasks, {} candidate meshlets, {} pixels lit",
+         tasks, {} candidate meshlets, {} pixels covered",
         opened.elapsed().as_secs_f32(),
         frames as f32 / opened.elapsed().as_secs_f32().max(0.001),
         stats.opaque_draw_count,
         stats.sky_draw_count,
         stats.candidate_count,
-        stats.lit_pixels
+        stats.covered_pixels
     );
     Ok(())
 }

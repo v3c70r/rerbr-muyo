@@ -86,10 +86,20 @@ void FrameRenderer::ReadDrawCounts(uint32_t& opaque, uint32_t& sky)
     sky = ReadBuffer<uint32_t>(device_, allocator_, skyCount, 1, "sky draw count")[0];
 }
 
-std::vector<uint8_t> FrameRenderer::ReadColorRgba8()
+std::vector<uint8_t> FrameRenderer::ReadColorRgba8(uint32_t* coverage)
 {
     WaitIdle();
     const IGraphImage* color = ColorImage();
+    if (coverage != nullptr)
+    {
+        const auto* meshletImage = dynamic_cast<const IGraphImage*>(
+            builder_->ResolveResource(RerbrOpaqueVisibility::kVisibilityMeshlet));
+        if (meshletImage == nullptr) throw std::runtime_error("frame renderer: the visibility image did not resolve");
+        const std::vector<uint32_t> meshletIds =
+            ReadR32Image(device_, allocator_, meshletImage, extent_.width, extent_.height, "coverage");
+        *coverage = 0;
+        for (uint32_t meshletId : meshletIds) *coverage += meshletId != RERBR_VISIBILITY_BACKGROUND;
+    }
     const std::vector<float> floats =
         ReadRgba32fImage(device_, allocator_, color, extent_.width, extent_.height, "colour");
     // The readback leaves the image in TRANSFER_SRC_OPTIMAL; back to GENERAL,

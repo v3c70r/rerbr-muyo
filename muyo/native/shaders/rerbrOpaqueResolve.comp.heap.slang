@@ -1,13 +1,59 @@
 // ReRBR opaque visibility resolve. The geometry pass stops at IDs; this compute
 // pass reconstructs the triangle's vertex attributes, samples the draw's
 // texture through the material table, applies the stage's alpha test, and
-// lights the surface by the sky light baked into the vertex colour plus a
-// simple sun term along the face normal.
+// shades as the game draws a stage: its light is baked into the vertex colour,
+// so the colour is vertex colour x texture (display space), fading with
+// distance into the weather's haze. A pixel no geometry covers shows the sky:
+// a gradient from the haze's colour at the horizon to the zenith's, with the
+// sun's glow. (The wgpu renderer's own physical light, `own_light` in
+// `shader.wgsl`, replaces the bake's luminance by computed sun, sky and bounce
+// light: a later slice of this backend.)
 
 #include "shared/RenderGraph/Meshlets.h"
 
 [[vk::push_constant]]
 ConstantBuffer<OpaqueResolvePush> push;
+
+// The perspective-correct barycentrics of NDC point `at` in the triangle
+// (c0, c1, c2): the lambda that are linear in clip space, i.e. with
+// sum(lambda) = 1 and sum(lambda_i * clip_i.xy) = at * sum(lambda_i * clip_i.w),
+// so sum(lambda_i * d_i) = 0 for d_i = clip_i.xy - at * clip_i.w, solved on the
+// two independent edges. `det` is the system's determinant (0: degenerate, and
+// the centroid is returned). The screen-space barycentrics of the projected
+// points are affine instead: across a triangle whose vertices differ in depth
+// they bent the uv far off the texels the rasteriser meant (tree crowns read as
+// black cut-out), and a vertex behind the camera broke them outright.
+float3 SolveBarycentric(float2 at, float4 c0, float4 c1, float4 c2, out float det)
+{
+    const float2 d0 = c0.xy - at * c0.w;
+    const float2 d1 = c1.xy - at * c1.w;
+    const float2 d2 = c2.xy - at * c2.w;
+    const float2 e0 = d0 - d2;
+    const float2 e1 = d1 - d2;
+    det = e0.x * e1.y - e1.x * e0.y;
+    if (abs(det) <= 1e-18) return float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+    // e0 * lambda0 + e1 * lambda1 = -d2
+    const float lambda0 = (e1.x * d2.y - d2.x * e1.y) / det;
+    const float lambda1 = (d2.x * e0.y - e0.x * d2.y) / det;
+    return float3(lambda0, lambda1, 1.0 - lambda0 - lambda1);
+}
+
+// The sky along `dir` (world space, unit): the haze's colour at and below the
+// horizon, the zenith's overhead, in display space like the stage; the sun's
+// disc and glow added by day. The sun is `sun`'s opposite: that row is the way
+// the light travels.
+float3 SkyColour(float3 dir, Atmosphere atmo)
+{
+    const float up = clamp(dir.y, 0.0, 1.0);
+    float3 sky = lerp(atmo.fog.rgb, atmo.zenith.rgb, sqrt(up));
+    if (atmo.params.w < 0.5)
+    {
+        const float mu = max(dot(dir, -atmo.sun.xyz), 0.0);
+        const float3 sunColour = float3(1.0, 0.96, 0.88);
+        sky += sunColour * (4.0 * pow(mu, 900.0) + 0.10 * pow(mu, 10.0));
+    }
+    return sky;
+}
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -20,11 +66,21 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     RWTexture2D<uint> visibilityTriangle = RWTexture2D<uint>.Handle(push.visibilityTriangle);
     RWTexture2D<float4> color = RWTexture2D<float4>.Handle(push.color);
 
+    StructuredBuffer<Atmosphere> atmospheres = StructuredBuffer<Atmosphere>.Handle(push.atmosphere);
+    const Atmosphere atmo = atmospheres[0];
+
+    // The exported view-projection carries Vulkan's clip-y flip, so NDC +y is
+    // the top of the image: map the pixel centre accordingly.
+    const float2 point = float2((float(pixel.x) + 0.5) / float(push.width) * 2.0 - 1.0,
+                                1.0 - (float(pixel.y) + 0.5) / float(push.height) * 2.0);
+
     const uint meshletId = visibilityMeshlet[pixel];
     const uint topology = visibilityTriangle[pixel];
     if (meshletId == RERBR_VISIBILITY_BACKGROUND)
     {
-        color[pixel] = float4(0.015, 0.02, 0.035, 1.0);
+        // No geometry: the sky along this pixel's view ray.
+        const float3 direction = normalize(push.rayC.xyz + point.x * push.rayA.xyz + point.y * push.rayB.xyz);
+        color[pixel] = float4(SkyColour(direction, atmo), 1.0);
         return;
     }
 
@@ -53,29 +109,16 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     const uint local2 = (packed >> 16) & 0xFFu;
     const MeshletInstance instance = instances[instanceIndex];
 
-    // The resolve has no varyings, so the pixel's barycentrics come from the
-    // clip positions of the triangle's three vertices, projected again here.
-    const float4 clip0 = mul(push.viewProj, mul(instance.world, positions[meshlet.range.x + local0]));
-    const float4 clip1 = mul(push.viewProj, mul(instance.world, positions[meshlet.range.x + local1]));
-    const float4 clip2 = mul(push.viewProj, mul(instance.world, positions[meshlet.range.x + local2]));
-    const float2 screen0 = clip0.xy / clip0.w;
-    const float2 screen1 = clip1.xy / clip1.w;
-    const float2 screen2 = clip2.xy / clip2.w;
-    // The exported view-projection carries Vulkan's clip-y flip, so NDC +y is
-    // the top of the image: map the pixel centre accordingly.
-    const float2 point = float2((float(pixel.x) + 0.5) / float(push.width) * 2.0 - 1.0,
-                                1.0 - (float(pixel.y) + 0.5) / float(push.height) * 2.0);
-    const float area = (screen1.x - screen0.x) * (screen2.y - screen0.y) -
-                      (screen2.x - screen0.x) * (screen1.y - screen0.y);
-    float3 barycentric = float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
-    if (abs(area) > 1e-9)
-    {
-        const float w0 = ((screen1.x - point.x) * (screen2.y - point.y) -
-                          (screen2.x - point.x) * (screen1.y - point.y)) / area;
-        const float w1 = ((screen2.x - point.x) * (screen0.y - point.y) -
-                          (screen0.x - point.x) * (screen2.y - point.y)) / area;
-        barycentric = float3(w0, w1, 1.0 - w0 - w1);
-    }
+    // The resolve has no varyings, so the pixel's barycentrics are solved again
+    // here from the triangle's three clip positions.
+    const float4 world0 = mul(instance.world, float4(positions[meshlet.range.x + local0].xyz, 1.0));
+    const float4 world1 = mul(instance.world, float4(positions[meshlet.range.x + local1].xyz, 1.0));
+    const float4 world2 = mul(instance.world, float4(positions[meshlet.range.x + local2].xyz, 1.0));
+    const float4 clip0 = mul(push.viewProj, world0);
+    const float4 clip1 = mul(push.viewProj, world1);
+    const float4 clip2 = mul(push.viewProj, world2);
+    float det = 0.0;
+    const float3 barycentric = SolveBarycentric(point, clip0, clip1, clip2, det);
 
     const float4 vertexColor = colors[meshlet.range.x + local0] * barycentric.x +
                                colors[meshlet.range.x + local1] * barycentric.y +
@@ -86,35 +129,39 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float2 uv = cornerUv0 * barycentric.x + cornerUv1 * barycentric.y + cornerUv2 * barycentric.z;
 
     const OpaqueMaterial material = materials[meshlet.info.y];
+    const bool skyFace = (material.flags & RERBR_MATERIAL_SKY) != 0;
+    // The stage's look (`shade_stage` without our light in `shader.wgsl`): the
+    // light is baked into the vertex colour, the texture gives the albedo.
     float3 albedoRgb = vertexColor.rgb;
     float testAlpha = vertexColor.a;
+    float4 texelOut = float4(0.0, 0.0, 0.0, 1.0);
     if (material.texture0 != RERBR_NO_TEXTURE)
     {
         // The table entry packs the heap slot, log2 of the larger texture
         // dimension (for the analytic LOD below) and the mip count.
-        const uint32_t packed = textureTable[material.texture0];
-        const uint32_t textureIndex = packed & 0xFFFF;
-        const uint32_t texLog2 = (packed >> 16) & 0xFF;
-        const uint32_t mipCount = (packed >> 24) & 0xFF;
+        const uint packedEntry = textureTable[material.texture0];
+        const uint textureIndex = packedEntry & 0xFFFF;
+        const uint texLog2 = (packedEntry >> 16) & 0xFF;
+        const uint mipCount = (packedEntry >> 24) & 0xFF;
 
-        // Analytic LOD: a compute shader has no derivatives, so derive the UV
-        // gradient from the screen-space triangle (an affine UV map: solve the
-        // 2x2 edge system, then scale to texels per pixel).
+        // Analytic LOD: a compute shader has no derivatives, so the uv change
+        // per pixel is the same solve one pixel to the right and one down (a
+        // difference beats a closed form that differentiates both sides of the
+        // system).
         float lod = 0.0;
-        const float2 e1 = screen1 - screen0;
-        const float2 e2 = screen2 - screen0;
-        const float2 uvE1 = cornerUv1 - cornerUv0;
-        const float2 uvE2 = cornerUv2 - cornerUv0;
-        const float det = e1.x * e2.y - e2.x * e1.y;
-        if (mipCount > 1 && abs(det) > 1e-12)
+        if (mipCount > 1 && det != 0.0)
         {
-            const float2 duvPerPixelX =
-                (uvE1 * (e2.y / det) - uvE2 * (e1.y / det)) / (0.5 * float(push.width));
-            const float2 duvPerPixelY =
-                (uvE2 * (e1.x / det) - uvE1 * (e2.x / det)) / (0.5 * float(push.height));
-            const float texelDensityX = length(duvPerPixelX) * exp2(float(texLog2));
-            const float texelDensityY = length(duvPerPixelY) * exp2(float(texLog2));
-            lod = clamp(log2(max(max(texelDensityX, texelDensityY), 1.0)), 0.0, float(mipCount - 1));
+            float detX = 0.0;
+            float detY = 0.0;
+            const float2 stepX = float2(2.0 / float(push.width), 0.0);
+            const float2 stepY = float2(0.0, 2.0 / float(push.height));
+            const float3 baryX = SolveBarycentric(point + stepX, clip0, clip1, clip2, detX);
+            const float3 baryY = SolveBarycentric(point + stepY, clip0, clip1, clip2, detY);
+            const float2 uvX = cornerUv0 * baryX.x + cornerUv1 * baryX.y + cornerUv2 * baryX.z - uv;
+            const float2 uvY = cornerUv0 * baryY.x + cornerUv1 * baryY.y + cornerUv2 * baryY.z - uv;
+            const float scale = exp2(float(texLog2));
+            const float texelDensity = max(length(uvX), length(uvY)) * scale;
+            lod = clamp(log2(max(texelDensity, 1.0)), 0.0, float(mipCount - 1));
         }
 
         // Trilinear: blend the two adjacent levels at the fractional LOD.
@@ -122,32 +169,40 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         const float lodFraction = lod - lodFloor;
         const float4 texelLow = Sampler2D.Handle(uint2(textureIndex, push.sampler)).SampleLevel(uv, lodFloor);
         const float4 texelHigh = Sampler2D.Handle(uint2(textureIndex, push.sampler))
-                                     .SampleLevel(uv, min(lodFloor + 1.0, float(mipCount - 1)));
+                                      .SampleLevel(uv, min(lodFloor + 1.0, float(mipCount - 1)));
         const float4 texel = lerp(texelLow, texelHigh, lodFraction);
+        texelOut = texel;
         albedoRgb *= texel.rgb;
         // The stage's alpha test reads the texture's alpha only: opaque ground
         // vertices carry D3DCOLOR alpha 0, which the game's opaque shaders ignore.
         testAlpha = texel.a;
     }
-    if (material.alphaRef != RERBR_NO_TEXTURE && (material.flags & RERBR_MATERIAL_SKY) == 0 &&
-        testAlpha * 255.0 <= float(material.alphaRef))
+    if (material.alphaRef != RERBR_NO_TEXTURE && !skyFace && testAlpha * 255.0 <= float(material.alphaRef))
     {
         // Texels at or below the reference are dropped, as the stage's object
-        // items are. Sky materials keep every texel: the panorama strips'
-        // alpha is not an object cutout.
-        color[pixel] = float4(0.015, 0.02, 0.035, 1.0);
+        // items are. Sky materials keep every texel: the panorama strips' alpha
+        // is not an object cutout.
+        // (The geometry pass already wrote this pixel's depth, so the sky behind
+        // a cut-out texel shows the sky, not what the depth test then rejects:
+        // the alpha-masked bucket of a later slice keeps cut-outs out of the
+        // depth until they pass.)
+        const float3 direction = normalize(push.rayC.xyz + point.x * push.rayA.xyz + point.y * push.rayB.xyz);
+        color[pixel] = float4(SkyColour(direction, atmo), 1.0);
         return;
     }
 
-    const float3 normal = normalize(cross(mul(instance.world, positions[meshlet.range.x + local1]).xyz -
-                                              mul(instance.world, positions[meshlet.range.x + local0]).xyz,
-                                          mul(instance.world, positions[meshlet.range.x + local2]).xyz -
-                                              mul(instance.world, positions[meshlet.range.x + local0]).xyz));
-    const float3 lightDirection = normalize(float3(0.42, 0.38, 0.82));
-    // Sky geometry carries its light baked into the vertex colours (the game's
-    // sky shader is texture x colour): no sun term.
-    const float lighting = (material.flags & RERBR_MATERIAL_SKY) != 0 ? 1.0
-                                                                     : 0.6 + 0.4 * abs(dot(normal, lightDirection));
+    // The weather's haze: the section's linear fog, the land fading into the
+    // colour the sky has at the horizon. The game's own sky faces are paintings
+    // at their stated depth and take none.
+    float3 colour = albedoRgb;
+    if (!skyFace)
+    {
+        const float3 world = world0.xyz * barycentric.x + world1.xyz * barycentric.y + world2.xyz * barycentric.z;
+        const float distance = length(world - push.eye.xyz);
+        const float range = max(atmo.params.y - atmo.params.x, 1.0);
+        const float fog = clamp((distance - atmo.params.x) / range, 0.0, 1.0);
+        colour = lerp(colour, atmo.fog.rgb, fog);
+    }
 
-    color[pixel] = float4(albedoRgb * lighting, 1.0);
+    color[pixel] = float4(colour, 1.0);
 }

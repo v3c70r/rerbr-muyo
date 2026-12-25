@@ -101,6 +101,34 @@ struct OpaqueResolvePush
     GPU_UINT sampler;
     GPU_UINT width;
     GPU_UINT height;
+    /// Padding: `atmosphere` (a uint2) aligns to 8 in the shader's layout.
+    GPU_UINT padding0;
+    /// The stage's light and haze (`Atmosphere`), one record.
+    GPU_UINT2 atmosphere;
+    /// The eye and the sky's ray basis: the direction of the NDC point (x, y)
+    /// is `normalize(rayC + x * rayA + y * rayB)` (world space).
+    GPU_FLOAT4 eye;
+    GPU_FLOAT4 rayA;
+    GPU_FLOAT4 rayB;
+    GPU_FLOAT4 rayC;
+};
+
+/// The stage's light and haze, from the package's weather row (`rbr_render::atmosphere`).
+struct Atmosphere
+{
+    /// The direction the sunlight travels (world space, pointing down), unit.
+    GPU_FLOAT4 sun;
+    /// The fog's colour: with the weather's fog the land fades into it, else the far
+    /// sky-blue haze does; the sky meets it at the horizon.
+    GPU_FLOAT4 fog;
+    /// The sky's colour overhead.
+    GPU_FLOAT4 zenith;
+    /// The section's ambient and diffuse light.
+    GPU_FLOAT4 ambient;
+    GPU_FLOAT4 diffuse;
+    /// x, y: the fog's start and end, metres from the eye; z 1 with the weather's fog;
+    /// w 1 at night.
+    GPU_FLOAT4 params;
 };
 
 /// One export material, scalars only (no array-typed members: #262).
@@ -144,6 +172,8 @@ static_assert(offsetof(MeshletCullPush, materials) == 160, "MeshletCullPush mate
 static_assert(sizeof(MeshletMeshPush) == 120, "MeshletMeshPush must fit the 256-byte push-data floor");
 static_assert(offsetof(MeshletMeshPush, drawData) == 64, "MeshletMeshPush drawData offset");
 static_assert(offsetof(OpaqueResolvePush, sampler) == 152, "OpaqueResolvePush sampler offset");
-static_assert(sizeof(OpaqueResolvePush) == 164, "OpaqueResolvePush layout");
+static_assert(sizeof(OpaqueResolvePush) == 240, "OpaqueResolvePush layout");
+static_assert(offsetof(OpaqueResolvePush, eye) == 176, "OpaqueResolvePush eye offset");
+static_assert(sizeof(Atmosphere) == 96, "Atmosphere layout");
 static_assert(sizeof(OpaqueMaterial) == 16, "OpaqueMaterial layout");
 #endif

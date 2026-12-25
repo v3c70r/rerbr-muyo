@@ -161,6 +161,17 @@ std::vector<uint32_t> ReadR32Image(VkRenderDevice& device, IGraphResourceAllocat
             region.imageExtent = {width, height, 1};
             vkCmdCopyImageToBuffer(commandBuffer, image->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    readback->buffer(), 1, &region);
+            // Back to GENERAL, the layout the graph's next execution expects to
+            // find its image in (the resolve reads and writes it there).
+            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            vkCmdPipelineBarrier2(commandBuffer, &dependency);
             VkMemoryBarrier2 hostBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             hostBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
             hostBarrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
@@ -290,15 +301,15 @@ FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResou
     result.gpuWorlds.reserve(gpuInstances.size());
     for (const MeshletInstance& instance : gpuInstances) result.gpuWorlds.push_back(instance.world);
 
-    for (uint32_t pixel = 0; pixel < extent.width * extent.height; ++pixel)
+    // Covered pixels: those the geometry pass wrote (the visibility buffer's
+    // meshlet id), whatever their colour: the resolve now paints the sky where
+    // no geometry is, so the colour no longer tells coverage apart.
     {
-        const float r = result.color[pixel * 4 + 0];
-        const float g = result.color[pixel * 4 + 1];
-        const float b = result.color[pixel * 4 + 2];
-        if (std::abs(r - 0.015F) > 0.002F || std::abs(g - 0.02F) > 0.002F || std::abs(b - 0.035F) > 0.002F)
-        {
-            ++result.litPixels;
-        }
+        const auto* meshletImage =
+            dynamic_cast<const IGraphImage*>(builder.ResolveResource(RerbrOpaqueVisibility::kVisibilityMeshlet));
+        const std::vector<uint32_t> meshletIds =
+            ReadR32Image(device, graphAllocator, meshletImage, extent.width, extent.height, "coverage");
+        for (uint32_t meshletId : meshletIds) result.litPixels += meshletId != RERBR_VISIBILITY_BACKGROUND;
     }
     result.checksum = Checksum(result.color);
     if (debugVisibility)

@@ -36,10 +36,10 @@ pub struct FrameStats {
     pub opaque_draw_count: u32,
     pub sky_draw_count: u32,
     pub candidate_count: u32,
-    pub lit_pixels: u32,
-    /// Non-zero once a colour readback filled `lit_pixels` (a presented frame
-    /// alone does not: the window path reads nothing back).
-    pub lit_valid: u32,
+    /// Pixels the geometry pass covered in the last frame read back.
+    pub covered_pixels: u32,
+    /// Non-zero once a colour readback filled `covered_pixels`.
+    pub coverage_valid: u32,
     pub width: u32,
     pub height: u32,
 }
@@ -86,8 +86,18 @@ impl MuyoLibrary {
         }
         let library =
             unsafe { libloading::Library::new(path) }.map_err(|error| format!("{}: {error}", path.display()))?;
-        let (abi_version, probe, create, destroy, load_package, set_view, render_rgba, readback_rgba, present_frame, last_frame_stats) =
-            unsafe {
+        let (
+            abi_version,
+            probe,
+            create,
+            destroy,
+            load_package,
+            set_view,
+            render_rgba,
+            readback_rgba,
+            present_frame,
+            last_frame_stats,
+        ) = unsafe {
             (
                 symbol::<FnAbiVersion>(&library, b"rerbr_muyo_abi_version\0")?,
                 symbol::<FnProbe>(&library, b"rerbr_muyo_probe\0")?,
@@ -263,8 +273,9 @@ impl Session {
             return Err(format!("muyo: {name} buffer {} bytes, needs {needed}", rgba_out.len()));
         }
         let mut error = [0 as c_char; 1024];
-        let result =
-            unsafe { entry(self.handle, rgba_out.as_mut_ptr(), rgba_out.len(), error.as_mut_ptr(), error.len() as u32) };
+        let result = unsafe {
+            entry(self.handle, rgba_out.as_mut_ptr(), rgba_out.len(), error.as_mut_ptr(), error.len() as u32)
+        };
         if result == 0 {
             Ok(())
         } else {
@@ -287,7 +298,7 @@ impl Session {
 
     /// Counters of the last rendered frame. This reads the GPU cull's counts back
     /// (waiting for the frame), so it is for debug output, not for every frame;
-    /// `lit_pixels` holds a value only after a colour readback (`lit_valid`).
+    /// `covered_pixels` holds a value only after a colour readback (`coverage_valid`).
     pub fn stats(&self) -> FrameStats {
         let mut stats = FrameStats::default();
         let result = unsafe { (self.library.last_frame_stats)(self.handle, &mut stats) };

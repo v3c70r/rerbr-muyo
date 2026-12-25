@@ -128,6 +128,8 @@ public:
     /// Stage packages only: the material table and the texture-0 heap-index table.
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> materialsBuffer;
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> textureTableBuffer;
+    /// The stage's light and haze: one `Atmosphere` record (a default in the test scene).
+    std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> atmosphereBuffer;
     /// The sampler heap index the resolve samples with (`HasTextures()`).
     uint32_t samplerIndex = 0;
 

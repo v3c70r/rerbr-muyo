@@ -23,6 +23,7 @@ inline constexpr const char* kColors = "RerbrOpaqueColors";
 inline constexpr const char* kUv0 = "RerbrOpaqueUv0";
 inline constexpr const char* kMaterials = "RerbrOpaqueMaterials";
 inline constexpr const char* kTextureTable = "RerbrOpaqueTextureTable";
+inline constexpr const char* kAtmosphere = "RerbrOpaqueAtmosphere";
 inline constexpr const char* kMeshletTriangles = "RerbrOpaqueMeshletTriangles";
 inline constexpr const char* kMeshlets = "RerbrOpaqueMeshlets";
 inline constexpr const char* kInstances = "RerbrOpaqueInstances";

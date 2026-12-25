@@ -118,10 +118,10 @@ typedef struct RerbrMuyoFrameStats
     uint32_t opaque_draw_count;
     uint32_t sky_draw_count;
     uint32_t candidate_count;
-    /* Pixels the last colour readback lit (0 when none ran: lit_valid is 0). */
-    uint32_t lit_pixels;
-    /* Non-zero once a colour readback (render_rgba, readback_rgba) filled lit_pixels. */
-    uint32_t lit_valid;
+    /* Pixels the geometry pass covered in the last frame read back (0 when none was). */
+    uint32_t covered_pixels;
+    /* Non-zero once a colour readback (render_rgba, readback_rgba) filled covered_pixels. */
+    uint32_t coverage_valid;
     uint32_t width;
     uint32_t height;
 } RerbrMuyoFrameStats;

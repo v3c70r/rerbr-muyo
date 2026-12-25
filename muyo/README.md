@@ -25,14 +25,21 @@ The first renderable, GPU-driven opaque scene is implemented in `muyo/native`:
 - **GPU-driven geometry.** Compute culling writes `VkDrawMeshTasksIndirectCommandEXT` commands, a count and draw
   data; `vkCmdDrawMeshTasksIndirectCountEXT` runs mesh shaders that write two `R32_UINT` visibility IDs and D32
   reversed-Z depth. No CPU per-object draw list reaches the GPU.
-- **Visibility resolve with textures.** A compute pass reads the visibility buffer, reconstructs the winning
-  triangle's barycentrics by re-projecting its three vertices, interpolates vertex colour and uv0, samples the
-  draw's texture through a static descriptor-heap image slot plus a shared sampler, applies the stage's alpha test
-  against the texture alpha only (the game's opaque shaders ignore the ground vertices' D3DCOLOR alpha, which is
-  0), and lights by a simple sun term along the face normal. Every stage texture gets a full mip chain generated at
-  upload (`vkCmdBlitImage` per level); a compute shader has no derivatives, so the resolve derives the LOD from the
-  screen-space triangle analytically (solve the 2x2 edge system between NDC positions and corner UVs, scale to
-  texels per pixel) and blends two adjacent levels (trilinear).
+- **Visibility resolve with textures.** A compute pass reads the visibility buffer, solves the winning triangle's
+  perspective-correct barycentrics from its three clip positions, interpolates vertex colour and uv0, samples the
+  draw's texture through a static descriptor-heap image slot plus a shared sampler, and applies the stage's alpha
+  test against the texture alpha only (the game's opaque shaders ignore the ground vertices' D3DCOLOR alpha, which
+  is 0). Every stage texture gets a full mip chain generated at upload (`vkCmdBlitImage` per level); a compute
+  shader has no derivatives, so the resolve derives the LOD analytically from the same barycentric solve one pixel
+  to the right and one down, and blends two adjacent levels (trilinear).
+- **The game's look (no relight).** Stage light is baked into the vertex colours in RBR, so a stage draw is
+  `vertex colour x texture` (display space, like the game's D3D9 output; no sun term, which the earlier placeholder
+  added along the face normal). A pixel no geometry covers shows the sky: a gradient from the weather's haze colour
+  at the horizon to its zenith colour overhead, with the sun's glow; stage geometry fades into the same haze colour
+  with distance using the weather row's fog range (the game's linear fog). The stage's own sky faces are drawn as
+  before and take no fog. The `.rerbrscene` package (version 4) carries these numbers as a 6-row `Atmosphere`
+  block: sun direction, fog colour, zenith, section ambient and diffuse light, fog start/end and the use-fog and
+  night flags (`rbr_render::atmosphere::Atmosphere`; `atmosphere_rows` in `muyo_package.rs`).
 
 ### Real stage: track-10_O
 
@@ -53,8 +60,9 @@ strips' alpha is not an object cutout). At the start position: 5985 opaque + 58 
 shows the start gantry, pine trees, guardrails, the road and spectators; a second camera 25 m along the heading
 re-renders with changed output and no sparse upload. Both paths exit cleanly.
 
-The sky strips are fully occluded by the forest in this view (correct depth behaviour); the wgpu renderer's
-procedurally based sky fills the region above the treeline and is the next visual slice for the Muyo backend.
+The sky strips lie behind the forest at this view; the pixels above the treeline are the analytic sky the resolve
+now draws for uncovered pixels. (Before the barycentric fix, cut-out texels wrote the old clear colour and the
+forest read as black silhouettes; see below.)
 
 **Nsight Graphics validation (2026.4.0).** `--present` renders the frames into a window (Win32 surface +
 swapchain, colour blit to the acquired image, FIFO), which gives Nsight the frame boundary the offscreen mode
@@ -77,8 +85,43 @@ Two cross-language bugs this surfaced, both worth remembering for the bridge:
 - **Alpha test reads the texture alpha only.** RBR's opaque ground vertices carry D3DCOLOR alpha 0; multiplying
   the vertex colour into the tested alpha discarded every opaque pixel.
 
-The visual look is not final: the lighting is a placeholder sun term, the sky is the clear colour (the stage's
-sky strips are occluded by the forest at this view), and blended draws are skipped.
+The look is the game's own 1.02-style lighting (baked vertex light) with an analytic sky and haze, not yet the
+wgpu renderer's physically based light, terrain detail, foliage crowns or post-processing; see "Known limits".
+
+## The look: barycentrics, light, sky and the A/B script
+
+Three things changed the picture in this slice, and one bug was found on the way:
+
+- **Perspective-correct barycentrics.** The resolve had solved affine screen-space barycentrics from the projected
+  vertices (`clip.xy / clip.w`) and interpolated the attributes with them. Across a triangle whose vertices differ
+  in depth that bends uv far off the texels the rasteriser meant — tree-crown cards, whose vertices span metres of
+  depth, sampled the atlas's cut-out or unused texels, failed the alpha test and wrote the clear colour: **the
+  "black trees" were dropped cut-out fragments showing the background**. A vertex behind the camera broke the
+  screen-space solve outright. The resolve now solves the barycentrics linear in clip space (sum(lambda)=1,
+  sum(lambda_i * clip_i.xy) = pixel * sum(lambda_i * clip_i.w)), which also works with w <= 0; checked against the
+  classic screen-barycentric / w formula on 20 000 random triangles (max difference 3e-12).
+- **The game's light.** The placeholder `0.6 + 0.4 * |dot(n, l)|` sun term is gone: stage draws are unlit in RBR
+  (the bake is the light), and the wgpu renderer's own light replaces it only through its relight path. The
+  resolve is now `vertex colour x texture`, with the sky/clear colour replaced by the analytic sky above.
+- **Fog and sky from the weather row.** `muyo_package.rs` writes the stage's atmosphere (see the bullet above); the
+  resolve does the linear haze with the row's fog range and draws a sky gradient as the background.
+
+`scripts/muyo-ab.py` renders the same stage, camera and size through both backends and writes a labelled side-by-side
+sheet plus the numbers to compare:
+
+```powershell
+$env:RBR_DATA = '<install>'
+python scripts/muyo-ab.py --out build/muyo-native-vs2/ab                     # start view, 1280x720
+python scripts/muyo-ab.py --camera ex,ey,ez,fx,fy,fz --size 640x360 --out build/ab
+python scripts/muyo-ab.py --wgpu-args "--no-relight"                         # the wgpu run without our relight
+```
+
+It runs `viewer STAGE --screenshot ...` (wgpu) and `viewer STAGE --muyo --screenshot ...` (Muyo), and prints each
+image's mean colour, the mean absolute channel difference and the share of pixels that agree within 24/255. On the
+track-10_O start view at 1280x720 the current numbers are: wgpu mean RGB (147, 145, 145) against Muyo (109, 109, 114);
+mean absolute channel difference 71/255; 11% of pixels agree within 24/255. That is expected for a first look: the
+wgpu frame has its physical light, terrain detail, foliage crowns and post, and the Muyo frame is the raw stage
+draw with the game's bake — see "Known limits".
 
 ## C ABI and the viewer (`--backend muyo`)
 
@@ -91,8 +134,19 @@ dependency on it) and `muyo_package.rs` (the `.rerbrscene` exporter, shared by `
 The session API: `rerbr_muyo_probe` (capability mask: mesh shader, descriptor heap, untyped pointers, present),
 `rerbr_muyo_create` (own Vulkan device; `windowed` adds a Win32 window + swapchain), `rerbr_muyo_load_package`,
 `rerbr_muyo_set_view` (column-major view-projection + projection + eye + forward), `rerbr_muyo_render_rgba`
-(off-screen RGBA8 readback), `rerbr_muyo_present_frame` (window: pumps messages, fly camera, renders, presents;
-returns 0 when the window closes) and `rerbr_muyo_last_frame_stats`.
+(off-screen RGBA8 readback), `rerbr_muyo_readback_rgba` (the last frame's colour, for screenshots/tests),
+`rerbr_muyo_present_frame` (window: pumps messages, fly camera, renders, presents; returns 0 when the window closes)
+and `rerbr_muyo_last_frame_stats`. ABI version 2 added `readback_rgba` and replaced the colour-based `lit_pixels`
+with `covered_pixels` (pixels the geometry pass covered in the visibility buffer) because the resolve now paints the
+sky where no geometry is.
+
+**No readback on the presented path.** A session declares one persistent frame graph and executes it per frame
+(`FrameRenderer` in `frame_renderer.cpp`): the camera is data the nodes read when they execute, so the graph is
+built once and Muyo reuses its compiled pipelines, descriptor slots and transient arenas. `present_frame` only
+records, blits the resolved colour into the swapchain (GENERAL -> TRANSFER_SRC -> GENERAL around the blit) and
+presents; the colour never comes back to the CPU. `last_frame_stats` reads the GPU cull counts on request (a debug
+readback), and `render_rgba`/`readback_rgba` are the only colour readbacks. Measured on the RTX 3060: `--quit-after 5`
+presented 303 frames in 5.8 s (about 52 frames/s, FIFO vsync) with validation clean.
 
 The viewer selects it for a session:
 
@@ -153,9 +207,16 @@ three frames. Both return non-zero with a named message when the device lacks `V
 
 ## Known limits of this slice
 
-- The visual look is a first pass: the lighting is a placeholder sun term (vertex colour x texture, alpha test,
-  no normal maps or material properties), the sky is the clear colour, blended draws (water, glass) are skipped,
-  and spectators/trees come through their alpha test but without the game's material model.
+- The look is the game's 1.02-style bake (`vertex colour x texture`, alpha test) with an analytic sky gradient and
+  the weather row's linear fog. It is not the wgpu renderer's modern light yet: no physical sky LUT / relight /
+  sun shadows, no terrain detail or relief, no foliage crowns (the stage's own tree cards are drawn), no sRGB/HDR
+  tone mapping or post, no normal maps, no blended draws (water, glass). Cut-out texels also cannot show what is
+  behind them (the geometry pass already wrote depth), so alpha-masked geometry still needs its own bucket.
+- Some stage ground draws show hard bright/dark patchwork on the road in this view: the raw atlas tiles at mip 0
+  carry those dark/bright regions, where the wgpu renderer blurs the near ground's streaks (`terrain_even`) and
+  adds its own detail. The data path is the same `uv0`; the difference is the missing terrain processing.
+  Investigated and left here: forcing LOD 0 does not change the patches, the barycentrics are verified correct,
+  and forcing mip 0 samples bright texels on the near road.
 - The viewer integration is a stage-only slice: the `--backend muyo` path draws the stage from its own Vulkan
   device, not in a wgpu shared swapchain, and does not yet run cars, HUD, weather, particles, shadows or post.
   The wgpu renderer is untouched and remains the default and the shipping backend.
@@ -163,8 +224,6 @@ three frames. Both return non-zero with a named message when the device lacks `V
   `[200, 210, 220, 230]`, arm rotation `[220, 230]`, and the GPU instance readbacks match the CPU worlds.
 - The meshlet builder is a simple greedy serializer. It marks generated meshlets double-sided and does not yet
   compute normal cones or Hi-Z data.
-- The present path still reads the resolved colour back on the CPU every frame (the shared `RenderFrame` does the
-  readback for the spike's tests); the shipping path will present without a readback.
 - On this RTX 3060 + Muyo `39b83a9` combination, putting the sparse COPY on Muyo's `QueueType::COPY` transfer queue
   hit a validation error in the graph's descriptor-heap barrier; this slice keeps that shaderless copy node on the
   graphics queue (the graph still orders it before culling). Revisit when Muyo's NVIDIA transfer-queue path is fixed.

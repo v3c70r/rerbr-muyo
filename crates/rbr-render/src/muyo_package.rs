@@ -23,7 +23,7 @@ use std::io::Write;
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"RERBRSCN";
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// One mesh as the backend consumes it: a flat vertex stream with everything its shader reads.
 struct ExportMesh {
@@ -64,6 +64,9 @@ struct Package {
     projection: [[f32; 4]; 4],
     eye: [f32; 3],
     forward: [f32; 3],
+    /// The stage's light and haze: five rows (sun, fog, zenith, ambient, diffuse) and
+    /// the fog's range and flags, as [`atmosphere_rows`] lays them out.
+    atmosphere: [[f32; 4]; 6],
     width: u32,
     height: u32,
     /// (draws exported, draws skipped, alpha-tested draws)
@@ -115,8 +118,8 @@ pub fn export_stage(
 /// The free-fly camera's eye height above the start location, metres (`viewer`'s `EYE_HEIGHT`).
 pub const EYE_HEIGHT: f32 = 1.2;
 
-/// An `[[f32; 4]; 16]` matrix in the package's layout: `[[f32; 4]; 4]` with the
-/// outer index a column (`glm::mat4`'s memory order).
+/// A matrix in the package's layout: `[[f32; 4]; 4]` with the outer index a column
+/// (`glm::mat4`'s memory order).
 fn to_columns(matrix: glam::Mat4) -> [[f32; 4]; 4] {
     let columns = matrix.to_cols_array();
     [
@@ -145,6 +148,27 @@ pub fn camera_matrices(eye: [f32; 3], forward: [f32; 3], fov: f32, aspect: f32) 
 /// (`push.viewProj * float4(position, 1)`), already corrected for Vulkan's clip axes: the
 /// view-projection, the flipped projection, the eye and the forward direction.
 type StartView = ([[f32; 4]; 4], [[f32; 4]; 4], [f32; 3], [f32; 3]);
+
+/// The stage's light and haze for the backend's sky, haze and sun, six float4 rows as the
+/// native `Atmosphere` buffer lays them out: the direction the sunlight travels (pointing
+/// down), the fog's colour, the sky's colour overhead, the section's ambient and diffuse
+/// light, the fog's start and end distances (metres from the eye), and in the last row's x
+/// and y whether the weather's fog is in use and whether it is night (`rbr_render::atmosphere`).
+pub fn atmosphere_rows(atmosphere: &crate::atmosphere::Atmosphere) -> [[f32; 4]; 6] {
+    let unit = |v: glam::Vec3| {
+        let v = v.normalize_or_zero();
+        [v.x, v.y, v.z, 0.0]
+    };
+    let colour = |v: glam::Vec3| [v.x, v.y, v.z, 0.0];
+    [
+        unit(atmosphere.sun_direction),
+        colour(atmosphere.fog_color),
+        colour(atmosphere.zenith()),
+        colour(atmosphere.ambient),
+        colour(atmosphere.diffuse),
+        [atmosphere.fog_start, atmosphere.fog_end, atmosphere.use_fog as u32 as f32, atmosphere.night as u32 as f32],
+    ]
+}
 
 fn start_view_projection(stage: &stage::Stage, width: u32, height: u32) -> StartView {
     use glam::Vec3;
@@ -294,6 +318,7 @@ fn build_package(
         width,
         height,
         draw_stats: stats,
+        atmosphere: atmosphere_rows(&stage.atmosphere),
     })
 }
 
@@ -324,6 +349,9 @@ fn write_package(path: &std::path::Path, package: &Package) -> Result<(), String
     }
     file.write_all(bytemuck::bytes_of(&package.eye)).map_err(io)?;
     file.write_all(bytemuck::bytes_of(&package.forward)).map_err(io)?;
+    for row in &package.atmosphere {
+        file.write_all(bytemuck::bytes_of(row)).map_err(io)?;
+    }
 
     for texture in &package.textures {
         write_u32(&mut file, texture.width).map_err(io)?;

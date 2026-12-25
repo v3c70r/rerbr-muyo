@@ -76,6 +76,7 @@ struct FrameResult
     std::vector<float> color;
     std::vector<glm::mat4> gpuWorlds;
     uint64_t checksum = 0;
+    /// Pixels the geometry pass covered (the visibility buffer's), not a colour test.
     uint32_t litPixels = 0;
 };
 
@@ -113,9 +114,9 @@ public:
     void WaitIdle();
     /// The GPU cull's counts of the last executed frame (a readback).
     void ReadDrawCounts(uint32_t& opaque, uint32_t& sky);
-    /// The last executed frame's colour as RGBA8 (`width * height * 4`; a
-    /// readback that leaves the colour image in TRANSFER_SRC_OPTIMAL).
-    std::vector<uint8_t> ReadColorRgba8();
+    /// The last executed frame's colour as RGBA8 (`width * height * 4`; a readback).
+    /// With `coverage`, also how many pixels the geometry pass covered.
+    std::vector<uint8_t> ReadColorRgba8(uint32_t* coverage = nullptr);
     uint32_t Width() const { return extent_.width; }
     uint32_t Height() const { return extent_.height; }
 

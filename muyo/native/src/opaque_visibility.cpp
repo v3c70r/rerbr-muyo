@@ -111,6 +111,7 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
     builder.ImportResource(RerbrOpaqueVisibility::kUv0, scene.uv0Buffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kMaterials, scene.materialsBuffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kTextureTable, scene.textureTableBuffer.get());
+    builder.ImportResource(RerbrOpaqueVisibility::kAtmosphere, scene.atmosphereBuffer.get());
 
     // The upload node is always declared: it copies whatever ranges are
     // pending when it executes (none in a frame that changed nothing).
@@ -407,6 +408,8 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
         BufferUse(RerbrOpaqueVisibility::kMaterials, ResourceIOType::READ, ResourceUsage::STORAGE_BUFFER));
     resolve.resourceUses.push_back(
         BufferUse(RerbrOpaqueVisibility::kTextureTable, ResourceIOType::READ, ResourceUsage::STORAGE_BUFFER));
+    resolve.resourceUses.push_back(
+        BufferUse(RerbrOpaqueVisibility::kAtmosphere, ResourceIOType::READ, ResourceUsage::STORAGE_BUFFER));
     resolve.shaderNames = {"rerbrOpaqueResolve.comp.heap"};
     resolve.execute = [view, extent, sampler = scene.samplerIndex](RenderGraphNodeContext& context)
     {
@@ -429,6 +432,20 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
         push.sampler = sampler;
         push.width = extent.width;
         push.height = extent.height;
+        push.atmosphere = HeapIndex2(context, RerbrOpaqueVisibility::kAtmosphere, ResourceUsage::STORAGE_BUFFER);
+        push.eye = glm::vec4(view->eye, 1.0F);
+        // The sky's ray basis: the inverse view-projection maps the NDC point
+        // (x, y) at any depth to a world direction (a homogeneous w of 0 gives
+        // the direction itself), so three of its columns fix every pixel's.
+        {
+            const glm::mat4 inverse = glm::inverse(view->viewProjection);
+            const glm::vec4 centre = inverse * glm::vec4(0.0F, 0.0F, 1.0F, 0.0F);
+            const glm::vec4 across = inverse * glm::vec4(1.0F, 0.0F, 1.0F, 0.0F);
+            const glm::vec4 down = inverse * glm::vec4(0.0F, 1.0F, 1.0F, 0.0F);
+            push.rayC = centre;
+            push.rayA = across - centre;
+            push.rayB = down - centre;
+        }
         context.PushData(0, std::as_bytes(std::span{&push, 1}));
         vkCmdDispatch(context.commandBuffer, (extent.width + 7) / 8, (extent.height + 7) / 8, 1);
     };

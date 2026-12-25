@@ -244,6 +244,13 @@ void RenderScene::Build(const SceneDescription& description, IGraphResourceAlloc
     materialsBuffer = UploadStorage(allocator, materials, "rerbr scene materials");
     std::vector<uint32_t> emptyTable(1, RERBR_NO_TEXTURE);
     textureTableBuffer = UploadStorage(allocator, emptyTable, "rerbr scene texture table");
+    // The test scene's light: a clear midday.
+    std::vector<Atmosphere> defaultAtmosphere(1);
+    defaultAtmosphere[0].sun = glm::vec4(0.42F, -0.82F, 0.38F, 0.0F);
+    defaultAtmosphere[0].fog = glm::vec4(0.49F, 0.62F, 0.79F, 0.0F);
+    defaultAtmosphere[0].zenith = glm::vec4(0.30F, 0.46F, 0.74F, 0.0F);
+    defaultAtmosphere[0].params = glm::vec4(259.0F, 975.0F, 0.0F, 0.0F);
+    atmosphereBuffer = UploadStorage(allocator, defaultAtmosphere, "rerbr scene atmosphere");
 }
 
 RenderScene::RenderScene() = default;
@@ -327,6 +334,8 @@ void RenderScene::BuildFromPackage(const StagePackage& package, Muyo::VkRenderDe
         textures_.push_back(std::move(texture));
     }
     textureTableBuffer = upload(textureTable, "rerbr scene texture table");
+    std::vector<Atmosphere> atmosphere{package.atmosphere};
+    atmosphereBuffer = upload(atmosphere, "rerbr scene atmosphere");
 
     VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     samplerInfo.magFilter = VK_FILTER_LINEAR;
