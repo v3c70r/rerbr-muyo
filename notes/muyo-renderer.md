@@ -79,8 +79,48 @@ replays.
   spike's start frame (5985 opaque + 58 sky mesh tasks, 15831 candidates, 608130 lit); `--camera` 25 m ahead
   reproduces the spike's moved view except a few thousand pixels at the tolerance boundary (free-fly yaw/pitch
   round trip); `--size 640x360` OK; `--quit-after 3` presented 3.4 s then exited 0; the default wgpu
-  screenshot still runs and exits 0. Present path still reads the colour back each frame (RenderFrame's
-  existing readback); the shipping frame path will drop that.
+  screenshot still runs and exits 0. (Present path still read the colour back each frame at that point; the next
+  slice's persistent frame graph removed it.)
+- **The look slice: light, sky, haze, the barycentric bug, the A/B script (done).**
+  - *Bug found: affine screen-space barycentrics.* The resolve had solved barycentrics from the projected vertices
+    (`clip.xy / clip.w`) and interpolated attributes with them; that is affine, not perspective-correct. Across a
+    triangle whose vertices differ in depth (tree-crown cards, sky strips) the uv bent far off the texels the
+    rasteriser meant, landed in the atlas's cut-out texels, failed the alpha test and wrote the clear colour: the
+    "black trees" were dropped cut-out fragments showing the background. A vertex behind the camera broke the
+    solve outright. Now the barycentrics are solved linear in clip space (`sum(lambda)=1`,
+    `sum(lambda_i clip_i.xy) = pixel * sum(lambda_i clip_i.w)`), which also handles w <= 0; verified against the
+    classic screen-barycentric / w formula on 20 000 random triangles (max diff 3e-12).
+  - *Game look replaces the placeholder sun.* RBR stage light is baked into the vertex colours; wgpu's
+    `--no-relight` path is `colour = vertex colour x texture` (`relit()` returns the colour when not relighting).
+    The resolve is now that (the old `0.6 + 0.4*|dot(n,l)|` along the face normal is gone). Vertex normals were
+    not exported: the stage draws carry none (`Vertex::normal` is zero on unlit stage draws, `DrawState::shade` is
+    for lit car draws), so an `own_light` port is a later slice.
+  - *Atmosphere in the package (v4).* `muyo_package::atmosphere_rows` writes six float4 rows from
+    `stage.atmosphere`: sun direction, fog colour, zenith, ambient, diffuse, fog start/end + use-fog/night flags.
+    `StagePackage`/`RenderScene` upload them as a 96-byte `Atmosphere` GPU record the resolve binds through the
+    heap. The resolve draws the sky for uncovered pixels (fog colour at the horizon to zenith overhead + a sun
+    glow by day) and fades stage geometry to the fog colour by distance with the row's fog range (the game's
+    linear fog); the stage's own sky faces take no fog. LOD: the analytic LOD now comes from the barycentric solve
+    evaluated one pixel right and down (a difference over a projective map) rather than a closed-form gradient.
+  - *Persistent frame graph, no readback.* `FrameRenderer` declares the graph once and executes per frame; the
+    nodes read a `shared_ptr<FrameView>` at execute time. The upload node copies whatever ranges are pending when
+    it executes. `present_frame` records and blits `GENERAL -> TRANSFER_SRC -> GENERAL` around the swapchain blit
+    and reads nothing back; `rerbr_muyo_last_frame_stats` reads the cull counts on request (a debug readback);
+    `rerbr_muyo_readback_rgba` was added (ABI v2) for screenshots of presented frames. `lit_pixels` became
+    `covered_pixels` (counted from the visibility buffer: the colour no longer tells coverage from sky).
+    `--quit-after 5`: 303 frames in 5.8 s (~52 fps, FIFO vsync), validation clean.
+  - *A/B script.* `scripts/muyo-ab.py` runs both backends on the same stage/camera/size (wgpu via
+    `--screenshot`, Muyo via `--muyo --screenshot`), writes a labelled side-by-side sheet and prints mean colours,
+    mean absolute channel difference and the share of pixels agreeing within 24/255. Start view, 1280x720: wgpu
+    mean RGB (147,145,145) vs Muyo (109,109,114); MAD 71/255; 11% within 24. Expected: wgpu has physical light,
+    terrain detail, foliage crowns and post; Muyo draws the raw stage bake.
+  - *Still open (visual):* stage ground draws show hard bright/dark patchwork on the road near the camera. Data
+    checks: near triangles (materials 15/16, atlas 11) sample bright texels (216-222) with vertex colour 0.4
+    (all ground vertex colours cluster at 0.4), the barycentrics are verified, forcing LOD 0 leaves the patches
+    unchanged, and mid-distance triangles that sample the atlas's dark bottom rows are not necessarily visible
+    (the probe ignores depth). Hypothesis: wgpu's `terrain_even`/`terrain_detail` blur and detail on ground draws
+    are what smooth the road there; left as missing terrain processing. The stage's own tree cards vs wgpu's
+    procedural crowns and the physical sky/relight/post are the other visible differences.
 
 ## Starting point
 
