@@ -71,7 +71,8 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
     {
         Fail("scene buffers have not been built");
     }
-    if (!scene.colorsBuffer || !scene.uv0Buffer || !scene.materialsBuffer || !scene.textureTableBuffer)
+    if (!scene.colorsBuffer || !scene.uv0Buffer || !scene.uv1Buffer || !scene.materialsBuffer ||
+        !scene.textureTableBuffer)
     {
         Fail("scene attribute or material buffers have not been built");
     }
@@ -109,6 +110,7 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
     builder.ImportResource(RerbrOpaqueVisibility::kCandidates, scene.candidatesBuffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kColors, scene.colorsBuffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kUv0, scene.uv0Buffer.get());
+    builder.ImportResource(RerbrOpaqueVisibility::kUv1, scene.uv1Buffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kMaterials, scene.materialsBuffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kTextureTable, scene.textureTableBuffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kAtmosphere, scene.atmosphereBuffer.get());
@@ -404,6 +406,7 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
     resolve.resourceUses.push_back(
         BufferUse(RerbrOpaqueVisibility::kColors, ResourceIOType::READ, ResourceUsage::STORAGE_BUFFER));
     resolve.resourceUses.push_back(BufferUse(RerbrOpaqueVisibility::kUv0, ResourceIOType::READ, ResourceUsage::STORAGE_BUFFER));
+    resolve.resourceUses.push_back(BufferUse(RerbrOpaqueVisibility::kUv1, ResourceIOType::READ, ResourceUsage::STORAGE_BUFFER));
     resolve.resourceUses.push_back(
         BufferUse(RerbrOpaqueVisibility::kMaterials, ResourceIOType::READ, ResourceUsage::STORAGE_BUFFER));
     resolve.resourceUses.push_back(
@@ -427,6 +430,7 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
         push.color = HeapIndex2(context, RerbrOpaqueVisibility::kColor, ResourceUsage::STORAGE_IMAGE);
         push.colors = HeapIndex2(context, RerbrOpaqueVisibility::kColors, ResourceUsage::STORAGE_BUFFER);
         push.uv0 = HeapIndex2(context, RerbrOpaqueVisibility::kUv0, ResourceUsage::STORAGE_BUFFER);
+        push.uv1 = HeapIndex2(context, RerbrOpaqueVisibility::kUv1, ResourceUsage::STORAGE_BUFFER);
         push.materials = HeapIndex2(context, RerbrOpaqueVisibility::kMaterials, ResourceUsage::STORAGE_BUFFER);
         push.textureTable = HeapIndex2(context, RerbrOpaqueVisibility::kTextureTable, ResourceUsage::STORAGE_BUFFER);
         push.sampler = sampler;

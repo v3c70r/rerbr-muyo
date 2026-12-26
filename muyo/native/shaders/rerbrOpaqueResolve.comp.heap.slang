@@ -1,8 +1,9 @@
 // ReRBR opaque visibility resolve. The geometry pass stops at IDs; this compute
 // pass reconstructs the triangle's vertex attributes, samples the draw's
 // texture through the material table, applies the stage's alpha test, and
-// shades as the game draws a stage: its light is baked into the vertex colour,
-// so the colour is vertex colour x texture (display space), fading with
+// shades a stage draw in display space: the weather row's light on the face
+// (its Ambient and Diffuse colours about its sun), tinted by the hue of the
+// light baked into the vertex colour, times the textures; fading with
 // distance into the weather's haze. A pixel no geometry covers shows the sky:
 // a gradient from the haze's colour at the horizon to the zenith's, with the
 // sun's glow. (The wgpu renderer's own physical light, `own_light` in
@@ -55,6 +56,29 @@ float3 SkyColour(float3 dir, Atmosphere atmo)
     return sky;
 }
 
+// The light on a stage face (display space): the weather row's Ambient and
+// Diffuse colours, the diffuse by how much the face looks at the sun (the
+// opposite of `sun`, the way the light travels). By night the sun is down:
+// the ambient alone.
+float3 SectionLight(float3 normal, Atmosphere atmo)
+{
+    float3 light = atmo.ambient.rgb;
+    if (atmo.params.w < 0.5)
+    {
+        light += atmo.diffuse.rgb * max(dot(normal, -atmo.sun.xyz), 0.0);
+    }
+    return light;
+}
+
+// The bake's hue of vertex colour `c`, as the wgpu renderer's `own_light`
+// takes it: the colour over its brightest channel (a tint never brightens
+// the texture), white where the bake is black.
+float3 BakedHue(float3 c)
+{
+    const float most = max(c.r, max(c.g, c.b));
+    return lerp(float3(1.0, 1.0, 1.0), c / max(most, 1e-3), smoothstep(0.02, 0.08, most));
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 dispatchThreadId : SV_DispatchThreadID)
@@ -69,10 +93,13 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     StructuredBuffer<Atmosphere> atmospheres = StructuredBuffer<Atmosphere>.Handle(push.atmosphere);
     const Atmosphere atmo = atmospheres[0];
 
-    // The exported view-projection carries Vulkan's clip-y flip, so NDC +y is
-    // the top of the image: map the pixel centre accordingly.
+    // The pixel centre in NDC, as the rasteriser's viewport maps it (Vulkan: x_fb
+    // = (x + 1) / 2 * width, y_fb = (y + 1) / 2 * height, so NDC +y is the bottom
+    // of the image). The exported view-projection's own clip-y flip is already in
+    // the clip positions; the pixel must be read back the same way, or every
+    // triangle's attributes are taken from its vertically mirrored point.
     const float2 point = float2((float(pixel.x) + 0.5) / float(push.width) * 2.0 - 1.0,
-                                1.0 - (float(pixel.y) + 0.5) / float(push.height) * 2.0);
+                                (float(pixel.y) + 0.5) / float(push.height) * 2.0 - 1.0);
 
     const uint meshletId = visibilityMeshlet[pixel];
     const uint topology = visibilityTriangle[pixel];
@@ -92,6 +119,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     StructuredBuffer<float4> positions = StructuredBuffer<float4>.Handle(push.positions);
     StructuredBuffer<float4> colors = StructuredBuffer<float4>.Handle(push.colors);
     StructuredBuffer<float2> uv0 = StructuredBuffer<float2>.Handle(push.uv0);
+    StructuredBuffer<float2> uv1 = StructuredBuffer<float2>.Handle(push.uv1);
     StructuredBuffer<MeshletInstance> instances = StructuredBuffer<MeshletInstance>.Handle(push.instances);
     StructuredBuffer<OpaqueMaterial> materials = StructuredBuffer<OpaqueMaterial>.Handle(push.materials);
     StructuredBuffer<uint> textureTable = StructuredBuffer<uint>.Handle(push.textureTable);
@@ -120,6 +148,18 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float det = 0.0;
     const float3 barycentric = SolveBarycentric(point, clip0, clip1, clip2, det);
 
+    // The face's normal, turned to the eye (stage faces are drawn double-sided).
+    float3 normal = cross(world1.xyz - world0.xyz, world2.xyz - world0.xyz);
+    const float faceArea = length(normal);
+    if (faceArea > 1e-9)
+    {
+        normal /= faceArea;
+        if (dot(normal, push.eye.xyz - (world0.xyz + world1.xyz + world2.xyz) / 3.0) < 0.0) normal = -normal;
+    }
+    // How steep the face is, 0 flat to 1 past about 50 degrees (`terrain_steep`).
+    const float steep =
+        faceArea > 1e-9 ? 1.0 - smoothstep(0.6, 0.85, abs(normal.y)) : 0.0;
+
     const float4 vertexColor = colors[meshlet.range.x + local0] * barycentric.x +
                                colors[meshlet.range.x + local1] * barycentric.y +
                                colors[meshlet.range.x + local2] * barycentric.z;
@@ -127,14 +167,21 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float2 cornerUv1 = uv0[meshlet.range.x + local1];
     const float2 cornerUv2 = uv0[meshlet.range.x + local2];
     const float2 uv = cornerUv0 * barycentric.x + cornerUv1 * barycentric.y + cornerUv2 * barycentric.z;
+    const float2 secondUv = uv1[meshlet.range.x + local0] * barycentric.x +
+                            uv1[meshlet.range.x + local1] * barycentric.y +
+                            uv1[meshlet.range.x + local2] * barycentric.z;
 
     const OpaqueMaterial material = materials[meshlet.info.y];
     const bool skyFace = (material.flags & RERBR_MATERIAL_SKY) != 0;
     // The stage's look (`shade_stage` without our light in `shader.wgsl`): the
-    // light is baked into the vertex colour, the texture gives the albedo.
-    float3 albedoRgb = vertexColor.rgb;
+    // light is baked into the vertex colour, the textures give the surface. A
+    // draw with a second texture blends it in by its alpha and the vertex alpha
+    // (`RLDoubleTexture`): the ground's snow and the backdrop's detail come from
+    // it over the first texture's atlas window.
+    // The bake is the light the stage was authored with (a luminance of about
+    // 0.4 on open ground); only its hue is kept, the light is computed.
+    float3 albedoRgb = skyFace ? vertexColor.rgb : BakedHue(vertexColor.rgb);
     float testAlpha = vertexColor.a;
-    float4 texelOut = float4(0.0, 0.0, 0.0, 1.0);
     if (material.texture0 != RERBR_NO_TEXTURE)
     {
         // The table entry packs the heap slot, log2 of the larger texture
@@ -143,6 +190,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         const uint textureIndex = packedEntry & 0xFFFF;
         const uint texLog2 = (packedEntry >> 16) & 0xFF;
         const uint mipCount = (packedEntry >> 24) & 0xFF;
+        const bool hasSecond = material.texture1 != RERBR_NO_TEXTURE;
+        const uint secondEntry = hasSecond ? textureTable[material.texture1] : 0u;
 
         // Analytic LOD: a compute shader has no derivatives, so the uv change
         // per pixel is the same solve one pixel to the right and one down (a
@@ -162,17 +211,38 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
             const float scale = exp2(float(texLog2));
             const float texelDensity = max(length(uvX), length(uvY)) * scale;
             lod = clamp(log2(max(texelDensity, 1.0)), 0.0, float(mipCount - 1));
+            // The ground's atlases were painted by a projection from above, so on a
+            // steep face the texture holds streaks down the slope: there it is read
+            // one level blurrier, an even colour (the wgpu renderer's `terrain_even`,
+            // `TERRAIN_EVEN`; its triplanar banks and synthetic detail are not here).
+            if (!skyFace && material.alphaRef == RERBR_NO_TEXTURE)
+            {
+                lod = min(lod + steep, float(mipCount - 1));
+            }
         }
 
-        // Trilinear: blend the two adjacent levels at the fractional LOD.
+        // Trilinear: blend the two adjacent levels at the fractional LOD. The
+        // second texture takes the first's LOD (it maps the same face).
         const float lodFloor = floor(lod);
         const float lodFraction = lod - lodFloor;
         const float4 texelLow = Sampler2D.Handle(uint2(textureIndex, push.sampler)).SampleLevel(uv, lodFloor);
         const float4 texelHigh = Sampler2D.Handle(uint2(textureIndex, push.sampler))
                                       .SampleLevel(uv, min(lodFloor + 1.0, float(mipCount - 1)));
         const float4 texel = lerp(texelLow, texelHigh, lodFraction);
-        texelOut = texel;
-        albedoRgb *= texel.rgb;
+        float3 surface = texel.rgb;
+        if (hasSecond)
+        {
+            const uint secondIndex = secondEntry & 0xFFFF;
+            const float secondTop = float(max((secondEntry >> 24) & 0xFF, 1u) - 1u);
+            const float secondLod = min(lod, secondTop);
+            const float4 secondLow = Sampler2D.Handle(uint2(secondIndex, push.sampler))
+                                         .SampleLevel(secondUv, floor(secondLod));
+            const float4 secondHigh = Sampler2D.Handle(uint2(secondIndex, push.sampler))
+                                          .SampleLevel(secondUv, min(floor(secondLod) + 1.0, secondTop));
+            const float4 second = lerp(secondLow, secondHigh, secondLod - floor(secondLod));
+            surface = lerp(surface, second.rgb, second.a * vertexColor.a);
+        }
+        albedoRgb *= surface;
         // The stage's alpha test reads the texture's alpha only: opaque ground
         // vertices carry D3DCOLOR alpha 0, which the game's opaque shaders ignore.
         testAlpha = texel.a;
@@ -198,6 +268,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     if (!skyFace)
     {
         const float3 world = world0.xyz * barycentric.x + world1.xyz * barycentric.y + world2.xyz * barycentric.z;
+        if (faceArea > 1e-9) colour *= SectionLight(normal, atmo);
         const float distance = length(world - push.eye.xyz);
         const float range = max(atmo.params.y - atmo.params.x, 1.0);
         const float fog = clamp((distance - atmo.params.x) / range, 0.0, 1.0);

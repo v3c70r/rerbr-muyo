@@ -21,6 +21,7 @@ namespace RerbrOpaqueVisibility
 inline constexpr const char* kPositions = "RerbrOpaquePositions";
 inline constexpr const char* kColors = "RerbrOpaqueColors";
 inline constexpr const char* kUv0 = "RerbrOpaqueUv0";
+inline constexpr const char* kUv1 = "RerbrOpaqueUv1";
 inline constexpr const char* kMaterials = "RerbrOpaqueMaterials";
 inline constexpr const char* kTextureTable = "RerbrOpaqueTextureTable";
 inline constexpr const char* kAtmosphere = "RerbrOpaqueAtmosphere";

@@ -35,13 +35,13 @@ replays.
   guardrails, road and spectators; a camera 25 m along the heading re-renders with changed output and no sparse
   upload. Both test paths exit cleanly with validation on.
 - Findings: `glm::vecN(reader.F32(), ...)` reverses a sequential read under MSVC (right-to-left argument
-  evaluation) — the package reader swapped every vertex's x/z and the eye/forward's x/z until scalars were read
+  evaluation) â€” the package reader swapped every vertex's x/z and the eye/forward's x/z until scalars were read
   into locals; and the stage's alpha test must read the texture alpha only (opaque ground vertices carry
-  D3DCOLOR alpha 0, which the game's opaque shaders ignore) — multiplying the vertex alpha in discarded every
+  D3DCOLOR alpha 0, which the game's opaque shaders ignore) â€” multiplying the vertex alpha in discarded every
   opaque pixel. Also: Muyo `39b83a9`'s `QueueType::COPY` segment triggers a descriptor-heap read-barrier
   validation error on the NVIDIA transfer queue, so the shaderless sparse copy node runs on the graphics queue.
   And: the stage's Layer::Sky geometry (backdrop strips) carries LOD-list values that place it outside every
-  gate — the exporter pins sky draws to LOD-always, and the sky must be exempt from the alpha test (its
+  gate â€” the exporter pins sky draws to LOD-always, and the sky must be exempt from the alpha test (its
   panorama alpha is not an object cutout).
 - The sky strips are fully occluded by the forest at the start position (correct depth behaviour); the region
   above the treeline is where the wgpu renderer's procedural sky would draw. That procedural sky, the C ABI
@@ -57,13 +57,13 @@ replays.
   Evidence: the start view's lit pixels move 599905 -> 608130 (downsampled texels change distant alpha-test
   outcomes) and the distant forest reads as smooth texture instead of per-texel noise; both test paths PASS
   with validation on (the initial transition had to cover every level to TRANSFER_DST and the final one runs
-  per group — SRC levels vs the last DST level — or the blit destinations stayed UNDEFINED).
+  per group â€” SRC levels vs the last DST level â€” or the blit destinations stayed UNDEFINED).
 - **C ABI + the viewer's `--backend muyo` (done).** `muyo/native` now builds a third target, `rerbr_muyo`
   (`rerbr_muyo.dll`), beside the spike: `include/rerbr_muyo.h` is the versioned POD-only boundary
   (`rerbr_muyo_abi_version`/`probe`/`create`/`destroy`/`load_package`/`set_view`/`render_rgba`/`present_frame`/
   `last_frame_stats`; every entry catches C++ exceptions into the caller's error buffer). A session owns its
   own Vulkan device; `windowed` adds the Win32 window + swapchain (`present_frame` pumps messages, applies a
-  fly camera — W/A/S/D, Space/C, Shift, left-mouse look — renders and presents; returns 0 when the window
+  fly camera â€” W/A/S/D, Space/C, Shift, left-mouse look â€” renders and presents; returns 0 when the window
   closes or Escape is pressed). The reusable render core (Camera, RenderFrame, readbacks, present blit) moved
   to `render_core.h/.cpp`, shared by the spike and the C ABI; `main.cpp`'s procedural and stage tests are
   unchanged (same checksums). Rust side: `rbr_render::muyo_package` (the exporter moved out of the
@@ -74,7 +74,7 @@ replays.
   `--quit-after S` closes it; `--camera`, `--size`, `--fov` apply). Stage-only slice: `--car`, `--live`,
   `--drive`, `--replay`, `--video`, `--flyby` are refused; wgpu stays the default. The viewer builds the
   package in-process as a temporary `.rerbrscene` (removed after `load_package`), because `%TEMP%` may be
-  unwritable — `RERBR_MUYO_PACKAGE_DIR` overrides, else the first writable of temp/cwd/screenshot dir/exe dir.
+  unwritable â€” `RERBR_MUYO_PACKAGE_DIR` overrides, else the first writable of temp/cwd/screenshot dir/exe dir.
   Evidence: a Python ctypes smoke test and the viewer's `--muyo --screenshot` PNG are pixel-identical to the
   spike's start frame (5985 opaque + 58 sky mesh tasks, 15831 candidates, 608130 lit); `--camera` 25 m ahead
   reproduces the spike's moved view except a few thousand pixels at the tolerance boundary (free-fly yaw/pitch
@@ -82,19 +82,30 @@ replays.
   screenshot still runs and exits 0. (Present path still read the colour back each frame at that point; the next
   slice's persistent frame graph removed it.)
 - **The look slice: light, sky, haze, the barycentric bug, the A/B script (done).**
-  - *Bug found: affine screen-space barycentrics.* The resolve had solved barycentrics from the projected vertices
-    (`clip.xy / clip.w`) and interpolated attributes with them; that is affine, not perspective-correct. Across a
-    triangle whose vertices differ in depth (tree-crown cards, sky strips) the uv bent far off the texels the
-    rasteriser meant, landed in the atlas's cut-out texels, failed the alpha test and wrote the clear colour: the
-    "black trees" were dropped cut-out fragments showing the background. A vertex behind the camera broke the
-    solve outright. Now the barycentrics are solved linear in clip space (`sum(lambda)=1`,
-    `sum(lambda_i clip_i.xy) = pixel * sum(lambda_i clip_i.w)`), which also handles w <= 0; verified against the
-    classic screen-barycentric / w formula on 20 000 random triangles (max diff 3e-12).
-  - *Game look replaces the placeholder sun.* RBR stage light is baked into the vertex colours; wgpu's
-    `--no-relight` path is `colour = vertex colour x texture` (`relit()` returns the colour when not relighting).
-    The resolve is now that (the old `0.6 + 0.4*|dot(n,l)|` along the face normal is gone). Vertex normals were
-    not exported: the stage draws carry none (`Vertex::normal` is zero on unlit stage draws, `DrawState::shade` is
-    for lit car draws), so an `own_light` port is a later slice.
+  - *Bugs found: the pixel mirrored in NDC, and affine barycentrics.* Both put every triangle's attributes at the
+    wrong point inside it; textures tore at every triangle edge.
+    1. The pixel's NDC point was built with `y = 1 - 2 (py + 0.5) / height` (D3D's "+y is the top" convention,
+       from the first spike); Vulkan's viewport is `y_fb = (y_ndc + 1) / 2 * height`. Read back as colour, the
+       barycentrics summed to 1.66 and 1.13 on road pixels; after the fix 1.000 on 15 360 sampled pixels (worst
+       0.004). **This was the dominant cause** of the "black trees" (crown cards sampling cut-out texels, dropped)
+       and of the road's picture cut at every tile.
+    2. The barycentrics solved from the projected vertices were used affine (not perspective-correct); now the ones
+       linear in clip space (`sum(lambda)=1`, `sum(lambda_i clip_i.xy) = point * sum(lambda_i clip_i.w)`). In
+       float32 both are accurate on the stage's own triangles (max error 2e-4 and 7e-5, `build/bary_precision.py`
+       in the build tree); an earlier float64 check of the algebra could not find bug 1.
+    Found by debug renders (material, uv, uv1, barycentrics as colour) and a CPU reference that re-projects the
+    package's triangles to the same pixels.
+  - *The weather row's light replaces the placeholder sun.* RBR bakes the stage's light into the vertex colours
+    (luminance about 0.4 on open ground), so `vertex colour x texture` (the first cut here, wgpu's `--no-relight`
+    formula) reads about half the wgpu frame's brightness (ground mean 80 against 145). As `own_light` does, the
+    resolve now keeps only the bake's hue (`BakedHue`: the colour over its brightest channel) and lights the face
+    with the row's `Ambient + Diffuse * max(n . sun)` on its normal (turned to the eye; the face normal from the
+    three world positions). A second texture blends in at `uv1` by its alpha and the vertex alpha
+    (`RLDoubleTexture`): a new `uv1` stream through `MeshAsset`/`MeshStreams`/`RenderScene::uv1Buffer` (the package
+    already carried uv1; the loader used to discard it) and `OpaqueResolvePush::uv1`. Steep faces read the ground
+    texture one level blurrier (`terrain_even`). Ground mean now 168 against wgpu's 147; A/B: mean absolute channel
+    difference 71 -> 47/255, pixels within 24/255 11% -> 31%. Vertex normals are still not exported (stage draws
+    carry none), so the physical `own_light` port stays a later slice.
   - *Atmosphere in the package (v4).* `muyo_package::atmosphere_rows` writes six float4 rows from
     `stage.atmosphere`: sun direction, fog colour, zenith, ambient, diffuse, fog start/end + use-fog/night flags.
     `StagePackage`/`RenderScene` upload them as a 96-byte `Atmosphere` GPU record the resolve binds through the
@@ -114,13 +125,11 @@ replays.
     mean absolute channel difference and the share of pixels agreeing within 24/255. Start view, 1280x720: wgpu
     mean RGB (147,145,145) vs Muyo (109,109,114); MAD 71/255; 11% within 24. Expected: wgpu has physical light,
     terrain detail, foliage crowns and post; Muyo draws the raw stage bake.
-  - *Still open (visual):* stage ground draws show hard bright/dark patchwork on the road near the camera. Data
-    checks: near triangles (materials 15/16, atlas 11) sample bright texels (216-222) with vertex colour 0.4
-    (all ground vertex colours cluster at 0.4), the barycentrics are verified, forcing LOD 0 leaves the patches
-    unchanged, and mid-distance triangles that sample the atlas's dark bottom rows are not necessarily visible
-    (the probe ignores depth). Hypothesis: wgpu's `terrain_even`/`terrain_detail` blur and detail on ground draws
-    are what smooth the road there; left as missing terrain processing. The stage's own tree cards vs wgpu's
-    procedural crowns and the physical sky/relight/post are the other visible differences.
+  - *Still open (visual):* the physical sky (the analytic one is the fog colour's lavender-grey where an
+    overcast reads near white) and relight, about a tenth brighter than wgpu, triplanar banks/relief/detail, the
+    stage's tree cards instead of wgpu's procedural crowns, post, and blended draws (the trackside billboards).
+    (The "road patchwork" once listed here was the mirrored pixel mapping, corrected by the fix in the "Bugs
+    found" bullet above.)
 
 ## Starting point
 

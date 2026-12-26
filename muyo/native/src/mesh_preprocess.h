@@ -17,6 +17,8 @@ struct MeshAsset
     /// Per vertex, parallel to `positions`.
     std::vector<glm::vec4> colors;
     std::vector<glm::vec2> uv0;
+    /// The second texture's coordinates, where the draw has one (else zero).
+    std::vector<glm::vec2> uv1;
     std::vector<uint32_t> indices;
 };
 
@@ -37,6 +39,7 @@ struct MeshStreams
     std::vector<glm::vec4> positions;
     std::vector<glm::vec4> colors;
     std::vector<glm::vec2> uv0;
+    std::vector<glm::vec2> uv1;
     std::vector<uint32_t> meshletTriangles;
     std::vector<MeshletGpuRecord> meshlets;
     std::vector<MeshAssetInfo> meshes;

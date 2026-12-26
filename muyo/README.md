@@ -32,9 +32,14 @@ The first renderable, GPU-driven opaque scene is implemented in `muyo/native`:
   is 0). Every stage texture gets a full mip chain generated at upload (`vkCmdBlitImage` per level); a compute
   shader has no derivatives, so the resolve derives the LOD analytically from the same barycentric solve one pixel
   to the right and one down, and blends two adjacent levels (trilinear).
-- **The game's look (no relight).** Stage light is baked into the vertex colours in RBR, so a stage draw is
-  `vertex colour x texture` (display space, like the game's D3D9 output; no sun term, which the earlier placeholder
-  added along the face normal). A pixel no geometry covers shows the sky: a gradient from the weather's haze colour
+- **The stage's light from its weather row.** RBR bakes the stage's light into the vertex colours (a luminance
+  of about 0.4 on open ground); the resolve keeps only the bake's *hue* (its colour over its brightest channel, as the
+  wgpu renderer's `own_light` does) and computes the light: the weather row's `Ambient + Diffuse * max(n . sun)` on
+  the face's normal (turned to the eye), in display space. A draw with a second texture blends it in by its alpha
+  and the vertex alpha at `uv1` (`RLDoubleTexture`, as `shade_stage` in `shader.wgsl`): the road's picture with its
+  tracks is that second sample. Steep faces (past about 32 degrees, `terrain_steep`) read the ground texture one
+  level blurrier (`terrain_even`); the wgpu renderer's triplanar banks and synthetic detail are not ported. A pixel
+  no geometry covers shows the sky: a gradient from the weather's haze colour
   at the horizon to its zenith colour overhead, with the sun's glow; stage geometry fades into the same haze colour
   with distance using the weather row's fog range (the game's linear fog). The stage's own sky faces are drawn as
   before and take no fog. The `.rerbrscene` package (version 4) carries these numbers as a 6-row `Atmosphere`
@@ -92,14 +97,23 @@ wgpu renderer's physically based light, terrain detail, foliage crowns or post-p
 
 Three things changed the picture in this slice, and one bug was found on the way:
 
-- **Perspective-correct barycentrics.** The resolve had solved affine screen-space barycentrics from the projected
-  vertices (`clip.xy / clip.w`) and interpolated the attributes with them. Across a triangle whose vertices differ
-  in depth that bends uv far off the texels the rasteriser meant — tree-crown cards, whose vertices span metres of
-  depth, sampled the atlas's cut-out or unused texels, failed the alpha test and wrote the clear colour: **the
-  "black trees" were dropped cut-out fragments showing the background**. A vertex behind the camera broke the
-  screen-space solve outright. The resolve now solves the barycentrics linear in clip space (sum(lambda)=1,
-  sum(lambda_i * clip_i.xy) = pixel * sum(lambda_i * clip_i.w)), which also works with w <= 0; checked against the
-  classic screen-barycentric / w formula on 20 000 random triangles (max difference 3e-12).
+- **The pixel's NDC point, and perspective-correct barycentrics.** Two bugs, one symptom: every triangle's
+  attributes were taken from the wrong place inside it, so textures tore at every triangle edge — most visibly
+  tree-crown cards sampling the atlas's cut-out texels (dropped, showing the background: **the "black trees"**) and
+  the road's picture cut and offset at every tile.
+  1. *The pixel was mirrored vertically.* The resolve mapped a pixel to NDC with `y = 1 - 2 * (py + 0.5) / height`
+     ("NDC +y is the top of the image": D3D's convention, from the first spike). Vulkan's viewport is
+     `y_fb = (y_ndc + 1) / 2 * height`, so the point was the pixel's mirror image and the barycentrics came out
+     outside [0, 1] (read back: sums of 1.66 and 1.13 on road pixels; after the fix 1.000 on 15 360 sampled pixels,
+     worst 0.004). This was the dominant cause of both artefacts.
+  2. *The barycentrics were affine.* They were solved from the projected vertices (`clip.xy / clip.w`) and used
+     as they were; that is linear in screen space, not in the scene, so across a triangle whose vertices differ in
+     depth the attributes bent further. They are now the ones linear in clip space (sum(lambda) = 1,
+     sum(lambda_i * clip_i.xy) = point * sum(lambda_i * clip_i.w)).
+  How it was found: debug renders (material index, uv, uv1, the barycentrics as colour), a CPU reference that
+  re-projects the package's triangles to the same pixels (`build/uv_reference.py` in the build tree), and a
+  float32 precision probe of the solve on the stage's own triangles. (An earlier note blamed the affine
+  barycentrics alone and "verified" the clip-space solve in float64: that ruled out the algebra, not the mapping.)
 - **The game's light.** The placeholder `0.6 + 0.4 * |dot(n, l)|` sun term is gone: stage draws are unlit in RBR
   (the bake is the light), and the wgpu renderer's own light replaces it only through its relight path. The
   resolve is now `vertex colour x texture`, with the sky/clear colour replaced by the analytic sky above.
@@ -118,10 +132,10 @@ python scripts/muyo-ab.py --wgpu-args "--no-relight"                         # t
 
 It runs `viewer STAGE --screenshot ...` (wgpu) and `viewer STAGE --muyo --screenshot ...` (Muyo), and prints each
 image's mean colour, the mean absolute channel difference and the share of pixels that agree within 24/255. On the
-track-10_O start view at 1280x720 the current numbers are: wgpu mean RGB (147, 145, 145) against Muyo (109, 109, 114);
-mean absolute channel difference 71/255; 11% of pixels agree within 24/255. That is expected for a first look: the
-wgpu frame has its physical light, terrain detail, foliage crowns and post, and the Muyo frame is the raw stage
-draw with the game's bake — see "Known limits".
+track-10_O start view at 1280x720, before this slice's fixes: wgpu mean RGB (147, 145, 145) against Muyo (109, 109,
+114), mean absolute channel difference 71/255, 11% of pixels within 24/255. After the pixel-mapping fix, the
+weather row's light and the second texture: Muyo (168, 166, 172), difference 47/255, 31% within 24/255 — the same
+trees, road with its tracks and banks in both. What remains is listed under "Known limits".
 
 ## C ABI and the viewer (`--backend muyo`)
 
@@ -207,16 +221,15 @@ three frames. Both return non-zero with a named message when the device lacks `V
 
 ## Known limits of this slice
 
-- The look is the game's 1.02-style bake (`vertex colour x texture`, alpha test) with an analytic sky gradient and
-  the weather row's linear fog. It is not the wgpu renderer's modern light yet: no physical sky LUT / relight /
-  sun shadows, no terrain detail or relief, no foliage crowns (the stage's own tree cards are drawn), no sRGB/HDR
-  tone mapping or post, no normal maps, no blended draws (water, glass). Cut-out texels also cannot show what is
-  behind them (the geometry pass already wrote depth), so alpha-masked geometry still needs its own bucket.
-- Some stage ground draws show hard bright/dark patchwork on the road in this view: the raw atlas tiles at mip 0
-  carry those dark/bright regions, where the wgpu renderer blurs the near ground's streaks (`terrain_even`) and
-  adds its own detail. The data path is the same `uv0`; the difference is the missing terrain processing.
-  Investigated and left here: forcing LOD 0 does not change the patches, the barycentrics are verified correct,
-  and forcing mip 0 samples bright texels on the near road.
+- The look is the weather row's light on the bake's hue, with an analytic sky and the row's linear fog. It is not
+  the wgpu renderer's modern light yet: no physical sky LUT / relight / sun shadows (the analytic sky is the fog
+  colour's lavender-grey where an overcast's is near white, and the frame reads about a tenth brighter), no
+  triplanar terrain banks, relief or synthetic detail, no foliage crowns (the stage's own tree cards are drawn), no
+  sRGB/HDR tone mapping or post, no normal maps, no blended draws (water, glass; the trackside billboards among
+  them). Cut-out texels also cannot show what is behind them (the geometry pass already wrote depth), so
+  alpha-masked geometry still needs its own bucket.
+- The earlier "bright/dark patchwork on the road" was the mirrored pixel mapping (above), not terrain processing;
+  that note was wrong.
 - The viewer integration is a stage-only slice: the `--backend muyo` path draws the stage from its own Vulkan
   device, not in a wgpu shared swapchain, and does not yet run cars, HUD, weather, particles, shadows or post.
   The wgpu renderer is untouched and remains the default and the shipping backend.

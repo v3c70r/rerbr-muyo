@@ -78,6 +78,8 @@ MeshStreams PreprocessMeshes(const std::vector<MeshAsset>& meshes)
                 streams.positions.emplace_back(position.x, position.y, position.z, 1.0F);
                 streams.colors.push_back(vertex < mesh.colors.size() ? mesh.colors[vertex] : glm::vec4(1.0F));
                 streams.uv0.push_back(vertex < mesh.uv0.size() ? mesh.uv0[vertex] : glm::vec2(0.0F));
+                streams.uv1.push_back(vertex < mesh.uv1.size() ? mesh.uv1[vertex] : glm::vec2(0.0F));
+                streams.uv1.push_back(vertex < mesh.uv1.size() ? mesh.uv1[vertex] : glm::vec2(0.0F));
             }
             for (const std::array<uint8_t, 3>& triangle : localTriangles)
             {

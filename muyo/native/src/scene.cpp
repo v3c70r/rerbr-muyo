@@ -215,6 +215,8 @@ void RenderScene::Build(const SceneDescription& description, IGraphResourceAlloc
     // The attribute streams are parallel to the positions (white, uv 0 where a mesh has none).
     colorsBuffer = UploadStorage(allocator, streams.colors, "rerbr scene colours");
     uv0Buffer = UploadStorage(allocator, streams.uv0, "rerbr scene uvs");
+    uv1Buffer = UploadStorage(allocator, streams.uv1, "rerbr scene second uvs");
+    uv1Buffer = UploadStorage(allocator, streams.uv1, "rerbr scene second uvs");
     meshletTrianglesBuffer =
         UploadStorage(allocator, streams.meshletTriangles, "rerbr scene meshlet triangles");
     meshletsBuffer = UploadStorage(allocator, streams.meshlets, "rerbr scene meshlets");
@@ -249,6 +251,8 @@ void RenderScene::Build(const SceneDescription& description, IGraphResourceAlloc
     defaultAtmosphere[0].sun = glm::vec4(0.42F, -0.82F, 0.38F, 0.0F);
     defaultAtmosphere[0].fog = glm::vec4(0.49F, 0.62F, 0.79F, 0.0F);
     defaultAtmosphere[0].zenith = glm::vec4(0.30F, 0.46F, 0.74F, 0.0F);
+    defaultAtmosphere[0].ambient = glm::vec4(0.5F, 0.5F, 0.5F, 0.0F);
+    defaultAtmosphere[0].diffuse = glm::vec4(0.5F, 0.5F, 0.5F, 0.0F);
     defaultAtmosphere[0].params = glm::vec4(259.0F, 975.0F, 0.0F, 0.0F);
     atmosphereBuffer = UploadStorage(allocator, defaultAtmosphere, "rerbr scene atmosphere");
 }
@@ -267,6 +271,8 @@ void RenderScene::BuildFromPackage(const StagePackage& package, Muyo::VkRenderDe
     textureTableBuffer.reset();
     colorsBuffer.reset();
     uv0Buffer.reset();
+    uv1Buffer.reset();
+    uv1Buffer.reset();
 
     SceneDescription description;
     description.meshes = package.meshes;

@@ -111,6 +111,8 @@ struct OpaqueResolvePush
     GPU_FLOAT4 rayA;
     GPU_FLOAT4 rayB;
     GPU_FLOAT4 rayC;
+    /// The second texture's coordinates (`uv1`).
+    GPU_UINT2 uv1;
 };
 
 /// The stage's light and haze, from the package's weather row (`rbr_render::atmosphere`).
@@ -172,7 +174,8 @@ static_assert(offsetof(MeshletCullPush, materials) == 160, "MeshletCullPush mate
 static_assert(sizeof(MeshletMeshPush) == 120, "MeshletMeshPush must fit the 256-byte push-data floor");
 static_assert(offsetof(MeshletMeshPush, drawData) == 64, "MeshletMeshPush drawData offset");
 static_assert(offsetof(OpaqueResolvePush, sampler) == 152, "OpaqueResolvePush sampler offset");
-static_assert(sizeof(OpaqueResolvePush) == 240, "OpaqueResolvePush layout");
+static_assert(sizeof(OpaqueResolvePush) == 248, "OpaqueResolvePush layout");
+static_assert(offsetof(OpaqueResolvePush, uv1) == 240, "OpaqueResolvePush uv1 offset");
 static_assert(offsetof(OpaqueResolvePush, eye) == 176, "OpaqueResolvePush eye offset");
 static_assert(sizeof(Atmosphere) == 96, "Atmosphere layout");
 static_assert(sizeof(OpaqueMaterial) == 16, "OpaqueMaterial layout");

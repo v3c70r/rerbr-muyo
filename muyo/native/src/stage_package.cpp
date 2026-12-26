@@ -131,6 +131,7 @@ StagePackage LoadStagePackage(const std::string& path)
         mesh.positions.resize(vertexCount);
         mesh.colors.resize(vertexCount);
         mesh.uv0.resize(vertexCount);
+        mesh.uv1.resize(vertexCount);
         for (uint32_t vertex = 0; vertex < vertexCount; ++vertex)
         {
             // Read scalars into locals: argument evaluation order is
@@ -148,8 +149,9 @@ StagePackage LoadStagePackage(const std::string& path)
             const float u = reader.F32();
             const float v = reader.F32();
             mesh.uv0[vertex] = glm::vec2(u, v);
-            reader.F32();
-            reader.F32();  // uv1
+            const float u1 = reader.F32();
+            const float v1 = reader.F32();  // uv1
+            mesh.uv1[vertex] = glm::vec2(u1, v1);
             reader.F32();  // uv1 present
         }
         mesh.indices.resize(indexCount);

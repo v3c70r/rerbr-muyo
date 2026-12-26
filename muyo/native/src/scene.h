@@ -120,6 +120,8 @@ public:
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> positionsBuffer;
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> colorsBuffer;
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> uv0Buffer;
+    /// The second texture's coordinates, flattened like `uv0Buffer`.
+    std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> uv1Buffer;
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> meshletTrianglesBuffer;
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> meshletsBuffer;
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> instancesBuffer;
