@@ -228,82 +228,104 @@ fn build_package(
     let mut meshes: Vec<ExportMesh> = Vec::new();
     let mut stats = (0usize, 0usize, 0usize); // (draws, skipped draws, alpha-tested draws)
 
+    // One draw's triangles as the backend reads them: an unshared stream of position, colour, uv0, uv1
+    // and the uv1 flag (a draw's vertices carry its own texture coordinates and colour, so sharing across
+    // draws would be wrong; the meshlet builder re-indexes within each meshlet anyway). The material is
+    // interned by its state. `placement` moves an interactive object's local vertices into the world.
+    let mut push_draw = |mesh_vertices: &[stage::Vertex],
+                         mesh_indices: &[u32],
+                         draw: &stage::Draw,
+                         sky: bool,
+                         placement: Option<glam::Mat4>|
+     -> Result<(), String> {
+        if !matches!(draw.lod, Lod::Always | Lod::Near | Lod::Far) {
+            stats.1 += 1;
+            return Ok(());
+        }
+        let state = &draw.state;
+        let texture = match state.textures[0] {
+            Some(reference) => decode(reference)?,
+            None => None,
+        };
+        let texture2 = match state.textures[1] {
+            Some(reference) if state.second_texture => decode(reference)?,
+            _ => None,
+        };
+        let key = (texture, texture2, state.alpha_ref, state.blend, state.cull_back, sky);
+        let material = *material_index.entry(key).or_insert_with(|| {
+            let index = materials.len() as u32;
+            materials.push(ExportMaterial {
+                texture,
+                texture2,
+                alpha_ref: state.alpha_ref,
+                blend: state.blend,
+                cull_back: state.cull_back,
+                sky,
+            });
+            index
+        });
+        stats.0 += 1;
+        if state.alpha_ref.is_some() {
+            stats.2 += 1;
+        }
+
+        let mut vertices = Vec::with_capacity(draw.indices.len() * 12);
+        for index in &mesh_indices[draw.indices.clone()] {
+            let vertex = &mesh_vertices[*index as usize];
+            let color = coords::rgba_from_d3dcolor(vertex.color);
+            let [r, g, b, a] =
+                [color[0] as f32 / 255.0, color[1] as f32 / 255.0, color[2] as f32 / 255.0, color[3] as f32 / 255.0];
+            let uv0 = if state.textures[0].is_some() { [vertex.uv0[0], vertex.uv0[1]] } else { [0.0; 2] };
+            let uv1 = if state.textures[1].is_some() { [vertex.uv1[0], vertex.uv1[1]] } else { [0.0; 2] };
+            let position = match placement {
+                Some(matrix) => matrix.transform_point3(glam::Vec3::from_array(vertex.position)).to_array(),
+                None => vertex.position,
+            };
+            vertices.extend_from_slice(&position);
+            vertices.extend_from_slice(&[r, g, b, a]);
+            vertices.extend_from_slice(&uv0);
+            vertices.extend_from_slice(&uv1);
+            vertices.push(if state.textures[1].is_some() { 1.0 } else { 0.0 });
+        }
+        let indices: Vec<u32> = (0..draw.indices.len() as u32).collect();
+        let layer = if state.blend { 2u32 } else { 1u32 };
+        // The game's per-block LOD rule: list 1 (near) shows below 600 m,
+        // list 3 (far) above 550 m, list 2 always. The backend's cull
+        // applies the same gates per meshlet.
+        let lod = if sky {
+            // The game draws the sky faces unconditionally, at any
+            // distance; the LOD lists only gate the ground's two copies.
+            0u32
+        } else {
+            match draw.lod {
+                Lod::Near => 1u32,
+                Lod::Far => 3u32,
+                _ => 0u32,
+            }
+        };
+        meshes.push(ExportMesh { layer, material, lod, vertices, indices });
+        Ok(())
+    };
+
     // Sky first (drawn behind everything), then solid: the exported mesh
     // order is the candidate order, and the sky material's flag keeps the
     // resolve from applying the sun term to the sky's baked vertex colours.
     for mesh in stage.meshes.iter().filter(|m| matches!(m.layer, Layer::Sky | Layer::Solid)) {
         for draw in &mesh.draws {
-            if !matches!(draw.lod, Lod::Always | Lod::Near | Lod::Far) {
-                stats.1 += 1;
-                continue;
-            }
-            let state = &draw.state;
-            let texture = match state.textures[0] {
-                Some(reference) => decode(reference)?,
-                None => None,
-            };
-            let texture2 = match state.textures[1] {
-                Some(reference) if state.second_texture => decode(reference)?,
-                _ => None,
-            };
-            let sky = mesh.layer == Layer::Sky;
-            let key = (texture, texture2, state.alpha_ref, state.blend, state.cull_back, sky);
-            let material = *material_index.entry(key).or_insert_with(|| {
-                let index = materials.len() as u32;
-                materials.push(ExportMaterial {
-                    texture,
-                    texture2,
-                    alpha_ref: state.alpha_ref,
-                    blend: state.blend,
-                    cull_back: state.cull_back,
-                    sky,
-                });
-                index
-            });
-            let alpha_tested = state.alpha_ref.is_some();
-            stats.0 += 1;
-            if alpha_tested {
-                stats.2 += 1;
-            }
-
-            let mut vertices = Vec::with_capacity(draw.indices.len() * 12);
-            // Each draw's triangles are emitted with unshared vertices: a draw's vertices carry the draw's
-            // own texture coordinates and colour, so sharing across draws would be wrong, and the
-            // meshlet builder re-indexes within each meshlet anyway.
-            for index in &mesh.indices[draw.indices.clone()] {
-                let vertex = &mesh.vertices[*index as usize];
-                let color = coords::rgba_from_d3dcolor(vertex.color);
-                let [r, g, b, a] = [
-                    color[0] as f32 / 255.0,
-                    color[1] as f32 / 255.0,
-                    color[2] as f32 / 255.0,
-                    color[3] as f32 / 255.0,
-                ];
-                let uv0 = if state.textures[0].is_some() { [vertex.uv0[0], vertex.uv0[1]] } else { [0.0; 2] };
-                let uv1 = if state.textures[1].is_some() { [vertex.uv1[0], vertex.uv1[1]] } else { [0.0; 2] };
-                vertices.extend_from_slice(&vertex.position);
-                vertices.extend_from_slice(&[r, g, b, a]);
-                vertices.extend_from_slice(&uv0);
-                vertices.extend_from_slice(&uv1);
-                vertices.push(if state.textures[1].is_some() { 1.0 } else { 0.0 });
-            }
-            let indices: Vec<u32> = (0..draw.indices.len() as u32).collect();
-            let layer = if state.blend { 2u32 } else { 1u32 };
-            // The game's per-block LOD rule: list 1 (near) shows below 600 m,
-            // list 3 (far) above 550 m, list 2 always. The backend's cull
-            // applies the same gates per meshlet.
-            let lod = if sky {
-                // The game draws the sky faces unconditionally, at any
-                // distance; the LOD lists only gate the ground's two copies.
-                0u32
-            } else {
-                match draw.lod {
-                    Lod::Near => 1u32,
-                    Lod::Far => 3u32,
-                    _ => 0u32,
-                }
-            };
-            meshes.push(ExportMesh { layer, material, lod, vertices, indices });
+            push_draw(&mesh.vertices, &mesh.indices, draw, mesh.layer == Layer::Sky, None)?;
+        }
+    }
+    // The stage's `(1,6)` interactive objects — the trackside signs and banners, the start board — live
+    // outside `stage.meshes`: a local mesh per object placed by a 4x4 matrix (`InteractiveInstance`). The
+    // placement is applied here so the backend draws them as ordinary alpha-tested solid meshes. Their
+    // draw state is the object lanes': texture 0 and the alpha test, no blend, no second texture. The
+    // start clock's digits are wgpu's dynamic face texture (`start_board`), not geometry: the package
+    // carries the placeholder texels.
+    for instance in &stage.interactive {
+        let placement = glam::Mat4::from_cols_array(&instance.placement);
+        let mesh = instance.mesh.as_ref();
+        for draw in &mesh.draws {
+            push_draw(&mesh.vertices, &mesh.indices, draw, false, Some(placement))?;
         }
     }
     let (view_projection, projection, eye, forward) = start_view_projection(stage, width, height);

@@ -55,15 +55,24 @@ position/colour/uv vertex stream, decodes every DDS layout to RGBA8 (`rbr_image`
 is y-up; Vulkan's clip y points down, so the exporter applies the flip and also stores the flipped projection so
 the backend can recompose any camera as `projection * view`).
 
-track-10_O exports 1021 opaque draws (everything: sky layer, near and far LOD lists), 29 materials and 24 textures
-(0 missing), 321k triangles; the native side preprocesses them into 15 831 meshlets. Rendered on the RTX 3060 with
-validation enabled: the GPU cull applies the game's per-block LOD gates per meshlet (near shows below 600 m, far
-above 550 m, always draws; sky faces exempt — they sit far outside every gate) and splits the visible mesh tasks
-into two indirect streams, opaque and sky, consumed by two mesh nodes. The resolve skips the sun term for sky
-materials (their light is baked into the vertex colours) and exempts them from the alpha test (the panorama
-strips' alpha is not an object cutout). At the start position: 5985 opaque + 58 sky mesh tasks draw; the image
-shows the start gantry, pine trees, guardrails, the road and spectators; a second camera 25 m along the heading
-re-renders with changed output and no sparse upload. Both paths exit cleanly.
+track-10_O exports 1194 opaque draws (the sky layer, the near and far LOD lists, and the 104 interactive instances),
+47 materials and 42 textures (0 missing), 325k triangles; the native side preprocesses them into 16 145 meshlets.
+Rendered on the RTX 3060 with validation enabled: the GPU cull applies the game's per-block LOD gates per meshlet
+(near shows below 600 m, far above 550 m, always draws; sky faces exempt — they sit far outside every gate) and
+splits the visible mesh tasks into two indirect streams, opaque and sky, consumed by two mesh nodes. The resolve
+skips the sun term for sky materials (their light is baked into the vertex colours) and exempts them from the alpha
+test (the panorama strips' alpha is not an object cutout). At the start position: 6204 opaque + 58 sky mesh tasks
+draw; the image shows the start gantry, pine trees, guardrails, the road, spectators, and the trackside signs and
+banners; a second camera 25 m along the heading re-renders with changed output and no sparse upload. Both paths
+exit cleanly.
+
+The stage's `(1,6)` interactive objects (`stage.interactive`) are exported too — the Hertz and ARCTIC RALLY boards,
+the chevron signs, the start board's lamps and the fence pieces. Each of the 104 instances gets its 4x4 placement
+applied to the shared local mesh's vertices and is drawn as an ordinary alpha-tested solid mesh (173 draws, 4 209
+triangles, 8 116 vertices; the object lanes' state: texture 0, alpha test, no blend, no second texture). The start
+clock's digits are wgpu's dynamic face texture (`start_board`), not geometry: the package carries the placeholder
+texels. `stage.placed` (BTB instanced models) is not exported; it is empty on track-10_O. The stage's people are
+not in the package yet (see "Known limits").
 
 The sky strips lie behind the forest at this view; the pixels above the treeline are the analytic sky the resolve
 now draws for uncovered pixels. (Before the barycentric fix, cut-out texels wrote the old clear colour and the
@@ -135,7 +144,9 @@ image's mean colour, the mean absolute channel difference and the share of pixel
 track-10_O start view at 1280x720, before this slice's fixes: wgpu mean RGB (147, 145, 145) against Muyo (109, 109,
 114), mean absolute channel difference 71/255, 11% of pixels within 24/255. After the pixel-mapping fix, the
 weather row's light and the second texture: Muyo (168, 166, 172), difference 47/255, 31% within 24/255 — the same
-trees, road with its tracks and banks in both. What remains is listed under "Known limits".
+trees, road with its tracks and banks in both. With the interactive objects exported the signs and banners join both:
+Muyo mean (164, 162, 166) against wgpu (147, 145, 145), difference 48/255, 31% within 24/255. What remains is
+listed under "Known limits".
 
 ## C ABI and the viewer (`--backend muyo`)
 
@@ -181,8 +192,9 @@ loads it) and looks for the DLL via `RERBR_MUYO_DLL`, beside the executable, or 
 package goes.
 
 Evidence on the RTX 3060 (driver 621.14): the viewer's `--muyo --screenshot` PNG is pixel-identical to the spike's
-start frame (`muyo-export` package + `rerbr-muyo-spike --stage`), the stats read 5985 opaque + 58 sky mesh tasks,
-15831 candidate meshlets, 608130 pixels lit; a `--camera` 25 m along the heading matches the spike's moved view
+start frame (`muyo-export` package + `rerbr-muyo-spike --stage`) — checked again with the interactive objects
+exported: 6204 opaque + 58 sky mesh tasks, 16145 candidate meshlets, 805506 pixels covered; a `--camera` 25 m along
+the heading matches the spike's moved view
 (a few thousand pixels differ at the tolerance boundary from the free-fly camera's yaw/pitch round trip);
 `--size 640x360` works; the window path presented for 3.4 s and closed by `--quit-after 3` with exit 0; the default
 (`--backend wgpu`) screenshot is unchanged and still exits 0.
@@ -226,14 +238,16 @@ three frames. Both return non-zero with a named message when the device lacks `V
   colour's lavender-grey where an overcast's is near white, and the frame reads about a tenth brighter), no
   triplanar terrain banks, relief or synthetic detail, no foliage crowns (the stage's own tree cards are drawn), no
   sRGB/HDR tone mapping or post, no normal maps, no blended draws (water, glass).
-- Three things a wgpu frame has that this slice does not (see "What is still not drawn" in `notes/muyo-renderer.md`):
-  the interactive objects — signs, banners and the start clock (`stage.interactive`: 104 instances, 173 draws,
-  4 209 triangles on track-10_O; the package never walks them); the stage's people (our crowd figures: GLB models with
-  a skeleton and clips, CPU-skinned per frame; the `--muyo` path loads no characters, and the package has no skinned
-  vertices); and the cut-out layers behind a cut-out texel — the visibility buffer keeps one nearest triangle per
-  pixel and the resolve alpha-tests only that one, so a failed texel falls back to the sky instead of the next
-  triangle behind it (wgpu lays alpha-tested depth in its prepass first, then shades where the depth is still that
-  layer's). The "trackside billboards" once called a blended draw are interactive objects, not blended.
+- Two things a wgpu frame has that this slice does not (see "What is still not drawn" in `notes/muyo-renderer.md`):
+  the stage's people (our crowd figures: GLB models with a skeleton and clips, CPU-skinned per frame; the `--muyo`
+  path loads no characters, and the package has no skinned vertices or per-frame vertex update; the retail `.sga`
+  characters are not drawn either); and the cut-out layers behind a cut-out texel — the visibility buffer keeps one
+  nearest triangle per pixel and the resolve alpha-tests only that one, so a failed texel falls back to the sky
+  instead of the next triangle behind it (wgpu lays alpha-tested depth in its prepass first, then shades where the
+  depth is still that layer's). In the start view the right-hand pair wgpu shows are our 3D crowd figures; the pair
+  Muyo shows at that spot is the stage's own cut-out spectator card. The "trackside billboards" once called a
+  blended draw are interactive objects, not blended — they are drawn now.
+- Not exported: a BTB stage's `stage.placed` instanced models (`track-10_O` has none).
 - The earlier "bright/dark patchwork on the road" was the mirrored pixel mapping (above), not terrain processing;
   that note was wrong.
 - The viewer integration is a stage-only slice: the `--backend muyo` path draws the stage from its own Vulkan
