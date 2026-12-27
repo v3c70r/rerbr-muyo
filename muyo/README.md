@@ -246,7 +246,8 @@ three frames. Both return non-zero with a named message when the device lacks `V
   instead of the next triangle behind it (wgpu lays alpha-tested depth in its prepass first, then shades where the
   depth is still that layer's). In the start view the right-hand pair wgpu shows are our 3D crowd figures; the pair
   Muyo shows at that spot is the stage's own cut-out spectator card. The "trackside billboards" once called a
-  blended draw are interactive objects, not blended — they are drawn now.
+  blended draw are interactive objects, not blended — they are drawn now. Both gaps are filed upstream with minimal
+  tests: cut-out layers v3c70r/muyo-renderer#48, dynamic/skinned vertex streams v3c70r/muyo-renderer#49.
 - Not exported: a BTB stage's `stage.placed` instanced models (`track-10_O` has none).
 - The earlier "bright/dark patchwork on the road" was the mirrored pixel mapping (above), not terrain processing;
   that note was wrong.

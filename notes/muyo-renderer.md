@@ -169,6 +169,7 @@ two captures:
      looser cull bounds).
    In the start view wgpu's pair at right is our 3D crowd figure; Muyo draws the stage's `ObjectTexturePlateTransparent`
    spectator card at that spot instead — different data, hence the different look.
+   Filed upstream: v3c70r/muyo-renderer#49 (per-frame position updates + moving meshlet bounds + optional normals).
 2. **Tree cut-out holes — a Muyo library limitation.** The visibility buffer keeps one nearest triangle per pixel and
    the resolve alpha-tests only that candidate; a failed texel falls back to the sky, not to the next triangle. wgpu
    lays alpha-tested depth first (`fs_prepass`: alpha test only, no colour) and then shades where depth equals that
@@ -177,7 +178,7 @@ two captures:
    has no cut-out-aware stage. Needs one of: a second visibility/depth pass for alpha-tested draws (nearest surviving
    cut-out; K layers for cards over cards; resolve behind a failed cut-out sees the opaque layer, not the sky); an
    alpha-tested raster pass writing depth/visibility before or alongside the resolve; or iterative re-rasterisation of
-   failed pixels.
+   failed pixels. Filed upstream: v3c70r/muyo-renderer#48 (with a three-quad checker minimal test).
 
 ## Starting point
 
