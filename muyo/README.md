@@ -225,9 +225,15 @@ three frames. Both return non-zero with a named message when the device lacks `V
   the wgpu renderer's modern light yet: no physical sky LUT / relight / sun shadows (the analytic sky is the fog
   colour's lavender-grey where an overcast's is near white, and the frame reads about a tenth brighter), no
   triplanar terrain banks, relief or synthetic detail, no foliage crowns (the stage's own tree cards are drawn), no
-  sRGB/HDR tone mapping or post, no normal maps, no blended draws (water, glass; the trackside billboards among
-  them). Cut-out texels also cannot show what is behind them (the geometry pass already wrote depth), so
-  alpha-masked geometry still needs its own bucket.
+  sRGB/HDR tone mapping or post, no normal maps, no blended draws (water, glass).
+- Three things a wgpu frame has that this slice does not (see "What is still not drawn" in `notes/muyo-renderer.md`):
+  the interactive objects — signs, banners and the start clock (`stage.interactive`: 104 instances, 173 draws,
+  4 209 triangles on track-10_O; the package never walks them); the stage's people (our crowd figures: GLB models with
+  a skeleton and clips, CPU-skinned per frame; the `--muyo` path loads no characters, and the package has no skinned
+  vertices); and the cut-out layers behind a cut-out texel — the visibility buffer keeps one nearest triangle per
+  pixel and the resolve alpha-tests only that one, so a failed texel falls back to the sky instead of the next
+  triangle behind it (wgpu lays alpha-tested depth in its prepass first, then shades where the depth is still that
+  layer's). The "trackside billboards" once called a blended draw are interactive objects, not blended.
 - The earlier "bright/dark patchwork on the road" was the mirrored pixel mapping (above), not terrain processing;
   that note was wrong.
 - The viewer integration is a stage-only slice: the `--backend muyo` path draws the stage from its own Vulkan

@@ -127,9 +127,53 @@ replays.
     terrain detail, foliage crowns and post; Muyo draws the raw stage bake.
   - *Still open (visual):* the physical sky (the analytic one is the fog colour's lavender-grey where an
     overcast reads near white) and relight, about a tenth brighter than wgpu, triplanar banks/relief/detail, the
-    stage's tree cards instead of wgpu's procedural crowns, post, and blended draws (the trackside billboards).
-    (The "road patchwork" once listed here was the mirrored pixel mapping, corrected by the fix in the "Bugs
-    found" bullet above.)
+    stage's tree cards instead of wgpu's procedural crowns, post, and blended draws (water, glass; the trackside
+    billboards are not blended, see the next section). (The "road patchwork" once listed here was the mirrored pixel
+    mapping, corrected by the fix in the "Bugs found" bullet above.)
+
+### What is still not drawn (2026-12-26): signs, people, cut-out layers
+
+Track-10_O start view, comparing the wgpu and Muyo frames and the two Nsight Graphics captures (2026.4.1, native
+MCP profile: `ngfx-mcp.exe --profile native --transport stdio`, MCP 2026-07-28). Counts from the stage loader and the
+two captures:
+
+- Raw stage (`stage::load` only): 15 sky + 498 solid = 513 meshes, 1 021 draws, 321 260 triangles, 82 textures. That
+  is what the package carries (muyo-export: 1 021 draws exported, 359 alpha-tested). The wgpu viewer's stage after
+  `characters`/crowd = 781 meshes, 1 302 draws, 731 953 triangles.
+- wgpu capture: 26 render passes, 1 079 `vkCmdDrawIndexed`, 65 indirect, 19 `vkCmdDraw`, 20 dispatch, 77 command
+  recordings. Muyo capture: 2 render passes, 2 `vkCmdDrawMeshTasksIndirectCountEXT` (opaque visibility, sky
+  visibility) + 2 `vkCmdDispatch` (cull, resolve) + 1 present blit. A Muyo frame is only those passes.
+
+1. **Signs, banners, the start clock — not a Muyo library gap: the package never includes `stage.interactive`.**
+   The `(1,6)` interactive objects are held separately from `stage.meshes`: 40 draw records → 104 instances, 173
+   draws, 4 209 triangles, 8 116 vertices on track-10_O (20 instances / 879 triangles within 120 m of the start). Their
+   textures: `BANNER_HERTZ`, `BANNER_STAND_*`, `SIGNS_RALLY`, `RALLYTRIANGLE_RED`, `START_CLOCK*`, `FENCE01`, ...;
+   alpha-tested, with a placement `[f32; 16]` and a shared local `Mesh` (`InteractiveInstance`). `export_stage` only
+   walks `stage.meshes` (sky, solid); `placed` and `people` are empty on this retail stage. Fix: export each instance
+   with its placement applied to its vertices (or an instance-matrix stream), draws as ordinary solid material — the
+   resolve already alpha-tests, the size is negligible. `START_CLOCK`'s digits are not geometry: wgpu writes the clock
+   into the placeholder face's texture (`start_board.rs`); a static export would show
+   `START_CLOCK_DIGITS_PLACEHOLDER` unless the digits are baked at export time or a texture update is added.
+2. **People — the library has no character / animation path.** wgpu's `characters` loads the `.lbs` `(2,14)`/`(2,15)`
+   items: 32 people on track-10_O are our own crowd figures (`assets/crowd` GLB, skeleton + clips, CPU-skinned into
+   stage meshes per frame, `characters::crowd`/`figures`), 9 more are retail `.sga` characters (0 scripted events
+   here). The `--muyo` path only calls `stage::load`; `characters::load` never runs, and the package holds no skinned
+   vertices, bones or clips — the persistent graph only swaps the camera and has no per-frame vertex update.
+   - static: run `characters::load` and one pose/skin pass at export time and export those meshes as alpha-tested draws.
+   - animated: CPU-skin in Rust per frame (as wgpu does) and add an ABI/graph path to upload the changed position
+     stream; or implement GPU skinning in Muyo (bone/weight streams, a bone-matrix buffer, per-frame joint constants,
+     looser cull bounds).
+   In the start view wgpu's pair at right is our 3D crowd figure; Muyo draws the stage's `ObjectTexturePlateTransparent`
+   spectator card at that spot instead — different data, hence the different look.
+3. **Tree cut-out holes — a Muyo library limitation.** The visibility buffer keeps one nearest triangle per pixel and
+   the resolve alpha-tests only that candidate; a failed texel falls back to the sky, not to the next triangle. wgpu
+   lays alpha-tested depth first (`fs_prepass`: alpha test only, no colour) and then shades where depth equals that
+   prepass (`DrawPass::DepthPrepass` / `AfterPrepass`), so the pixel takes the nearest fragment that passed the test and
+   the card behind a cut-out texel shows. Muyo puts all 359 alpha-tested draws in the same opaque visibility pass and
+   has no cut-out-aware stage. Needs one of: a second visibility/depth pass for alpha-tested draws (nearest surviving
+   cut-out; K layers for cards over cards; resolve behind a failed cut-out sees the opaque layer, not the sky); an
+   alpha-tested raster pass writing depth/visibility before or alongside the resolve; or iterative re-rasterisation of
+   failed pixels.
 
 ## Starting point
 
