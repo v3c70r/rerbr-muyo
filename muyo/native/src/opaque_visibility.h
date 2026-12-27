@@ -36,6 +36,9 @@ inline constexpr const char* kDrawData = "RerbrOpaqueDrawData";
 inline constexpr const char* kSkyDrawCommands = "RerbrOpaqueSkyDrawCommands";
 inline constexpr const char* kSkyDrawCount = "RerbrOpaqueSkyDrawCount";
 inline constexpr const char* kSkyDrawData = "RerbrOpaqueSkyDrawData";
+inline constexpr const char* kCutoutDrawCommands = "RerbrOpaqueCutoutDrawCommands";
+inline constexpr const char* kCutoutDrawCount = "RerbrOpaqueCutoutDrawCount";
+inline constexpr const char* kCutoutDrawData = "RerbrOpaqueCutoutDrawData";
 inline constexpr const char* kVisibilityMeshlet = "RerbrOpaqueVisibilityMeshlet";
 inline constexpr const char* kVisibilityTriangle = "RerbrOpaqueVisibilityTriangle";
 inline constexpr const char* kVisibilityDepth = "RerbrOpaqueVisibilityDepth";
@@ -44,6 +47,7 @@ inline constexpr const char* kUploadNode = "RerbrOpaqueSparseInstanceUpload";
 inline constexpr const char* kCullNode = "RerbrOpaqueMeshletCull";
 inline constexpr const char* kMeshNode = "RerbrOpaqueVisibility";
 inline constexpr const char* kSkyMeshNode = "RerbrOpaqueVisibilitySky";
+inline constexpr const char* kCutoutNode = "RerbrOpaqueVisibilityCutout";
 inline constexpr const char* kResolveNode = "RerbrOpaqueResolve";
 }  // namespace RerbrOpaqueVisibility
 
@@ -63,6 +67,7 @@ struct FrameView
 /// Declare one opaque frame graph over the persistent scene buffers:
 /// sparse instance COPY (the scene's pending ranges when the node executes)
 /// -> compute cull -> GPU-written indirect mesh-task count -> mesh-shader
-/// visibility buffer -> compute colour resolve.
+/// visibility buffer (opaque, sky, then alpha-tested cut-out) -> compute
+/// colour resolve.
 void AddOpaqueVisibilityPass(Muyo::RenderGraph::RenderGraphBuilder& builder, const Muyo::VkRenderDevice& device,
                              RenderScene& scene, VkExtent2D extent, const std::shared_ptr<FrameView>& view);

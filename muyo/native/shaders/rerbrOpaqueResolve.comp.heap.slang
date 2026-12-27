@@ -173,6 +173,11 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     const OpaqueMaterial material = materials[meshlet.info.y];
     const bool skyFace = (material.flags & RERBR_MATERIAL_SKY) != 0;
+    // Alpha-tested (cut-out) materials were already tested at raster time by the cut-out mesh node's
+    // fragment stage (which discards before the depth test writes, so the nearest *surviving* fragment is
+    // the one in the visibility buffer). The resolve must not test them again: its trilinear sample can
+    // differ from the raster stage's at a mip edge, and a failure here would write the sky back.
+    const bool cutoutFace = !skyFace && material.alphaRef != RERBR_NO_TEXTURE && material.texture0 != RERBR_NO_TEXTURE;
     // The stage's look (`shade_stage` without our light in `shader.wgsl`): the
     // light is baked into the vertex colour, the textures give the surface. A
     // draw with a second texture blends it in by its alpha and the vertex alpha
@@ -247,7 +252,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         // vertices carry D3DCOLOR alpha 0, which the game's opaque shaders ignore.
         testAlpha = texel.a;
     }
-    if (material.alphaRef != RERBR_NO_TEXTURE && !skyFace && testAlpha * 255.0 <= float(material.alphaRef))
+    if (material.alphaRef != RERBR_NO_TEXTURE && !skyFace && !cutoutFace &&
+        testAlpha * 255.0 <= float(material.alphaRef))
     {
         // Texels at or below the reference are dropped, as the stage's object
         // items are. Sky materials keep every texel: the panorama strips' alpha

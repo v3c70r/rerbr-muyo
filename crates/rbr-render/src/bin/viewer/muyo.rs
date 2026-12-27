@@ -94,11 +94,12 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let stats = session.stats();
         eprintln!(
-            "viewer: muyo: wrote {} ({}x{}): {} opaque + {} sky mesh tasks, {} candidate meshlets, {} pixels covered",
+            "viewer: muyo: wrote {} ({}x{}): {} opaque + {} cutout + {} sky mesh tasks, {} candidate meshlets, {} pixels covered",
             path.display(),
             stats.width,
             stats.height,
             stats.opaque_draw_count,
+            stats.cutout_draw_count,
             stats.sky_draw_count,
             stats.candidate_count,
             stats.covered_pixels
@@ -127,11 +128,12 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
     session.readback_rgba(&mut last)?;
     let stats = session.stats();
     eprintln!(
-        "viewer: muyo: window closed after {:.1}s and {frames} frames ({:.0} frames/s): {} opaque + {} sky mesh \
-         tasks, {} candidate meshlets, {} pixels covered",
+        "viewer: muyo: window closed after {:.1}s and {frames} frames ({:.0} frames/s): {} opaque + {} cutout + {} \
+         sky mesh tasks, {} candidate meshlets, {} pixels covered",
         opened.elapsed().as_secs_f32(),
         frames as f32 / opened.elapsed().as_secs_f32().max(0.001),
         stats.opaque_draw_count,
+        stats.cutout_draw_count,
         stats.sky_draw_count,
         stats.candidate_count,
         stats.covered_pixels

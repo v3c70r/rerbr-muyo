@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The ABI version this binding was written against (`RERBR_MUYO_ABI_VERSION`).
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 pub const CAP_MESH_SHADER: u32 = 1 << 0;
 pub const CAP_DESCRIPTOR_HEAP: u32 = 1 << 1;
 pub const CAP_UNTYPED_POINTERS: u32 = 1 << 2;
@@ -35,6 +35,8 @@ struct SessionConfig {
 pub struct FrameStats {
     pub opaque_draw_count: u32,
     pub sky_draw_count: u32,
+    /// Cut-out mesh tasks (alpha-tested meshlets; one per 64-triangle slice).
+    pub cutout_draw_count: u32,
     pub candidate_count: u32,
     /// Pixels the geometry pass covered in the last frame read back.
     pub covered_pixels: u32,

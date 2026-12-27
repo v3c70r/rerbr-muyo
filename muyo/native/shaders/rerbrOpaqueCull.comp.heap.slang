@@ -24,6 +24,11 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     RWStructuredBuffer<MeshletDrawData> skyDrawData = RWStructuredBuffer<MeshletDrawData>.Handle(push.skyDrawData);
     RWStructuredBuffer<MeshTaskCommand> skyCommands = RWStructuredBuffer<MeshTaskCommand>.Handle(push.skyCommands);
     RWStructuredBuffer<uint> skyCount = RWStructuredBuffer<uint>.Handle(push.skyCount);
+    RWStructuredBuffer<MeshletCutoutDrawData> cutoutDrawData =
+        RWStructuredBuffer<MeshletCutoutDrawData>.Handle(push.cutoutDrawData);
+    RWStructuredBuffer<MeshTaskCommand> cutoutCommands =
+        RWStructuredBuffer<MeshTaskCommand>.Handle(push.cutoutCommands);
+    RWStructuredBuffer<uint> cutoutCount = RWStructuredBuffer<uint>.Handle(push.cutoutCount);
 
     const MeshletDrawData candidate = candidates[candidateIndex];
     const MeshletGpuRecord meshlet = meshlets[candidate.meshletIndex];
@@ -89,6 +94,11 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     // gate), so the sky check comes before the LOD gates.
     const OpaqueMaterial material = materials[candidate.materialIndex];
     const bool sky = (material.flags & RERBR_MATERIAL_SKY) != 0;
+    // Alpha-tested (cut-out) geometry: a material with an alpha reference and a texture to test, not the
+    // sky (whose panorama alpha is not an object cutout). These meshlets go to the cut-out stream: one
+    // mesh task per slice, because that stage emits unshared vertices and tests the alpha in its fragment
+    // shader before the depth test writes.
+    const bool cutout = !sky && material.alphaRef != RERBR_NO_TEXTURE && material.texture0 != RERBR_NO_TEXTURE;
 
     // The game's per-block LOD gates, applied on the view distance to the
     // transformed bound centre: near shows below the distance, far above
@@ -112,6 +122,22 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         if (slot >= push.maxCommands) return;
         skyCommands[slot] = command;
         skyDrawData[slot] = candidate;
+    }
+    else if (cutout)
+    {
+        const uint sliceCount = (meshlet.range.w + RERBR_CUTOUT_MAX_TRIANGLES - 1u) / RERBR_CUTOUT_MAX_TRIANGLES;
+        InterlockedAdd(cutoutCount[0], sliceCount, slot);
+        if (slot + sliceCount > push.cutoutMaxCommands) return;
+        for (uint slice = 0; slice < sliceCount; ++slice)
+        {
+            MeshletCutoutDrawData data;
+            data.meshletIndex = candidate.meshletIndex;
+            data.instanceIndex = candidate.instanceIndex;
+            data.triangleBase = slice * RERBR_CUTOUT_MAX_TRIANGLES;
+            data.materialIndex = candidate.materialIndex;
+            cutoutCommands[slot + slice] = command;
+            cutoutDrawData[slot + slice] = data;
+        }
     }
     else
     {

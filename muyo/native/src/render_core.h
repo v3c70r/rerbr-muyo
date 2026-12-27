@@ -72,6 +72,8 @@ struct FrameResult
 {
     uint32_t skyCount = 0;
     uint32_t drawCount = 0;
+    /// Cut-out mesh tasks (alpha-tested meshlets; one per 64-triangle slice).
+    uint32_t cutoutCount = 0;
     std::vector<MeshletDrawData> draws;
     std::vector<float> color;
     std::vector<glm::mat4> gpuWorlds;
@@ -113,7 +115,7 @@ public:
     /// Waits for every execution to finish (before a readback).
     void WaitIdle();
     /// The GPU cull's counts of the last executed frame (a readback).
-    void ReadDrawCounts(uint32_t& opaque, uint32_t& sky);
+    void ReadDrawCounts(uint32_t& opaque, uint32_t& sky, uint32_t& cutout);
     /// The last executed frame's colour as RGBA8 (`width * height * 4`; a readback).
     /// With `coverage`, also how many pixels the geometry pass covered.
     std::vector<uint8_t> ReadColorRgba8(uint32_t* coverage = nullptr);

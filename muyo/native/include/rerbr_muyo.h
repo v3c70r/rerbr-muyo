@@ -32,7 +32,7 @@ extern "C"
 #endif
 
 /* Bump on any ABI change (signature, struct layout, behaviour of an entry). */
-#define RERBR_MUYO_ABI_VERSION 2u
+#define RERBR_MUYO_ABI_VERSION 3u
 
 /* Capability bits returned by rerbr_muyo_probe. The backend is usable only
  * when all three Vulkan feature bits are present. */
@@ -117,6 +117,8 @@ typedef struct RerbrMuyoFrameStats
 {
     uint32_t opaque_draw_count;
     uint32_t sky_draw_count;
+    /* The cut-out stream's mesh-task count (alpha-tested meshlets; one task per 64-triangle slice). */
+    uint32_t cutout_draw_count;
     uint32_t candidate_count;
     /* Pixels the geometry pass covered in the last frame read back (0 when none was). */
     uint32_t covered_pixels;

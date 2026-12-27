@@ -411,7 +411,8 @@ extern "C"
                            const std::vector<uint8_t> rgba =
                                handle->frame->ReadColorRgba8(&handle->stats.covered_pixels);
                            std::memcpy(out, rgba.data(), rgba.size());
-                           handle->frame->ReadDrawCounts(handle->stats.opaque_draw_count, handle->stats.sky_draw_count);
+                           handle->frame->ReadDrawCounts(handle->stats.opaque_draw_count, handle->stats.sky_draw_count,
+                                       handle->stats.cutout_draw_count);
                            handle->stats.candidate_count = handle->scene->CandidateCount();
                            handle->stats.coverage_valid = 1;
                            handle->stats.width = handle->width;
@@ -533,7 +534,8 @@ extern "C"
         {
             try
             {
-                handle->frame->ReadDrawCounts(handle->stats.opaque_draw_count, handle->stats.sky_draw_count);
+                handle->frame->ReadDrawCounts(handle->stats.opaque_draw_count, handle->stats.sky_draw_count,
+                                       handle->stats.cutout_draw_count);
                 handle->stats.candidate_count = handle->scene == nullptr ? 0 : handle->scene->CandidateCount();
             }
             catch (...)

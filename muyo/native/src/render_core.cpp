@@ -288,6 +288,14 @@ FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResou
             ReadBuffer<uint32_t>(device, graphAllocator, skyCountResource, 1, "sky draw count");
         result.skyCount = skyCounts[0];
     }
+    {
+        // The cut-out stream's count lives in its own buffer too.
+        const auto* cutoutCountResource =
+            dynamic_cast<const IGraphBuffer*>(builder.ResolveResource(RerbrOpaqueVisibility::kCutoutDrawCount));
+        const std::vector<uint32_t> cutoutCounts =
+            ReadBuffer<uint32_t>(device, graphAllocator, cutoutCountResource, 1, "cut-out draw count");
+        result.cutoutCount = cutoutCounts[0];
+    }
     if (result.drawCount > scene.CandidateCount())
     {
         throw std::runtime_error("GPU emitted more mesh tasks than scene candidates");
@@ -379,13 +387,12 @@ FrameResult RenderFrame(RenderScene& scene, VkRenderDevice& device, VkGraphResou
         // Where do the drawn meshlets actually sit? Print the drawn ones' sphere bounds.
         const auto* meshletRecords =
             dynamic_cast<const IGraphBuffer*>(builder.ResolveResource(RerbrOpaqueVisibility::kMeshlets));
-        const std::vector<MeshletGpuRecord> records = ReadBuffer<MeshletGpuRecord>(
-            device, graphAllocator, meshletRecords, result.draws.empty() ? 0 : [&]
-            {
-                uint32_t maxIndex = 0;
-                for (const MeshletDrawData& draw : result.draws) maxIndex = std::max(maxIndex, draw.meshletIndex);
-                return maxIndex + 1;
-            }(), "debug meshlet records");
+        std::vector<MeshletGpuRecord> records;
+        if (scene.MeshletCount() != 0)
+        {
+            records = ReadBuffer<MeshletGpuRecord>(device, graphAllocator, meshletRecords, scene.MeshletCount(),
+                                                   "debug meshlet records");
+        }
         if (!records.empty())
         {
             glm::vec3 minimum(std::numeric_limits<float>::max());

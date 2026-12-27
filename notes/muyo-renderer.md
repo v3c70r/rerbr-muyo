@@ -145,15 +145,41 @@ too (2 009 draws, 641 alpha-tested). Validation clean; the start frame is still 
 stages), and the start clock's digits (wgpu writes them into the placeholder face's texture, `start_board`; the
 package carries the placeholder texels).
 
-### What is still not drawn (2026-12-26): people, cut-out layers
+### Cut-out layers (2026-12-27, done — ported from muyo-renderer #48 / PR #50)
+
+muyo-renderer PR #50 tests the alpha test at raster time, and that design ports to this backend (the library needs
+no change: the RenderGraph already runs a mesh + fragment node with a heap-sampled fragment stage).
+- `rerbrOpaqueCull` classifies a candidate as cut-out when `!sky && alphaRef != NO_TEXTURE && texture0 != NO_TEXTURE`
+  and appends it to a third stream: `MeshletCutoutDrawData` per 64-triangle slice (the cut-out mesh stage emits
+  unshared vertices, three per triangle, one thread per triangle, so a triangle id and material id travel as flat
+  attributes instead of `PerPrimitiveEXT`, slang #7019). Cut-out capacity = 2 × candidates (a 126-triangle meshlet
+  takes two slices). `MeshletCullPush` grows to 240 bytes.
+- `rerbrOpaqueCutout.mesh.heap.slang` + `rerbrOpaqueCutout.frag.heap.slang` (new, Slang both) draw after the opaque
+  and sky nodes into the same `R32_UINT` visibility targets and `D32` depth (the graph loads what the opaque node
+  wrote). The fragment samples texture 0 (`textureTable` heap slot + `push.sampler`) with the resolve's LOD formula
+  (from `ddx`/`ddy` of uv) and `discard`s texels at or below `alphaRef` before the depth test writes. Same ids as
+  `rerbrOpaqueVisibility.frag`: `meshletId`, `(triangleId << 24) | instanceId`.
+- `rerbrOpaqueResolve` no longer alpha-tests cut-out materials (the raster test is the only one; a trilinear re-test
+  could write the sky back on a mip edge). An alpha-referenced material without a texture keeps the old path.
+- `RerbrMuyoFrameStats` gains `cutout_draw_count`; ABI version 3 (header, `muyo.rs`, viewer logs: `570 opaque +
+  5634 cutout + 58 sky`).
+- Evidence: track-10_O start view, validation clean: 570 opaque + 5634 cut-out + 58 sky mesh tasks of 16145
+  candidates, 769712 pixels covered, checksum 0x6baf9b0d1e46a98d (spike PASS); procedural test PASS; the tree line is
+  full (the cut-out holes are gone); A/B Muyo mean (160, 158, 161) vs wgpu (147, 145, 145), MAD 44/255 (was 48),
+  33% within 24/255 (was 31%). The debug-visibility readback had assumed the opaque stream reached every meshlet
+  (`max meshletIndex+1`); with the split it now reads all `scene.MeshletCount()` records.
+- Not ported: per-meshlet alpha masks (one texture per material is read here, so many masks work), double-sided
+  cut-out is `CullMode::NONE` everywhere already.
+
+### What is still not drawn (2026-12-26): people
 
 Track-10_O start view, comparing the wgpu and Muyo frames and the two Nsight Graphics captures (2026.4.1, native
 MCP profile: `ngfx-mcp.exe --profile native --transport stdio`, MCP 2026-07-28). Counts from the stage loader and the
 two captures:
 
 - Raw stage (`stage::load` only): 15 sky + 498 solid = 513 meshes, 1 021 draws, 321 260 triangles, 82 textures; plus
-  `stage.interactive`: 40 draw records → 104 instances, 173 draws, 4 209 triangles (exported now, see above). The
-  wgpu viewer's stage after `characters`/crowd = 781 meshes, 1 302 draws, 731 953 triangles: the rest is the people.
+  `stage.interactive`: 40 draw records → 104 instances, 173 draws, 4 209 triangles (exported, see above). The wgpu
+  viewer's stage after `characters`/crowd = 781 meshes, 1 302 draws, 731 953 triangles: the rest is the people.
 - wgpu capture: 26 render passes, 1 079 `vkCmdDrawIndexed`, 65 indirect, 19 `vkCmdDraw`, 20 dispatch, 77 command
   recordings. Muyo capture: 2 render passes, 2 `vkCmdDrawMeshTasksIndirectCountEXT` (opaque visibility, sky
   visibility) + 2 `vkCmdDispatch` (cull, resolve) + 1 present blit. A Muyo frame is only those passes.
@@ -170,16 +196,6 @@ two captures:
    In the start view wgpu's pair at right is our 3D crowd figure; Muyo draws the stage's `ObjectTexturePlateTransparent`
    spectator card at that spot instead — different data, hence the different look.
    Filed upstream: v3c70r/muyo-renderer#49 (per-frame position updates + moving meshlet bounds + optional normals).
-2. **Tree cut-out holes — a Muyo library limitation.** The visibility buffer keeps one nearest triangle per pixel and
-   the resolve alpha-tests only that candidate; a failed texel falls back to the sky, not to the next triangle. wgpu
-   lays alpha-tested depth first (`fs_prepass`: alpha test only, no colour) and then shades where depth equals that
-   prepass (`DrawPass::DepthPrepass` / `AfterPrepass`), so the pixel takes the nearest fragment that passed the test and
-   the card behind a cut-out texel shows. Muyo puts all 532 alpha-tested draws in the same opaque visibility pass and
-   has no cut-out-aware stage. Needs one of: a second visibility/depth pass for alpha-tested draws (nearest surviving
-   cut-out; K layers for cards over cards; resolve behind a failed cut-out sees the opaque layer, not the sky); an
-   alpha-tested raster pass writing depth/visibility before or alongside the resolve; or iterative re-rasterisation of
-   failed pixels. Filed upstream: v3c70r/muyo-renderer#48 (with a three-quad checker minimal test).
-
 ## Starting point
 
 Verified against `C:/Users/mcvec/Projects/muyo-renderer` at `8ca0186` and Muyo `39b83a9` on 2026-12-21:

@@ -60,6 +60,8 @@ file(GLOB_RECURSE RERBR_MUYO_SHADER_HEADERS
 set(RERBR_MUYO_HEAP_SLANG
     "${RERBR_MUYO_SHADER_SOURCE}/rerbrOpaqueCull.comp.heap.slang"
     "${RERBR_MUYO_SHADER_SOURCE}/rerbrOpaqueVisibility.mesh.heap.slang"
+    "${RERBR_MUYO_SHADER_SOURCE}/rerbrOpaqueCutout.mesh.heap.slang"
+    "${RERBR_MUYO_SHADER_SOURCE}/rerbrOpaqueCutout.frag.heap.slang"
     "${RERBR_MUYO_SHADER_SOURCE}/rerbrOpaqueResolve.comp.heap.slang")
 set(RERBR_MUYO_SPIRV)
 foreach (_src IN LISTS RERBR_MUYO_HEAP_SLANG)

@@ -72,18 +72,21 @@ void FrameRenderer::WaitIdle()
     builder_->WaitIdle();
 }
 
-void FrameRenderer::ReadDrawCounts(uint32_t& opaque, uint32_t& sky)
+void FrameRenderer::ReadDrawCounts(uint32_t& opaque, uint32_t& sky, uint32_t& cutout)
 {
     WaitIdle();
     const auto* count = dynamic_cast<const IGraphBuffer*>(builder_->ResolveResource(RerbrOpaqueVisibility::kDrawCount));
     const auto* skyCount =
         dynamic_cast<const IGraphBuffer*>(builder_->ResolveResource(RerbrOpaqueVisibility::kSkyDrawCount));
-    if (count == nullptr || skyCount == nullptr)
+    const auto* cutoutCount =
+        dynamic_cast<const IGraphBuffer*>(builder_->ResolveResource(RerbrOpaqueVisibility::kCutoutDrawCount));
+    if (count == nullptr || skyCount == nullptr || cutoutCount == nullptr)
     {
         throw std::runtime_error("frame renderer: the count buffers did not resolve");
     }
     opaque = ReadBuffer<uint32_t>(device_, allocator_, count, 1, "opaque draw count")[0];
     sky = ReadBuffer<uint32_t>(device_, allocator_, skyCount, 1, "sky draw count")[0];
+    cutout = ReadBuffer<uint32_t>(device_, allocator_, cutoutCount, 1, "cut-out draw count")[0];
 }
 
 std::vector<uint8_t> FrameRenderer::ReadColorRgba8(uint32_t* coverage)

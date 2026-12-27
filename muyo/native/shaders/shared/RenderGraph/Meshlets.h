@@ -9,6 +9,14 @@ static const GPU_UINT RERBR_MESHLET_MAX_VERTICES = 64;
 static const GPU_UINT RERBR_MESHLET_MAX_TRIANGLES = 126;
 static const GPU_UINT RERBR_MESHLET_WORKGROUP_SIZE = 32;
 
+/// Alpha-tested (cut-out) meshlets are rasterised by a second pipeline whose fragment stage samples the
+/// texture and discards below the material's alpha reference, before the depth test writes. That stage
+/// emits unshared vertices (three per triangle) so every fragment carries its triangle and material id
+/// (`PerPrimitiveEXT` is not emitted by the toolchain, slang #7019): one workgroup holds one slice of a
+/// meshlet and one thread is one triangle.
+static const GPU_UINT RERBR_CUTOUT_MAX_TRIANGLES = 64;
+static const GPU_UINT RERBR_CUTOUT_MAX_VERTICES = 3 * RERBR_CUTOUT_MAX_TRIANGLES;
+
 static const GPU_UINT RERBR_MESHLET_FLAG_DOUBLE_SIDED = 1u << 0;
 static const GPU_UINT RERBR_MESHLET_FLAG_ALPHA_MASK = 1u << 1;
 static const GPU_UINT RERBR_MESHLET_FLAG_ALPHA_BLEND = 1u << 2;
@@ -52,6 +60,35 @@ struct MeshTaskCommand
     GPU_UINT groupCountZ;
 };
 
+/// One slice of an alpha-masked meshlet in the cut-out stream: the mesh shader is indexed by the indirect
+/// command's draw index and emits triangles `[triangleBase, triangleBase + RERBR_CUTOUT_MAX_TRIANGLES)`.
+struct MeshletCutoutDrawData
+{
+    GPU_UINT meshletIndex;
+    GPU_UINT instanceIndex;
+    GPU_UINT triangleBase;
+    GPU_UINT materialIndex;
+};
+
+/// The cut-out mesh and fragment stages' push block: the mesh stage reads geometry and uv, the fragment
+/// stage samples texture 0 of `materialIndex` through the heap and tests its alpha against `alphaRef`.
+struct MeshletCutoutPush
+{
+    GPU_MAT4 viewProj;
+    GPU_UINT2 drawData;
+    GPU_UINT2 instances;
+    GPU_UINT2 meshlets;
+    GPU_UINT2 meshletTriangles;
+    GPU_UINT2 positions;
+    GPU_UINT2 uv0;
+    GPU_UINT2 textureTable;
+    GPU_UINT2 materials;
+    GPU_UINT sampler;
+    GPU_UINT padding0;
+    GPU_UINT padding1;
+    GPU_UINT padding2;
+};
+
 struct MeshletCullPush
 {
     GPU_FLOAT4 frustumPlanes[6];
@@ -70,6 +107,13 @@ struct MeshletCullPush
     GPU_UINT maxCommands;
     GPU_UINT padding0;
     GPU_UINT padding1;
+    /// The cut-out stream: alpha-masked meshlets (alpha reference set, a texture, not sky), one command
+    /// per 64-triangle slice of a meshlet.
+    GPU_UINT2 cutoutCommands;
+    GPU_UINT2 cutoutCount;
+    GPU_UINT2 cutoutDrawData;
+    GPU_UINT cutoutMaxCommands;
+    GPU_UINT padding2;
 };
 
 struct MeshletMeshPush
@@ -165,13 +209,18 @@ static const GPU_FLOAT RERBR_LOD_BAND = 50.0;
 static_assert(sizeof(MeshletGpuRecord) == 80, "MeshletGpuRecord must match the shader layout");
 static_assert(sizeof(MeshletInstance) == 64, "MeshletInstance must match the shader layout");
 static_assert(sizeof(MeshletDrawData) == 16, "MeshletDrawData must match the shader layout");
+static_assert(sizeof(MeshletCutoutDrawData) == 16, "MeshletCutoutDrawData must match the shader layout");
 static_assert(sizeof(MeshTaskCommand) == sizeof(VkDrawMeshTasksIndirectCommandEXT),
               "MeshTaskCommand must match VkDrawMeshTasksIndirectCommandEXT");
-static_assert(sizeof(MeshletCullPush) == 208, "MeshletCullPush must fit the 256-byte push-data floor");
+static_assert(sizeof(MeshletCullPush) == 240, "MeshletCullPush must fit the 256-byte push-data floor");
+static_assert(offsetof(MeshletCullPush, cutoutCommands) == 208, "MeshletCullPush cutoutCommands offset");
+static_assert(offsetof(MeshletCullPush, cutoutMaxCommands) == 232, "MeshletCullPush cutoutMaxCommands offset");
 static_assert(offsetof(MeshletCullPush, cameraPosition) == 96, "MeshletCullPush camera offset");
 static_assert(offsetof(MeshletCullPush, candidateCount) == 192, "MeshletCullPush candidateCount offset");
 static_assert(offsetof(MeshletCullPush, materials) == 160, "MeshletCullPush materials offset");
 static_assert(sizeof(MeshletMeshPush) == 120, "MeshletMeshPush must fit the 256-byte push-data floor");
+static_assert(sizeof(MeshletCutoutPush) == 144, "MeshletCutoutPush must fit the 256-byte push-data floor");
+static_assert(offsetof(MeshletCutoutPush, sampler) == 128, "MeshletCutoutPush sampler offset");
 static_assert(offsetof(MeshletMeshPush, drawData) == 64, "MeshletMeshPush drawData offset");
 static_assert(offsetof(OpaqueResolvePush, sampler) == 152, "OpaqueResolvePush sampler offset");
 static_assert(sizeof(OpaqueResolvePush) == 248, "OpaqueResolvePush layout");

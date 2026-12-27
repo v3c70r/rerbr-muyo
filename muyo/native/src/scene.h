@@ -99,6 +99,7 @@ public:
     uint32_t MaterialCount() const { return static_cast<uint32_t>(materialFlags_.size()); }
     /// The CPU copy of meshlet `index` (bounds for CPU-side cull checks).
     const MeshletGpuRecord& Meshlet(uint32_t index) const { return meshletsCpu_.at(index); }
+    uint32_t MeshletCount() const { return static_cast<uint32_t>(meshletsCpu_.size()); }
     const std::vector<MeshAssetInfo>& Meshes() const { return meshes_; }
     const std::vector<RenderNode>& Nodes() const { return nodes_; }
     const std::vector<MeshletDrawData>& Candidates() const { return candidates_; }

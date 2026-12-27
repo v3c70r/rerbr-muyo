@@ -273,7 +273,7 @@ int main(int argc, char** argv)
                     ? RenderFrame(scene, device, graphAllocator, heap, shaderSource, camera, extent,
                                   FrameOutputPath(output, 0), false, &present)
                     : start;
-                std::cout << "start view: drawCount=" << start.drawCount << " skyCount=" << start.skyCount << " of "
+                std::cout << "start view: drawCount=" << start.drawCount << " cutoutCount=" << start.cutoutCount << " skyCount=" << start.skyCount << " of "
                           << scene.CandidateCount() << " (" << scene.SkyCandidateCount()
                           << " sky candidates, " << skyVisible << " passing CPU frustum)"
                           << " meshlets, litPixels=" << start.litPixels << " of " << extent.width * extent.height
@@ -299,7 +299,8 @@ int main(int argc, char** argv)
                 {
                     throw std::runtime_error("the moved view drew nothing");
                 }
-                std::cout << "moved view: drawCount=" << moved.drawCount << " of " << scene.CandidateCount()
+                std::cout << "moved view: drawCount=" << moved.drawCount << " cutoutCount=" << moved.cutoutCount << " of "
+                              << scene.CandidateCount()
                           << " meshlets, litPixels=" << moved.litPixels << " checksum=0x" << std::hex
                           << moved.checksum << std::dec << "\n";
                 std::cout << "rerbr-muyo-spike: PASS real stage rendered through GPU-driven mesh shaders\n";
