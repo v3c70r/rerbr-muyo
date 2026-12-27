@@ -77,6 +77,18 @@ trilinearly sampled mip and could write the sky back); an alpha-referenced mater
 path. The tree line is now full instead of eaten; A/B Muyo mean (160, 158, 161) against wgpu (147, 145, 145),
 MAD 44/255 (was 48), 33% within 24/255 (was 31%).
 
+**Characters at the start view (static pose).** `viewer --muyo` now loads the stage's characters the way the wgpu
+backend does (`characters::load_with`: the 32 crowd figures of our own GLB models, the retail `.sga` characters, the
+same seed/winter options) and skins the visible, near/far-chosen ones for the start camera (`Characters::skin_stage`,
+the selection of `Characters::apply` without a renderer) straight into their stage meshes before the package is
+built. On track-10_O that adds 19 character meshes (the two marshals beside the start camera; the far figures are out
+of view), 27k triangles: 1213 draws, 55 materials, 50 textures, 352,339 triangles, 17435 candidate meshlets. The
+left-hand marshal of the wgpu frame is now in the Muyo frame too (A/B mean (159, 158, 159) against wgpu's
+(147, 145, 145), MAD 44/255, 33% within 24/255). They are posed once and do not animate: the package has no skinned
+vertices stream or per-frame vertex update (see "Known limits"); the `muyo-export` CLI stays stage-only. The
+right-hand pair in both frames is the stage's own cut-out spectator card — the wgpu frame only recolours it with its
+relight.
+
 The stage's `(1,6)` interactive objects (`stage.interactive`) are exported too — the Hertz and ARCTIC RALLY boards,
 the chevron signs, the start board's lamps and the fence pieces. Each of the 104 instances gets its 4x4 placement
 applied to the shared local mesh's vertices and is drawn as an ordinary alpha-tested solid mesh (173 draws, 4 209
@@ -252,13 +264,13 @@ three frames. Both return non-zero with a named message when the device lacks `V
   triplanar terrain banks, relief or synthetic detail, no foliage crowns (the stage's own tree cards are drawn), no
   sRGB/HDR tone mapping or post, no normal maps, no blended draws (water, glass).
 - One thing a wgpu frame has that this slice does not (see "What is still not drawn" in `notes/muyo-renderer.md`):
-  the stage's people (our crowd figures: GLB models with a skeleton and clips, CPU-skinned per frame; the `--muyo`
-  path loads no characters, and the package has no skinned vertices or per-frame vertex update; the retail `.sga`
-  characters are not drawn either). In the start view the right-hand pair wgpu shows are our 3D crowd figures; the
-  pair Muyo shows at that spot is the stage's own cut-out spectator card. Filed upstream with a minimal test:
-  dynamic/skinned vertex streams v3c70r/muyo-renderer#49. (The cut-out layers were the other gap (#48): now drawn —
-  the pass is ported here from PR #50. The "trackside billboards" once called a blended draw are interactive
-  objects, not blended — they are drawn too.)
+  animation of the people. The characters are loaded and skinned for the start view (a static pose), but the package
+  has no per-frame vertex update yet: `Characters::step`/`apply` do not run in the `--muyo` loop, so the crowd does
+  not idle, wave or step back, and the retail `.sga` characters freeze too. Filed upstream with a minimal test:
+  dynamic/skinned vertex streams v3c70r/muyo-renderer#49 (muyo-renderer PR #50 has the design; this
+  backend would need the same per-frame position upload + dynamic meshlet bounds). The cut-out layers were the other
+  gap (#48): now drawn — the pass is ported here from PR #50. The "trackside billboards" once called a blended draw
+  are interactive objects, not blended — they are drawn too.
 - Not exported: a BTB stage's `stage.placed` instanced models (`track-10_O` has none).
 - The earlier "bright/dark patchwork on the road" was the mirrored pixel mapping (above), not terrain processing;
   that note was wrong.

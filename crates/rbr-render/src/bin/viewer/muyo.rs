@@ -42,14 +42,6 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
         .map_err(|error| format!("{stage_name}: {error}"))?;
     stage.load_textures(&maps).map_err(|error| format!("textures: {error}"))?;
 
-    // The package the native backend reads: `muyo-export`'s format, built in-process for this session's size.
-    let package = package_path(args, &stage_name);
-    let info = muyo_package::export_stage(&stage, &stage.textures, &package, width, height)?;
-    eprintln!(
-        "viewer: muyo: package {}x{}: {} draws ({} skipped), {} materials, {} textures, {} triangles",
-        info.width, info.height, info.draws, info.skipped_draws, info.materials, info.textures, info.triangles
-    );
-
     // The camera: `--camera` as given, else the stage's start pose (eye raised as the viewer's free-fly does);
     // `--fov` is the horizontal field of view in both cases (its default is `coords::FOV_DEGREES`).
     let (eye, forward, fov) = match args.camera {
@@ -65,6 +57,42 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
     };
     let aspect = width as f32 / height as f32;
     let (view_projection, projection) = muyo_package::camera_matrices(eye, forward, fov, aspect);
+
+    // Characters: our crowd figures and the retail characters, loaded as the wgpu backend loads them and skinned
+    // for the start view into their stage meshes. The Muyo slice has no per-frame vertex update yet, so they
+    // freeze in this pose; the hidden and other-LOD character slots are left out of the package.
+    let authored = stage.meshes.len();
+    let probe = rbr_render::stage_probe::StageProbe::load(data, &stage_name).map(std::sync::Arc::new);
+    let winter = args.stage_place.3 || stage.snow_ground;
+    let options = rbr_render::characters::load::Options { birdstrike: args.birdstrike, seed: args.seed, winter };
+    match rbr_render::characters::Characters::load_with(data, &stage_name, &mut stage, options, probe) {
+        Ok(mut characters) => {
+            characters.locate(&stage);
+            // The character selection (cells, near/far LOD, eye distance) is the wgpu backend's: it takes the
+            // stage-space view-projection, not the Vulkan clip-flipped one the Muyo backend renders with.
+            let selection_view = rbr_render::coords::projection(fov, aspect)
+                * rbr_render::coords::view_matrix(
+                    glam::Vec3::from_array(eye),
+                    glam::Vec3::from_array(forward).normalize_or_zero(),
+                );
+            let chosen = characters.skin_stage(&mut stage, &[selection_view]);
+            for slot in authored..stage.meshes.len() {
+                if !chosen.contains(&slot) {
+                    stage.meshes[slot].draws.clear();
+                }
+            }
+            eprintln!("viewer: muyo: characters: {} meshes skinned for the start view", chosen.len());
+        }
+        Err(error) => eprintln!("viewer: muyo: characters not loaded: {error}"),
+    }
+
+    // The package the native backend reads: `muyo-export`'s format, built in-process for this session's size.
+    let package = package_path(args, &stage_name);
+    let info = muyo_package::export_stage(&stage, &stage.textures, &package, width, height)?;
+    eprintln!(
+        "viewer: muyo: package {}x{}: {} draws ({} skipped), {} materials, {} textures, {} triangles",
+        info.width, info.height, info.draws, info.skipped_draws, info.materials, info.textures, info.triangles
+    );
 
     let library = std::sync::Arc::new(muyo::MuyoLibrary::load(&muyo::find_library()?)?);
     let caps = library.probe();

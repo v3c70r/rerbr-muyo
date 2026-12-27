@@ -702,6 +702,58 @@ impl Characters {
         }
     }
 
+    /// Poses and skins every visible character for `views` straight into its stage meshes and returns the stage
+    /// mesh slots written, without a renderer: the Muyo backend builds its package from them. Same selection and
+    /// skinning as [`Characters::apply`], without the renderer's visibility and vertex uploads; the caller leaves
+    /// the other character slots (hidden, other-LOD) out.
+    pub fn skin_stage(&mut self, stage: &mut Stage, views: &[Mat4]) -> Vec<usize> {
+        use rayon::prelude::*;
+        self.look(views);
+        let mut work = Vec::new();
+        let mut chosen = Vec::new();
+        for i in 0..self.actors.len() {
+            if !self.visible(i) {
+                continue;
+            }
+            let actor = &self.actors[i];
+            let from_eye =
+                self.eyes.iter().map(|eye| eye.distance(actor.placement.w_axis.truncate())).fold(f32::MAX, f32::min);
+            let near = from_eye < crowd::LOD_NEAR;
+            let model = &self.models[actor.spawn.model];
+            let drawn = |lod: Lod| match lod {
+                Lod::Near => near,
+                Lod::Far => !near,
+                _ => true,
+            };
+            for (k, &slot) in actor.slots.iter().enumerate() {
+                if drawn(model.meshes[k].lod) {
+                    work.push((i, k));
+                    chosen.push(slot);
+                }
+            }
+        }
+        let mut poses: HashMap<usize, Vec<Mat4>> = HashMap::new();
+        for &(i, _) in &work {
+            poses.entry(i).or_insert_with(|| self.pose(&self.actors[i]));
+        }
+        let skinned: Vec<(usize, Vec<Vertex>)> = work
+            .par_iter()
+            .map(|&(i, k)| {
+                let actor = &self.actors[i];
+                let mesh = &self.models[actor.spawn.model].meshes[k];
+                let mut vertices = mesh.template.vertices.clone();
+                skin_into(&mut vertices, mesh, &poses[&i], actor.placement);
+                (actor.slots[k], vertices)
+            })
+            .collect();
+        for (slot, vertices) in &skinned {
+            if let Some(mesh) = stage.meshes.get_mut(*slot) {
+                mesh.vertices = vertices.clone();
+            }
+        }
+        chosen
+    }
+
     /// Our figures standing along the stage ([`crowd`]): what each is there for and where, stage space.
     pub fn crowd(&self) -> impl Iterator<Item = (rbr_btb::people::Role, Vec3)> + '_ {
         use rbr_btb::people::Role;

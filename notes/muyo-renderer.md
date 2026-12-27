@@ -171,6 +171,31 @@ no change: the RenderGraph already runs a mesh + fragment node with a heap-sampl
 - Not ported: per-meshlet alpha masks (one texture per material is read here, so many masks work), double-sided
   cut-out is `CullMode::NONE` everywhere already.
 
+### Characters at the start view, static (2026-12-27, done)
+
+`viewer --muyo` loads the stage's characters as the wgpu backend does (`characters::load_with` with the same
+options: `birdstrike`, `seed`, `winter = args.stage_place.3 || stage.snow_ground`; `StageProbe::load` as the probe)
+and, before building the package, `Characters::locate(&stage)` then a new `Characters::skin_stage(&mut stage, views)`:
+the selection and skinning of `Characters::apply` without a renderer (visible cells, `crowd::LOD_NEAR` near/far
+choice, `pose` + `skin_into`, parallel). The chosen slots' vertices are written into `stage.meshes`; the other
+character slots (hidden, other LOD) get their `draws` cleared so `export_stage` leaves them out (the authored stage
+meshes keep their slots). The selection view is the wgpu-convention stage-space matrix
+(`coords::projection(fov, aspect) * coords::view_matrix(eye, forward)`), not the Vulkan clip-flipped one the backend
+renders with; `characters::mod`'s `look`/`cells::planes` assume D3D depth 0..1 (passing the flipped matrix still
+ran, with the same near/far choice here, but the unflipped one is the correct input).
+- Result on track-10_O's start view: 19 character meshes skinned (the two marshals beside the camera, `actors 40/41`
+  at ~4-5 m; the 9 far retail characters and 4 other marshals are off-view), +27k triangles → package 1213 draws,
+  55 materials, 50 textures, 352,339 triangles; 1205 opaque + 5634 cut-out + 58 sky mesh tasks, 17435 candidate
+  meshlets, 770300 covered pixels. The left-hand marshal of the wgpu frame is in the Muyo frame; A/B Muyo mean
+  (159, 158, 159) against wgpu (147, 145, 145), MAD 43.7/255 (was 44.3), 33.2% within 24/255.
+- The right-hand pair in both frames is the stage's `ObjectTexturePlateTransparent` spectator card (same pose); wgpu's
+  relight recolours it (yellow/blue against our teal/red) — not a missing character.
+- What is still missing: per-frame updates (animation). `Characters::step`/`Characters::apply` do not run in the
+  `--muyo` loop; the package is static. `muyo-export` CLI stays stage-only (no characters). Static characters use
+  the section light on the face normal (wgpu uses vertex normals + `own_light`), and the cut-out pass handles their
+  cut materials like any other alpha-tested draw.
+- Note: the two marshals at the camera overlap (both drawn); wgpu renders the same two slots.
+
 ### What is still not drawn (2026-12-26): people
 
 Track-10_O start view, comparing the wgpu and Muyo frames and the two Nsight Graphics captures (2026.4.1, native
