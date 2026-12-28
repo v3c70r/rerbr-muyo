@@ -59,36 +59,46 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
     let (view_projection, projection) = muyo_package::camera_matrices(eye, forward, fov, aspect);
 
     // Characters: our crowd figures and the retail characters, loaded as the wgpu backend loads them and skinned
-    // for the start view into their stage meshes. The Muyo slice has no per-frame vertex update yet, so they
-    // freeze in this pose; the hidden and other-LOD character slots are left out of the package.
+    // for the start view into their stage meshes. In the window their meshes are re-skinned every frame and
+    // sent to the backend (`rerbr_muyo_set_mesh_positions`); the hidden and other-LOD character slots are
+    // left out of the package.
     let authored = stage.meshes.len();
+    // The character selection (cells, near/far LOD, eye distance) is the wgpu backend's: it takes the
+    // stage-space view-projection, not the Vulkan clip-flipped one the Muyo backend renders with.
+    let selection_view = rbr_render::coords::projection(fov, aspect)
+        * rbr_render::coords::view_matrix(
+            glam::Vec3::from_array(eye),
+            glam::Vec3::from_array(forward).normalize_or_zero(),
+        );
     let probe = rbr_render::stage_probe::StageProbe::load(data, &stage_name).map(std::sync::Arc::new);
     let winter = args.stage_place.3 || stage.snow_ground;
     let options = rbr_render::characters::load::Options { birdstrike: args.birdstrike, seed: args.seed, winter };
-    match rbr_render::characters::Characters::load_with(data, &stage_name, &mut stage, options, probe) {
-        Ok(mut characters) => {
-            characters.locate(&stage);
-            // The character selection (cells, near/far LOD, eye distance) is the wgpu backend's: it takes the
-            // stage-space view-projection, not the Vulkan clip-flipped one the Muyo backend renders with.
-            let selection_view = rbr_render::coords::projection(fov, aspect)
-                * rbr_render::coords::view_matrix(
-                    glam::Vec3::from_array(eye),
-                    glam::Vec3::from_array(forward).normalize_or_zero(),
-                );
-            let chosen = characters.skin_stage(&mut stage, &[selection_view]);
-            for slot in authored..stage.meshes.len() {
-                if !chosen.contains(&slot) {
-                    stage.meshes[slot].draws.clear();
+    let mut characters =
+        match rbr_render::characters::Characters::load_with(data, &stage_name, &mut stage, options, probe) {
+            Ok(characters) => {
+                let mut characters = characters;
+                characters.locate(&stage);
+                let chosen = characters.skin_stage(&mut stage, &[selection_view]);
+                for slot in authored..stage.meshes.len() {
+                    if !chosen.contains(&slot) {
+                        stage.meshes[slot].draws.clear();
+                    }
                 }
+                eprintln!("viewer: muyo: characters: {} meshes skinned for the start view", chosen.len());
+                Some((characters, chosen))
             }
-            eprintln!("viewer: muyo: characters: {} meshes skinned for the start view", chosen.len());
-        }
-        Err(error) => eprintln!("viewer: muyo: characters not loaded: {error}"),
-    }
+            Err(error) => {
+                eprintln!("viewer: muyo: characters not loaded: {error}");
+                None
+            }
+        };
+    // The character meshes the package can update per frame: their stage slots.
+    let dynamic_slots: Vec<usize> = characters.as_ref().map_or_else(Vec::new, |(_, chosen)| chosen.clone());
 
     // The package the native backend reads: `muyo-export`'s format, built in-process for this session's size.
     let package = package_path(args, &stage_name);
-    let info = muyo_package::export_stage(&stage, &stage.textures, &package, width, height)?;
+    let (info, dynamic_meshes) =
+        muyo_package::export_stage_with_dynamic(&stage, &stage.textures, &package, width, height, &dynamic_slots)?;
     eprintln!(
         "viewer: muyo: package {}x{}: {} draws ({} skipped), {} materials, {} textures, {} triangles",
         info.width, info.height, info.draws, info.skipped_draws, info.materials, info.textures, info.triangles
@@ -136,14 +146,34 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
     }
 
     // Windowed: present frames until the window closes (Escape or its close button) or `--quit-after S` elapses.
+    // The characters step with viewer time and are re-skinned each frame (the selection view is the
+    // camera's; the window's fly camera moves, so the near/far choice follows it).
     let opened = Instant::now();
     let deadline = args.quit_after.map(|(seconds, _)| seconds);
     let mut frames = 0u64;
+    let mut skinned_frames = 0u64;
     loop {
         if let Some(seconds) = deadline {
             if opened.elapsed().as_secs_f32() >= seconds {
                 break;
             }
+        }
+        if let Some((characters, _)) = characters.as_mut() {
+            let seconds = opened.elapsed().as_secs_f64();
+            characters.step(seconds, None);
+            let chosen = characters.skin_stage(&mut stage, &[selection_view]);
+            for mesh in &dynamic_meshes {
+                if !chosen.contains(&mesh.stage_slot) {
+                    continue;
+                }
+                let vertices = &stage.meshes[mesh.stage_slot].vertices;
+                let mut xyz = Vec::with_capacity(vertices.len() * 3);
+                for vertex in vertices {
+                    xyz.extend_from_slice(&vertex.position);
+                }
+                session.set_mesh_positions(mesh.id, &xyz)?;
+            }
+            skinned_frames += 1;
         }
         if !session.present_frame()? {
             break;

@@ -10,7 +10,7 @@ namespace rerbr
 FrameRenderer::FrameRenderer(RenderScene& scene, VkRenderDevice& device, VkGraphResourceAllocator& graphAllocator,
                              DescriptorHeapService& heap, const FileShaderSourceProvider& shaderSource,
                              VkExtent2D extent)
-    : extent_(extent), device_(device), allocator_(graphAllocator), view_(std::make_shared<FrameView>())
+    : extent_(extent), device_(device), allocator_(graphAllocator), scene_(scene), view_(std::make_shared<FrameView>())
 {
     builder_ = std::make_unique<RenderGraphBuilder>(RenderGraphServices{
         .device = &device,
@@ -58,7 +58,11 @@ void FrameRenderer::Render(const Camera& camera, PresentContext* present)
 {
     view_->viewProjection = camera.viewProjection;
     view_->eye = camera.eye;
+    // The geometry the host rewrote since the last frame (`SetMeshPositions`, node transforms): staged
+    // now, copied by the graph's upload node, forgotten once the frame consumed them.
+    scene_.FlushDirty();
     builder_->Execute();
+    scene_.ClearPendingUploads();
     if (present != nullptr)
     {
         // PresentColourImage moves the image GENERAL -> TRANSFER_SRC -> GENERAL

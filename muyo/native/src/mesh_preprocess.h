@@ -32,6 +32,15 @@ struct MeshAssetInfo
     uint32_t triangleCount = 0;
 };
 
+/// Where a mesh's vertices landed in the shared attribute streams: meshlets own their vertices, so a
+/// source vertex shared by two meshlets is written twice. `offsets[vertex]` is a range into `slots`,
+/// which lists every stream position that vertex was copied to.
+struct MeshVertexMap
+{
+    std::vector<uint32_t> offsets;
+    std::vector<uint32_t> slots;
+};
+
 /// All mesh streams are flattened once, up front. Meshlets use the fixed
 /// 64v/126t profile and reference vertices in the shared `positions` stream.
 struct MeshStreams
@@ -43,6 +52,8 @@ struct MeshStreams
     std::vector<uint32_t> meshletTriangles;
     std::vector<MeshletGpuRecord> meshlets;
     std::vector<MeshAssetInfo> meshes;
+    /// One per mesh, parallel to `meshes`: the vertex copies for per-frame updates.
+    std::vector<MeshVertexMap> vertexMaps;
 };
 
 /// Deterministically preprocess every mesh in the scene. Every input triangle

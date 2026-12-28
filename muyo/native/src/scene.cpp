@@ -125,6 +125,8 @@ void RenderScene::Build(const SceneDescription& description, IGraphResourceAlloc
     nodeById_.clear();
     meshById_.clear();
     positionsBuffer.reset();
+    positionStagingBuffer.reset();
+    meshletStagingBuffer.reset();
     meshletTrianglesBuffer.reset();
     meshletsBuffer.reset();
     instancesBuffer.reset();
@@ -134,6 +136,12 @@ void RenderScene::Build(const SceneDescription& description, IGraphResourceAlloc
     MeshStreams streams = PreprocessMeshes(description.meshes);
     meshletsCpu_ = streams.meshlets;
     meshes_ = streams.meshes;
+    vertexMaps_ = std::move(streams.vertexMaps);
+    positionsCpu_ = streams.positions;
+    positionStaging_.clear();
+    meshletStaging_.clear();
+    positionCopyRuns_.clear();
+    meshletCopyRuns_.clear();
     for (uint32_t slot = 0; slot < meshes_.size(); ++slot)
     {
         if (!meshById_.emplace(meshes_[slot].id, slot).second)
@@ -212,6 +220,16 @@ void RenderScene::Build(const SceneDescription& description, IGraphResourceAlloc
     for (const RenderNode& node : nodes_) instances.push_back(MeshletInstance{node.world});
 
     positionsBuffer = UploadStorage(allocator, streams.positions, "rerbr scene positions");
+    // Staging for per-frame geometry: a frame may rewrite the whole position stream and every meshlet
+    // record; the upload node copies only the runs that changed.
+    positionStagingBuffer = allocator.CreateBuffer(
+        std::max<size_t>(64, streams.positions.size() * sizeof(glm::vec4)),
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        GraphMemoryUsage::GpuOnly, "rerbr scene position staging", GraphBufferPool::Default);
+    meshletStagingBuffer = allocator.CreateBuffer(
+        std::max<size_t>(64, meshletsCpu_.size() * sizeof(MeshletGpuRecord)),
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        GraphMemoryUsage::GpuOnly, "rerbr scene meshlet staging", GraphBufferPool::Default);
     // The attribute streams are parallel to the positions (white, uv 0 where a mesh has none).
     colorsBuffer = UploadStorage(allocator, streams.colors, "rerbr scene colours");
     uv0Buffer = UploadStorage(allocator, streams.uv0, "rerbr scene uvs");
@@ -387,11 +405,20 @@ bool RenderScene::SetNodeLocal(uint32_t nodeId, const glm::mat4& local)
 
 bool RenderScene::FlushDirty()
 {
+    // One staging write per stream for everything the host rewrote since the last frame.
+    if (!positionCopyRuns_.empty())
+    {
+        positionStagingBuffer->SetData(positionStaging_.data(), positionStaging_.size() * sizeof(glm::vec4));
+    }
+    if (!meshletCopyRuns_.empty())
+    {
+        meshletStagingBuffer->SetData(meshletStaging_.data(), meshletStaging_.size() * sizeof(MeshletGpuRecord));
+    }
     if (dirtySlots_.empty())
     {
         pendingUploadRanges_.clear();
         lastUploadedNodeIds_.clear();
-        return false;
+        return !positionCopyRuns_.empty() || !meshletCopyRuns_.empty();
     }
 
     std::sort(dirtySlots_.begin(), dirtySlots_.end(),
@@ -422,7 +449,89 @@ bool RenderScene::FlushDirty()
     return true;
 }
 
-void RenderScene::ClearPendingUploads() { pendingUploadRanges_.clear(); }
+void RenderScene::ClearPendingUploads()
+{
+    pendingUploadRanges_.clear();
+    positionCopyRuns_.clear();
+    meshletCopyRuns_.clear();
+    positionStaging_.clear();
+    meshletStaging_.clear();
+}
+
+namespace
+{
+/// The bounding sphere of a meshlet's stream vertices.
+glm::vec4 SphereOf(const std::vector<glm::vec4>& positions, const MeshletGpuRecord& record)
+{
+    glm::vec3 minimum(std::numeric_limits<float>::max());
+    glm::vec3 maximum(std::numeric_limits<float>::lowest());
+    for (uint32_t vertex = 0; vertex < record.range.z; ++vertex)
+    {
+        const glm::vec3 position(positions[record.range.x + vertex]);
+        minimum = glm::min(minimum, position);
+        maximum = glm::max(maximum, position);
+    }
+    const glm::vec3 centre = (minimum + maximum) * 0.5F;
+    float radius = 0.0F;
+    for (uint32_t vertex = 0; vertex < record.range.z; ++vertex)
+    {
+        radius = std::max(radius, glm::length(glm::vec3(positions[record.range.x + vertex]) - centre));
+    }
+    return glm::vec4(centre, radius);
+}
+}  // namespace
+
+bool RenderScene::SetMeshPositions(uint32_t meshId, const float* xyz, uint32_t count)
+{
+    const auto found = meshById_.find(meshId);
+    if (found == meshById_.end() || xyz == nullptr) return false;
+    const uint32_t meshSlot = found->second;
+    const MeshVertexMap& map = vertexMaps_[meshSlot];
+    if (count + 1 != map.offsets.size()) return false;
+
+    // Every copy of every vertex, sorted by stream slot so the copies coalesce into runs.
+    std::vector<uint32_t> touched;
+    touched.reserve(map.slots.size());
+    for (uint32_t vertex = 0; vertex < count; ++vertex)
+    {
+        const glm::vec3 position(xyz[vertex * 3], xyz[vertex * 3 + 1], xyz[vertex * 3 + 2]);
+        for (uint32_t at = map.offsets[vertex]; at < map.offsets[vertex + 1]; ++at)
+        {
+            const uint32_t slot = map.slots[at];
+            positionsCpu_[slot] = glm::vec4(position, 1.0F);
+            touched.push_back(slot);
+        }
+    }
+    std::sort(touched.begin(), touched.end());
+    touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+
+    // The runs, staged after whatever earlier calls staged this frame.
+    for (size_t index = 0; index < touched.size();)
+    {
+        const uint32_t first = touched[index];
+        uint32_t run = 1;
+        while (index + run < touched.size() && touched[index + run] == first + run) ++run;
+        const uint32_t stagingIndex = static_cast<uint32_t>(positionStaging_.size());
+        for (uint32_t k = 0; k < run; ++k) positionStaging_.push_back(positionsCpu_[first + k]);
+        positionCopyRuns_.emplace_back(stagingIndex, first);
+        index += run;
+    }
+    // The mesh's meshlets: their spheres from the new positions, staged as one contiguous run.
+    const MeshAssetInfo& info = meshes_[meshSlot];
+    for (uint32_t local = 0; local < info.meshletCount; ++local)
+    {
+        const uint32_t meshletIndex = info.meshletOffset + local;
+        meshletsCpu_[meshletIndex].sphere = SphereOf(positionsCpu_, meshletsCpu_[meshletIndex]);
+    }
+    if (info.meshletCount != 0)
+    {
+        const uint32_t stagingIndex = static_cast<uint32_t>(meshletStaging_.size());
+        meshletStaging_.insert(meshletStaging_.end(), meshletsCpu_.begin() + info.meshletOffset,
+                               meshletsCpu_.begin() + info.meshletOffset + info.meshletCount);
+        meshletCopyRuns_.emplace_back(stagingIndex, info.meshletOffset);
+    }
+    return true;
+}
 
 const RenderNode& RenderScene::Node(uint32_t nodeId) const { return nodes_[nodeById_.at(nodeId)]; }
 

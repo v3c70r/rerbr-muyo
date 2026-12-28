@@ -32,7 +32,7 @@ extern "C"
 #endif
 
 /* Bump on any ABI change (signature, struct layout, behaviour of an entry). */
-#define RERBR_MUYO_ABI_VERSION 3u
+#define RERBR_MUYO_ABI_VERSION 4u
 
 /* Capability bits returned by rerbr_muyo_probe. The backend is usable only
  * when all three Vulkan feature bits are present. */
@@ -129,6 +129,14 @@ typedef struct RerbrMuyoFrameStats
 } RerbrMuyoFrameStats;
 
 RERBR_MUYO_API int rerbr_muyo_last_frame_stats(RerbrMuyo* handle, RerbrMuyoFrameStats* stats);
+
+/* Replaces one exported mesh's vertex positions (xyz per vertex, `count` of them: the mesh's vertex
+ * count, in the package's order) before the next rendered or presented frame. Every copy its meshlets
+ * made of each vertex is rewritten and those meshlets' bounds are refreshed; the topology (meshlet
+ * vertex indices, triangles) is fixed. Returns RERBR_MUYO_ERROR when `mesh_id` is not in the package or
+ * `count` is wrong. ABI version 4. */
+RERBR_MUYO_API int rerbr_muyo_set_mesh_positions(RerbrMuyo* handle, uint32_t mesh_id, const float* xyz,
+                                                  uint32_t count, char* error, uint32_t error_capacity);
 
 #ifdef __cplusplus
 } /* extern "C" */

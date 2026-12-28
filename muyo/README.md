@@ -84,8 +84,11 @@ the selection of `Characters::apply` without a renderer) straight into their sta
 built. On track-10_O that adds 19 character meshes (the two marshals beside the start camera; the far figures are out
 of view), 27k triangles: 1213 draws, 55 materials, 50 textures, 352,339 triangles, 17435 candidate meshlets. The
 left-hand marshal of the wgpu frame is now in the Muyo frame too (A/B mean (159, 158, 159) against wgpu's
-(147, 145, 145), MAD 44/255, 33% within 24/255). They are posed once and do not animate: the package has no skinned
-vertices stream or per-frame vertex update (see "Known limits"); the `muyo-export` CLI stays stage-only. The
+(147, 145, 145), MAD 44/255, 33% within 24/255). In the window they animate: each frame steps `Characters`, re-skins
+and uploads the chosen meshes through `rerbr_muyo_set_mesh_positions` (ABI version 4: a dynamic mesh keeps its
+vertex order in the package; the backend rewrites every meshlet copy of each vertex and refreshes those meshlets'
+spheres, one staging write per stream per frame). 50 fps with and without the animation; the marshal's idle
+changes thousands of pixels a second while static scenery changes none. The `muyo-export` CLI stays stage-only. The
 right-hand pair in both frames is the stage's own cut-out spectator card — the wgpu frame only recolours it with its
 relight.
 
@@ -187,7 +190,8 @@ The session API: `rerbr_muyo_probe` (capability mask: mesh shader, descriptor he
 and `rerbr_muyo_last_frame_stats`. ABI version 2 added `readback_rgba` and replaced the colour-based `lit_pixels`
 with `covered_pixels` (pixels the geometry pass covered in the visibility buffer) because the resolve now paints the
 sky where no geometry is. ABI version 3 adds `cutout_draw_count` to `RerbrMuyoFrameStats` (the cut-out stream's mesh
-tasks; `opaque_draw_count` now counts the opaque stream only).
+tasks; `opaque_draw_count` now counts the opaque stream only). ABI version 4 adds `rerbr_muyo_set_mesh_positions`
+(per-frame vertex positions of a dynamic mesh).
 
 **No readback on the presented path.** A session declares one persistent frame graph and executes it per frame
 (`FrameRenderer` in `frame_renderer.cpp`): the camera is data the nodes read when they execute, so the graph is
@@ -263,12 +267,10 @@ three frames. Both return non-zero with a named message when the device lacks `V
   colour's lavender-grey where an overcast's is near white, and the frame reads about a tenth brighter), no
   triplanar terrain banks, relief or synthetic detail, no foliage crowns (the stage's own tree cards are drawn), no
   sRGB/HDR tone mapping or post, no normal maps, no blended draws (water, glass).
-- One thing a wgpu frame has that this slice does not (see "What is still not drawn" in `notes/muyo-renderer.md`):
-  animation of the people. The characters are loaded and skinned for the start view (a static pose), but the package
-  has no per-frame vertex update yet: `Characters::step`/`apply` do not run in the `--muyo` loop, so the crowd does
-  not idle, wave or step back, and the retail `.sga` characters freeze too. Filed upstream with a minimal test:
-  dynamic/skinned vertex streams v3c70r/muyo-renderer#49 (muyo-renderer PR #50 has the design; this
-  backend would need the same per-frame position upload + dynamic meshlet bounds). The cut-out layers were the other
+- The people's look: the characters animate (per-frame positions, ABI v4), but with the weather-row light on
+  face normals and no normals stream (wgpu: vertex normals + `own_light`), and a character that comes into view
+  only later (a far LOD mesh left out of the package) is not drawn until the package is rebuilt. Upstream:
+  dynamic/skinned vertex streams v3c70r/muyo-renderer#49 (its design is ported here). The cut-out layers were the other
   gap (#48): now drawn — the pass is ported here from PR #50. The "trackside billboards" once called a blended draw
   are interactive objects, not blended — they are drawn too.
 - Not exported: a BTB stage's `stage.placed` instanced models (`track-10_O` has none).

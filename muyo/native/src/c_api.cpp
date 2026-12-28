@@ -361,6 +361,22 @@ extern "C"
                        });
     }
 
+    int rerbr_muyo_set_mesh_positions(RerbrMuyo* handle, uint32_t meshId, const float* xyz, uint32_t count,
+                                      char* error, uint32_t errorCapacity)
+    {
+        return Guarded(error, errorCapacity,
+                       [&]
+                       {
+                           if (handle == nullptr) throw std::runtime_error("handle is null");
+                           if (xyz == nullptr) throw std::runtime_error("set_mesh_positions: null positions");
+                           if (!handle->scene->SetMeshPositions(meshId, xyz, count))
+                           {
+                               throw std::runtime_error("set_mesh_positions: unknown mesh id " + std::to_string(meshId) +
+                                                        " or wrong vertex count");
+                           }
+                       });
+    }
+
     int rerbr_muyo_set_view(RerbrMuyo* handle, const float* viewProjection, const float* projection, const float* eye,
                             const float* forward, char* error, uint32_t errorCapacity)
     {

@@ -107,6 +107,8 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
     // meshlet takes two, so every candidate could take two.
     const uint32_t cutoutCapacity = std::max(1u, candidateCount * 2u);
     builder.ImportResource(RerbrOpaqueVisibility::kPositions, scene.positionsBuffer.get());
+    builder.ImportResource(RerbrOpaqueVisibility::kPositionStaging, scene.positionStagingBuffer.get());
+    builder.ImportResource(RerbrOpaqueVisibility::kMeshletStaging, scene.meshletStagingBuffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kMeshletTriangles, scene.meshletTrianglesBuffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kMeshlets, scene.meshletsBuffer.get());
     builder.ImportResource(RerbrOpaqueVisibility::kInstances, scene.instancesBuffer.get());
@@ -125,33 +127,80 @@ void AddOpaqueVisibilityPass(RenderGraphBuilder& builder, const VkRenderDevice& 
         builder.ImportResource(RerbrOpaqueVisibility::kStaging, scene.stagingBuffer.get());
         RenderGraphNodeCreateInfo upload{};
         upload.nodeName = RerbrOpaqueVisibility::kUploadNode;
-        // The copy only moves instance records. Keep it on the graphics queue:
-        // Muyo's current COPY-queue segment emits a descriptor-heap read barrier
-        // that NVIDIA's validation rejects on a transfer-only queue (observed
-        // with 39b83a9 on RTX 3060); the graph still orders it before the cull.
+        // The copies move instance records, and the per-frame geometry the host rewrote
+        // (`RenderScene::SetMeshPositions`): position runs and the meshlet records whose bounds were
+        // refreshed. Keep them on the graphics queue: Muyo's current COPY-queue segment emits a
+        // descriptor-heap read barrier that NVIDIA's validation rejects on a transfer-only queue
+        // (observed with 39b83a9 on RTX 3060); the graph still orders it before the cull.
         upload.queueType = QueueType::GRAPHICS;
         upload.resourceUses = {
             BufferUse(RerbrOpaqueVisibility::kStaging, ResourceIOType::READ, ResourceUsage::TRANSFER_SOURCE),
             BufferUse(RerbrOpaqueVisibility::kInstances, ResourceIOType::TRANSFER_WRITE, ResourceUsage::TRANSFER_DEST),
+            BufferUse(RerbrOpaqueVisibility::kPositionStaging, ResourceIOType::READ, ResourceUsage::TRANSFER_SOURCE),
+            BufferUse(RerbrOpaqueVisibility::kPositions, ResourceIOType::TRANSFER_WRITE, ResourceUsage::TRANSFER_DEST),
+            BufferUse(RerbrOpaqueVisibility::kMeshletStaging, ResourceIOType::READ, ResourceUsage::TRANSFER_SOURCE),
+            BufferUse(RerbrOpaqueVisibility::kMeshlets, ResourceIOType::TRANSFER_WRITE, ResourceUsage::TRANSFER_DEST),
         };
         upload.execute = [&scene](RenderGraphNodeContext& context)
         {
             const auto* staging = context.GetResource<IGraphBuffer>(RerbrOpaqueVisibility::kStaging);
             const auto* instances = context.GetResource<IGraphBuffer>(RerbrOpaqueVisibility::kInstances);
             if (staging == nullptr || instances == nullptr) Fail("sparse upload buffers did not resolve");
-            const std::vector<UploadRange> uploads = scene.PendingUploadRanges();
-            if (uploads.empty()) return;
+            const auto* positionStaging = context.GetResource<IGraphBuffer>(RerbrOpaqueVisibility::kPositionStaging);
+            const auto* positions = context.GetResource<IGraphBuffer>(RerbrOpaqueVisibility::kPositions);
+            const auto* meshletStaging = context.GetResource<IGraphBuffer>(RerbrOpaqueVisibility::kMeshletStaging);
+            const auto* meshlets = context.GetResource<IGraphBuffer>(RerbrOpaqueVisibility::kMeshlets);
+            if (positionStaging == nullptr || positions == nullptr || meshletStaging == nullptr || meshlets == nullptr)
+            {
+                Fail("geometry staging buffers did not resolve");
+            }
             std::vector<VkBufferCopy> copies;
-            copies.reserve(uploads.size());
-            for (const UploadRange& range : uploads)
+            for (const UploadRange& range : scene.PendingUploadRanges())
             {
                 VkBufferCopy& copy = copies.emplace_back();
                 copy.srcOffset = static_cast<VkDeviceSize>(range.sourceRecord) * sizeof(MeshletInstance);
                 copy.dstOffset = static_cast<VkDeviceSize>(range.destinationNode) * sizeof(MeshletInstance);
                 copy.size = sizeof(MeshletInstance);
             }
-            vkCmdCopyBuffer(context.commandBuffer, staging->buffer(), instances->buffer(),
-                            static_cast<uint32_t>(copies.size()), copies.data());
+            if (!copies.empty())
+            {
+                vkCmdCopyBuffer(context.commandBuffer, staging->buffer(), instances->buffer(),
+                                static_cast<uint32_t>(copies.size()), copies.data());
+            }
+            copies.clear();
+            // Position runs: each run copies from its staging index to its stream slot; the length is
+            // the gap to the next run's staging index (the runs are stored in staging order).
+            const auto& positionRuns = scene.PositionCopyRuns();
+            for (size_t index = 0; index < positionRuns.size(); ++index)
+            {
+                const uint32_t end = index + 1 < positionRuns.size() ? positionRuns[index + 1].first
+                                                                     : static_cast<uint32_t>(scene.PositionStagingSize());
+                VkBufferCopy& copy = copies.emplace_back();
+                copy.srcOffset = static_cast<VkDeviceSize>(positionRuns[index].first) * sizeof(glm::vec4);
+                copy.dstOffset = static_cast<VkDeviceSize>(positionRuns[index].second) * sizeof(glm::vec4);
+                copy.size = static_cast<VkDeviceSize>(end - positionRuns[index].first) * sizeof(glm::vec4);
+            }
+            if (!copies.empty())
+            {
+                vkCmdCopyBuffer(context.commandBuffer, positionStaging->buffer(), positions->buffer(),
+                                static_cast<uint32_t>(copies.size()), copies.data());
+            }
+            copies.clear();
+            const auto& meshletRuns = scene.MeshletCopyRuns();
+            for (size_t index = 0; index < meshletRuns.size(); ++index)
+            {
+                const uint32_t end = index + 1 < meshletRuns.size() ? meshletRuns[index + 1].first
+                                                                    : static_cast<uint32_t>(scene.MeshletStagingSize());
+                VkBufferCopy& copy = copies.emplace_back();
+                copy.srcOffset = static_cast<VkDeviceSize>(meshletRuns[index].first) * sizeof(MeshletGpuRecord);
+                copy.dstOffset = static_cast<VkDeviceSize>(meshletRuns[index].second) * sizeof(MeshletGpuRecord);
+                copy.size = static_cast<VkDeviceSize>(end - meshletRuns[index].first) * sizeof(MeshletGpuRecord);
+            }
+            if (!copies.empty())
+            {
+                vkCmdCopyBuffer(context.commandBuffer, meshletStaging->buffer(), meshlets->buffer(),
+                                static_cast<uint32_t>(copies.size()), copies.data());
+            }
         };
         builder.AddNode(upload);
     }

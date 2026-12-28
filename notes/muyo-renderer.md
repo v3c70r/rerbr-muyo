@@ -196,7 +196,41 @@ ran, with the same near/far choice here, but the unflipped one is the correct in
   cut materials like any other alpha-tested draw.
 - Note: the two marshals at the camera overlap (both drawn); wgpu renders the same two slots.
 
-### What is still not drawn (2026-12-26): people
+### Dynamic vertex streams: the characters animate (2026-12-28, done)
+
+Ported from the design of muyo-renderer #49 / PR #50 into this backend (its own scene code, not Muyo's
+`MeshletScene`). ABI version 4.
+- `MeshStreams::vertexMaps`: `PreprocessMeshes` records, per mesh, every stream slot each source vertex was
+  copied to (a meshlet owns its vertices, so a vertex shared by two meshlets is written twice).
+- `RenderScene::SetMeshPositions(meshId, xyz, count)`: rewrites the position stream's CPU copy at every copy,
+  queues the touched slots as contiguous runs, recomputes the bounding spheres of that mesh's meshlets from the
+  new positions and queues their records. `FlushDirty` stages each stream once (`SetData` on the two staging
+  buffers), the graph's upload node copies the runs before the cull (`kPositionStaging`/`kMeshletStaging`
+  -> `kPositions`/`kMeshlets`), `ClearPendingUploads` forgets them. `FrameRenderer::Render` now calls
+  `FlushDirty` before and `ClearPendingUploads` after every execution (neither ran on the presented path
+  before). Topology is fixed: only positions move; the cull's normal-cone test is already off (every meshlet
+  is `DOUBLE_SIDED`), so the refreshed spheres are all a moving meshlet needs.
+- `rerbr_muyo_set_mesh_positions(handle, mesh_id, xyz, count, ...)` (`rerbr_muyo.h`, `muyo.rs`
+  `Session::set_mesh_positions`). A dynamic mesh keeps its vertex order in the package: `export_stage_with_dynamic`
+  exports the stage meshes at the given slots as one draw over their own vertices (no per-triangle copies; the
+  index list is the mesh's), so an update is `stage.meshes[slot].vertices`'s positions. 19 character meshes on
+  track-10_O: 16 652 candidate meshlets (was 17 435: no duplicated vertices), 816 opaque + 5634 cut-out + 58
+  sky tasks, 770 060 covered pixels (as before).
+- The viewer's `--muyo` window steps `Characters` with viewer time, re-skins each frame (`skin_stage`, the
+  selection view follows the start camera) and uploads every chosen character mesh before `present_frame`.
+  Evidence: the marshal at the left edge changes 4 251 / 5 434 / 7 441 / 7 656 pixels at 1-4 s against the
+  first frame while a static billboard region changes 0; `--quit-after 3`: 183 frames in 3.7 s (50 fps, the
+  same as without animation), validation clean. (The first cut staged once per mesh: 38 `SetData`s a frame,
+  each a staging allocation and an immediate submit, 17 fps; coalesced to one per stream per frame it is
+  50.) Two findings on the way: the staging buffers need `TRANSFER_DST` or `SetData` maps a `GpuOnly`
+  buffer; the presented path never flushed or cleared pending uploads, so a second frame's runs overlapped
+  the first's.
+- Not done: `muyo-export` (CLI) stays stage-only; no normals stream (the characters take the weather-row
+  light on face normals); the fly camera's near/far choice is recomputed per frame but hidden slots stay
+  out of the package, so a character that comes into view only later (a far LOD mesh) is not drawn until the
+  package is rebuilt.
+
+### What is still not drawn (2026-12-26): people — resolved except as noted above
 
 Track-10_O start view, comparing the wgpu and Muyo frames and the two Nsight Graphics captures (2026.4.1, native
 MCP profile: `ngfx-mcp.exe --profile native --transport stdio`, MCP 2026-07-28). Counts from the stage loader and the

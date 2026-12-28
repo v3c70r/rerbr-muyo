@@ -126,6 +126,7 @@ private:
     VkExtent2D extent_{};
     VkRenderDevice& device_;
     VkGraphResourceAllocator& allocator_;
+    RenderScene& scene_;
     std::shared_ptr<FrameView> view_;
     std::unique_ptr<RenderGraphBuilder> builder_;
     const IGraphImage* ColorImage() const;

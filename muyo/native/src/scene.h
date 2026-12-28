@@ -91,6 +91,12 @@ public:
 
     /// Called by the host after a graph execution consumed the pending ranges.
     void ClearPendingUploads();
+    /// The position writes `SetMeshPositions` queued, as (staging index, stream slot) pairs of
+    /// contiguous runs; the staging buffer's contents.
+    const std::vector<std::pair<uint32_t, uint32_t>>& PositionCopyRuns() const { return positionCopyRuns_; }
+    const std::vector<std::pair<uint32_t, uint32_t>>& MeshletCopyRuns() const { return meshletCopyRuns_; }
+    size_t PositionStagingSize() const { return positionStaging_.size(); }
+    size_t MeshletStagingSize() const { return meshletStaging_.size(); }
 
     const RenderNode& Node(uint32_t nodeId) const;
     const MeshAssetInfo& Mesh(uint32_t meshId) const;
@@ -117,6 +123,13 @@ public:
     uint32_t Height() const { return height_; }
     bool HasTextures() const { return !textures_.empty(); }
 
+    /// Replaces mesh `meshId`'s vertex positions (`count` of xyz, the mesh's vertex count) in the
+    /// position stream: every copy its meshlets made of each vertex, then those meshlets' bounding
+    /// spheres from the new positions. The copies ride the graph's upload node before the next cull
+    /// (`FlushDirty` collects them). Returns false when the id is unknown or `count` is not the mesh's
+    /// vertex count. Topology is fixed: only positions move.
+    bool SetMeshPositions(uint32_t meshId, const float* xyz, uint32_t count);
+
     // Persistent, GPU-resident inputs imported by the opaque frame pass.
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> positionsBuffer;
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> colorsBuffer;
@@ -133,6 +146,10 @@ public:
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> textureTableBuffer;
     /// The stage's light and haze: one `Atmosphere` record (a default in the test scene).
     std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> atmosphereBuffer;
+    /// Staging for per-frame geometry (`SetMeshPositions`): the position and meshlet-record copies
+    /// the frame's upload node moves into the streams above.
+    std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> positionStagingBuffer;
+    std::unique_ptr<Muyo::RenderGraph::IGraphBuffer> meshletStagingBuffer;
     /// The sampler heap index the resolve samples with (`HasTextures()`).
     uint32_t samplerIndex = 0;
 
@@ -147,6 +164,14 @@ private:
     uint32_t skyCandidateCount_ = 0;
     std::vector<uint32_t> materialFlags_;
     std::vector<MeshletGpuRecord> meshletsCpu_;
+    /// The position stream's CPU copy (xyz, 1) and each mesh's vertex copies, for `SetMeshPositions`.
+    std::vector<glm::vec4> positionsCpu_;
+    std::vector<MeshVertexMap> vertexMaps_;
+    std::vector<glm::vec4> positionStaging_;
+    std::vector<MeshletGpuRecord> meshletStaging_;
+    /// (staging index, stream slot) of each contiguous run to copy; empty when nothing changed.
+    std::vector<std::pair<uint32_t, uint32_t>> positionCopyRuns_;
+    std::vector<std::pair<uint32_t, uint32_t>> meshletCopyRuns_;
     std::unordered_map<uint32_t, uint32_t> nodeById_;
     std::unordered_map<uint32_t, uint32_t> meshById_;
     std::vector<std::unique_ptr<SceneTexture>> textures_;

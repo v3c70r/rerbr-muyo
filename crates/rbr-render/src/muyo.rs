@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The ABI version this binding was written against (`RERBR_MUYO_ABI_VERSION`).
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 pub const CAP_MESH_SHADER: u32 = 1 << 0;
 pub const CAP_DESCRIPTOR_HEAP: u32 = 1 << 1;
 pub const CAP_UNTYPED_POINTERS: u32 = 1 << 2;
@@ -56,6 +56,7 @@ type FnSetView =
 type FnRenderRgba = unsafe extern "C" fn(*mut c_void, *mut u8, usize, *mut c_char, u32) -> i32;
 type FnPresentFrame = unsafe extern "C" fn(*mut c_void, *mut c_char, u32) -> i32;
 type FnLastFrameStats = unsafe extern "C" fn(*mut c_void, *mut FrameStats) -> i32;
+type FnSetMeshPositions = unsafe extern "C" fn(*mut c_void, u32, *const f32, u32, *mut c_char, u32) -> i32;
 
 /// The loaded `rerbr_muyo` library and its resolved entry points.
 pub struct MuyoLibrary {
@@ -71,6 +72,7 @@ pub struct MuyoLibrary {
     readback_rgba: FnRenderRgba,
     present_frame: FnPresentFrame,
     last_frame_stats: FnLastFrameStats,
+    set_mesh_positions: FnSetMeshPositions,
     path: PathBuf,
 }
 
@@ -99,6 +101,7 @@ impl MuyoLibrary {
             readback_rgba,
             present_frame,
             last_frame_stats,
+            set_mesh_positions,
         ) = unsafe {
             (
                 symbol::<FnAbiVersion>(&library, b"rerbr_muyo_abi_version\0")?,
@@ -111,6 +114,7 @@ impl MuyoLibrary {
                 symbol::<FnRenderRgba>(&library, b"rerbr_muyo_readback_rgba\0")?,
                 symbol::<FnPresentFrame>(&library, b"rerbr_muyo_present_frame\0")?,
                 symbol::<FnLastFrameStats>(&library, b"rerbr_muyo_last_frame_stats\0")?,
+                symbol::<FnSetMeshPositions>(&library, b"rerbr_muyo_set_mesh_positions\0")?,
             )
         };
         let version = unsafe { abi_version() };
@@ -132,6 +136,7 @@ impl MuyoLibrary {
             readback_rgba,
             present_frame,
             last_frame_stats,
+            set_mesh_positions,
             path: path.to_owned(),
         })
     }
@@ -301,6 +306,27 @@ impl Session {
     /// Counters of the last rendered frame. This reads the GPU cull's counts back
     /// (waiting for the frame), so it is for debug output, not for every frame;
     /// `covered_pixels` holds a value only after a colour readback (`coverage_valid`).
+    /// Replaces one exported mesh's vertex positions (`xyz` per vertex, the mesh's vertex count) before the
+    /// next frame; every meshlet copy is rewritten and those meshlets' bounds refreshed. ABI version 4.
+    pub fn set_mesh_positions(&self, mesh_id: u32, xyz: &[f32]) -> Result<(), String> {
+        let mut error = [0 as c_char; 1024];
+        let result = unsafe {
+            (self.library.set_mesh_positions)(
+                self.handle,
+                mesh_id,
+                xyz.as_ptr(),
+                (xyz.len() / 3) as u32,
+                error.as_mut_ptr(),
+                error.len() as u32,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(error_text(&error))
+        }
+    }
+
     pub fn stats(&self) -> FrameStats {
         let mut stats = FrameStats::default();
         let result = unsafe { (self.library.last_frame_stats)(self.handle, &mut stats) };

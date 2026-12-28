@@ -98,21 +98,49 @@ pub fn export_stage(
     width: u32,
     height: u32,
 ) -> Result<PackageInfo, String> {
-    let package = build_package(stage, textures, width, height)?;
+    Ok(export_stage_with_dynamic(stage, textures, out, width, height, &[])?.0)
+}
+
+/// A stage mesh exported so its vertices can be replaced per frame
+/// ([`crate::muyo::Session::set_mesh_positions`]): its vertex order is the stage mesh's (no
+/// per-triangle expansion), one draw, so `positions` of `vertex_count` xyz in stage order is the update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicMesh {
+    /// The package's mesh id (`rerbr_muyo_set_mesh_positions`).
+    pub id: u32,
+    /// The stage mesh it came from.
+    pub stage_slot: usize,
+    pub vertex_count: u32,
+}
+
+/// [`export_stage`], with the stage meshes at `dynamic_slots` exported as [`DynamicMesh`]es: returned
+/// with the package info, in `dynamic_slots` order.
+pub fn export_stage_with_dynamic(
+    stage: &stage::Stage,
+    textures: &BTreeMap<TextureRef, StageTexture>,
+    out: &Path,
+    width: u32,
+    height: u32,
+    dynamic_slots: &[usize],
+) -> Result<(PackageInfo, Vec<DynamicMesh>), String> {
+    let (package, dynamic) = build_package(stage, textures, width, height, dynamic_slots)?;
     write_package(out, &package)?;
-    Ok(PackageInfo {
-        meshes: package.meshes.len(),
-        materials: package.materials.len(),
-        textures: package.textures.len(),
-        triangles: package.meshes.iter().map(|m| m.indices.len() / 3).sum(),
-        draws: package.draw_stats.0,
-        skipped_draws: package.draw_stats.1,
-        alpha_tested_draws: package.draw_stats.2,
-        eye: package.eye,
-        forward: package.forward,
-        width: package.width,
-        height: package.height,
-    })
+    Ok((
+        PackageInfo {
+            meshes: package.meshes.len(),
+            materials: package.materials.len(),
+            textures: package.textures.len(),
+            triangles: package.meshes.iter().map(|m| m.indices.len() / 3).sum(),
+            draws: package.draw_stats.0,
+            skipped_draws: package.draw_stats.1,
+            alpha_tested_draws: package.draw_stats.2,
+            eye: package.eye,
+            forward: package.forward,
+            width: package.width,
+            height: package.height,
+        },
+        dynamic,
+    ))
 }
 
 /// The free-fly camera's eye height above the start location, metres (`viewer`'s `EYE_HEIGHT`).
@@ -191,7 +219,11 @@ fn build_package(
     textures: &BTreeMap<TextureRef, StageTexture>,
     width: u32,
     height: u32,
-) -> Result<Package, String> {
+    dynamic_slots: &[usize],
+) -> Result<(Package, Vec<DynamicMesh>), String> {
+    let mut dynamic: Vec<DynamicMesh> = Vec::new();
+    // The package's mesh id of the next exported mesh (`index + 1` in the file).
+    let mut next_mesh_id: u32 = 1;
     // Every texture the solid draws use, decoded once and indexed by its `TextureRef`.
     let mut export_textures: Vec<ExportTexture> = Vec::new();
     let mut texture_index: BTreeMap<TextureRef, u32> = BTreeMap::new();
@@ -236,7 +268,9 @@ fn build_package(
                          mesh_indices: &[u32],
                          draw: &stage::Draw,
                          sky: bool,
-                         placement: Option<glam::Mat4>|
+                         placement: Option<glam::Mat4>,
+                         whole: bool,
+                         next_mesh_id: &mut u32|
      -> Result<(), String> {
         if !matches!(draw.lod, Lod::Always | Lod::Near | Lod::Far) {
             stats.1 += 1;
@@ -269,8 +303,15 @@ fn build_package(
             stats.2 += 1;
         }
 
-        let mut vertices = Vec::with_capacity(draw.indices.len() * 12);
-        for index in &mesh_indices[draw.indices.clone()] {
+        // `whole`: the mesh's vertices in their own order (a dynamic mesh); else each triangle's
+        // corners, unshared.
+        let order: Vec<u32> = if whole {
+            (0..mesh_vertices.len() as u32).collect()
+        } else {
+            Vec::from(&mesh_indices[draw.indices.clone()])
+        };
+        let mut vertices = Vec::with_capacity(order.len() * 12);
+        for index in &order {
             let vertex = &mesh_vertices[*index as usize];
             let color = coords::rgba_from_d3dcolor(vertex.color);
             let [r, g, b, a] =
@@ -287,7 +328,9 @@ fn build_package(
             vertices.extend_from_slice(&uv1);
             vertices.push(if state.textures[1].is_some() { 1.0 } else { 0.0 });
         }
-        let indices: Vec<u32> = (0..draw.indices.len() as u32).collect();
+        // A whole mesh keeps its own index list (its vertices are the stage mesh's); a per-triangle
+        // export numbers the corners it emitted.
+        let indices: Vec<u32> = if whole { Vec::from(mesh_indices) } else { (0..draw.indices.len() as u32).collect() };
         let layer = if state.blend { 2u32 } else { 1u32 };
         // The game's per-block LOD rule: list 1 (near) shows below 600 m,
         // list 3 (far) above 550 m, list 2 always. The backend's cull
@@ -304,15 +347,30 @@ fn build_package(
             }
         };
         meshes.push(ExportMesh { layer, material, lod, vertices, indices });
+        *next_mesh_id += 1;
         Ok(())
     };
 
     // Sky first (drawn behind everything), then solid: the exported mesh
     // order is the candidate order, and the sky material's flag keeps the
     // resolve from applying the sun term to the sky's baked vertex colours.
-    for mesh in stage.meshes.iter().filter(|m| matches!(m.layer, Layer::Sky | Layer::Solid)) {
+    for (stage_slot, mesh) in
+        stage.meshes.iter().enumerate().filter(|(_, m)| matches!(m.layer, Layer::Sky | Layer::Solid))
+    {
+        // A dynamic mesh keeps its vertex order (no per-triangle copies), so a per-frame update is its
+        // vertex positions as they are.
+        if dynamic_slots.contains(&stage_slot) {
+            // One draw whose indices cover the mesh's vertices (a skinned character mesh: its index
+            // list references every vertex once); the vertices keep their order, the indices are its own.
+            if mesh.draws.len() != 1 || mesh.indices.iter().max() != Some(&(mesh.vertices.len() as u32 - 1)) {
+                return Err(format!("dynamic stage mesh {stage_slot} is not one draw over its vertices"));
+            }
+            dynamic.push(DynamicMesh { id: next_mesh_id, stage_slot, vertex_count: mesh.vertices.len() as u32 });
+            push_draw(&mesh.vertices, &mesh.indices, &mesh.draws[0], false, None, true, &mut next_mesh_id)?;
+            continue;
+        }
         for draw in &mesh.draws {
-            push_draw(&mesh.vertices, &mesh.indices, draw, mesh.layer == Layer::Sky, None)?;
+            push_draw(&mesh.vertices, &mesh.indices, draw, mesh.layer == Layer::Sky, None, false, &mut next_mesh_id)?;
         }
     }
     // The stage's `(1,6)` interactive objects — the trackside signs and banners, the start board — live
@@ -325,11 +383,11 @@ fn build_package(
         let placement = glam::Mat4::from_cols_array(&instance.placement);
         let mesh = instance.mesh.as_ref();
         for draw in &mesh.draws {
-            push_draw(&mesh.vertices, &mesh.indices, draw, false, Some(placement))?;
+            push_draw(&mesh.vertices, &mesh.indices, draw, false, Some(placement), false, &mut next_mesh_id)?;
         }
     }
     let (view_projection, projection, eye, forward) = start_view_projection(stage, width, height);
-    Ok(Package {
+    let package = Package {
         meshes,
         materials,
         textures: export_textures,
@@ -341,7 +399,8 @@ fn build_package(
         height,
         draw_stats: stats,
         atmosphere: atmosphere_rows(&stage.atmosphere),
-    })
+    };
+    Ok((package, dynamic))
 }
 
 fn write_u32(out: &mut impl Write, value: u32) -> std::io::Result<()> {

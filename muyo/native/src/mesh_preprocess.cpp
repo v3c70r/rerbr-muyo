@@ -54,6 +54,9 @@ MeshStreams PreprocessMeshes(const std::vector<MeshAsset>& meshes)
         }
 
         const uint32_t meshletOffset = static_cast<uint32_t>(streams.meshlets.size());
+        MeshVertexMap& vertexMap = streams.vertexMaps.emplace_back();
+        vertexMap.offsets.assign(mesh.positions.size() + 1, 0);
+        std::vector<std::vector<uint32_t>> vertexSlots(mesh.positions.size());
         std::vector<uint32_t> localVertices;  // mesh-local vertex indices
         std::vector<std::array<uint8_t, 3>> localTriangles;
         std::unordered_map<uint32_t, uint8_t> localIndexByVertex;
@@ -75,6 +78,8 @@ MeshStreams PreprocessMeshes(const std::vector<MeshAsset>& meshes)
             for (uint32_t vertex : localVertices)
             {
                 const glm::vec3& position = mesh.positions[vertex];
+                // The stream slot of this copy; a meshlet's vertices follow `vertexOffset` in its own order.
+                vertexSlots[vertex].push_back(static_cast<uint32_t>(streams.positions.size()));
                 streams.positions.emplace_back(position.x, position.y, position.z, 1.0F);
                 streams.colors.push_back(vertex < mesh.colors.size() ? mesh.colors[vertex] : glm::vec4(1.0F));
                 streams.uv0.push_back(vertex < mesh.uv0.size() ? mesh.uv0[vertex] : glm::vec2(0.0F));
@@ -145,6 +150,20 @@ MeshStreams PreprocessMeshes(const std::vector<MeshAsset>& meshes)
         if (trianglesInMeshlets != mesh.indices.size() / 3)
         {
             Fail("mesh " + std::to_string(mesh.id) + " lost triangles during meshlet preprocessing");
+        }
+
+        // The prefix sums and the slots in vertex order.
+        {
+            size_t total = 0;
+            for (const auto& slots : vertexSlots) total += slots.size();
+            vertexMap.slots.assign(total, 0);
+            uint32_t at = 0;
+            for (uint32_t vertex = 0; vertex < mesh.positions.size(); ++vertex)
+            {
+                vertexMap.offsets[vertex] = at;
+                for (uint32_t slot : vertexSlots[vertex]) vertexMap.slots[at++] = slot;
+            }
+            vertexMap.offsets[mesh.positions.size()] = at;
         }
 
         MeshAssetInfo info{};
