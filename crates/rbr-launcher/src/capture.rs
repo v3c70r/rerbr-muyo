@@ -49,7 +49,10 @@ pub fn pages(form: &mut Form, dir: &Path, rally_damage: Option<PathBuf>) -> Resu
         (Page::Replays, "replays"),
         (Page::Times, "times"),
         (Page::Controls, "controls"),
-        (Page::Graphics, "graphics-sound"),
+        (Page::Display, "display"),
+        (Page::Graphics, "graphics"),
+        (Page::Hud, "hud"),
+        (Page::Sound, "sound"),
         (Page::Settings, "settings"),
         (Page::Cars, "cars"),
         (Page::Stages, "stages"),
@@ -64,7 +67,8 @@ pub fn pages(form: &mut Form, dir: &Path, rally_damage: Option<PathBuf>) -> Resu
         form.page = page;
         if page == Page::Circuit {
             form.wait_for_scan(&egui::Context::default());
-            let circuit = form.circuit.map.and_then(|n| form.catalog.map_index(n)).or(form.circuits().first().copied());
+            let circuit =
+                form.circuit.session.map.and_then(|n| form.catalog.map_index(n)).or(form.circuits().first().copied());
             if let (Some(index), Some(car)) = (circuit, &car) {
                 form.previews.wait_for(
                     &form.catalog.maps[index].clone(),
@@ -91,16 +95,22 @@ pub fn pages(form: &mut Form, dir: &Path, rally_damage: Option<PathBuf>) -> Resu
     }
     // The Controls page whole, its force feedback per car included.
     form.page = Page::Controls;
-    shot_sized(&dir.join("controls-whole.png"), (1280, 1500), |ctx| form.ui(ctx))?;
-    // The Graphics & sound page whole.
+    shot_sized(&dir.join("controls-whole.png"), (1280, 1650), |ctx| form.ui(ctx))?;
+    form.controls.gamepad.open = true;
+    shot(&dir.join("controls-gamepad.png"), |ctx| form.ui(ctx))?;
+    form.controls.gamepad.advanced = true;
+    shot_sized(&dir.join("controls-gamepad-advanced.png"), (1280, 1150), |ctx| form.ui(ctx))?;
+    form.controls.gamepad = Default::default();
+    // The Display and Graphics pages whole.
+    form.page = Page::Display;
+    shot_sized(&dir.join("display-whole.png"), (1280, 1100), |ctx| form.ui(ctx))?;
     form.page = Page::Graphics;
-    shot_sized(&dir.join("graphics-whole.png"), (1280, 1500), |ctx| form.ui(ctx))?;
+    shot_sized(&dir.join("graphics-whole.png"), (1280, 1000), |ctx| form.ui(ctx))?;
     // The Settings page whole, its physics and telemetry included.
     form.page = Page::Settings;
     shot_sized(&dir.join("settings-whole.png"), (1280, 1000), |ctx| form.ui(ctx))?;
     // The Drive page with the Custom weather, its controls closed and open.
-    let saved =
-        (form.clouds, form.precipitation, form.fog, form.wetness, form.options.weather, form.weather_row.clone());
+    let saved = (form.custom, form.options.weather, form.weather_row.clone());
     for (name, adjust) in [("drive-weather-custom", false), ("drive-weather-adjust", true)] {
         form.page = Page::Drive;
         form.screenshot_custom_weather(adjust);
@@ -109,11 +119,14 @@ pub fn pages(form: &mut Form, dir: &Path, rally_damage: Option<PathBuf>) -> Resu
         }
         shot(&dir.join(format!("{name}.png")), |ctx| form.ui(ctx))?;
     }
-    (form.clouds, form.precipitation, form.fog, form.wetness, form.options.weather, form.weather_row) = saved;
+    let start_time = form.custom.start_time;
+    (form.custom, form.options.weather, form.weather_row) = saved;
+    form.custom.start_time = start_time;
     form.weather_adjust = false;
     // Settings with the NGP download's confirmation, and Get more with gvrc.de's car list open (from a fixed list).
     form.page = Page::Settings;
     form.downloads.screenshot();
+    crate::official::gallery::screenshot();
     shot(&dir.join("settings-downloads.png"), |ctx| form.ui(ctx))?;
     form.open_get_more(crate::get_page::GetMore::Cars);
     shot_sized(&dir.join("get-more-cars.png"), (1280, 1000), |ctx| form.ui(ctx))?;
@@ -150,6 +163,13 @@ pub fn pages(form: &mut Form, dir: &Path, rally_damage: Option<PathBuf>) -> Resu
         shot(&dir.join("import-toast.png"), |ctx| form.ui(ctx))?;
         form.content.toast = None;
         form.content.notice.clear();
+    }
+    // The newer release's popup.
+    for (name, mut updater) in crate::update::Updater::screenshots() {
+        shot(&dir.join(format!("{name}.png")), |ctx| {
+            form.ui(ctx);
+            updater.screenshot(ctx);
+        })?;
     }
     // The Drive page with the car list open on the selection.
     form.page = Page::Drive;
@@ -219,6 +239,8 @@ pub fn pages(form: &mut Form, dir: &Path, rally_damage: Option<PathBuf>) -> Resu
         let ngp = form.physics;
         form.physics = crate::physics::PhysicsProfile::Physical;
         form.page = Page::Setup;
+        // Drawn once for the page to take the car, then its figures waited for.
+        draw(|ctx| form.ui(ctx))?;
         form.setup.physical_wait_figures();
         shot(&dir.join("setup-physical.png"), |ctx| form.ui(ctx))?;
         for (path, direction) in [
@@ -228,6 +250,10 @@ pub fn pages(form: &mut Form, dir: &Path, rally_damage: Option<PathBuf>) -> Resu
             ("corners.LF.spring_free_strut_length", 1),
             ("corners.RF.spring_free_strut_length", 1),
             ("driveline.final_drive", 1),
+            ("axles.front.static_camber_deg", -1),
+            ("axles.front.static_toe_deg", 1),
+            ("suspension.LF.axle_inclination", -1),
+            ("suspension.LF.tie_rod_length", 1),
         ] {
             for _ in 0..3 {
                 form.setup.physical_step(path, direction).ok();
@@ -239,7 +265,11 @@ pub fn pages(form: &mut Form, dir: &Path, rally_damage: Option<PathBuf>) -> Resu
     }
     // The Championship tab: the presets, the builder and an event's turns (with the damage file's car in its service).
     crate::championship_page::shots(form, dir, rally_damage.as_deref())?;
-    // The first start's last step, as it opens after the first two.
+    // The first start's last two steps, as they open after the first two.
+    form.page = Page::Pick;
+    shot(&dir.join("first-start-pick.png"), |ctx| form.ui(ctx))?;
+    form.page = Page::News;
+    shot(&dir.join("packs-news.png"), |ctx| form.ui(ctx))?;
     form.page = Page::Welcome;
     shot(&dir.join("first-start-ready.png"), |ctx| form.ui(ctx))?;
     crate::data_folder::screenshots(dir, &form.here())
@@ -303,10 +333,9 @@ fn render(
     let (device, queue) =
         block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| e.to_string())?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("screenshot"),
-        size: extent,
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -357,7 +386,7 @@ fn render(
     let primitives = context.tessellate(output.shapes, output.pixels_per_point);
     let view = target.create_view(&Default::default());
     let mut encoder = device.create_command_encoder(&Default::default());
-    let mut buffers = renderer.update_buffers(&device, &queue, &mut encoder, &primitives, &screen);
+    let buffers = renderer.update_buffers(&device, &queue, &mut encoder, &primitives, &screen);
     {
         let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("egui"),
@@ -371,27 +400,8 @@ fn render(
         });
         renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
     }
-    let row = (4 * width).div_ceil(256) * 256;
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("screenshot readback"),
-        size: u64::from(row * height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    encoder.copy_texture_to_buffer(
-        target.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) },
-        },
-        extent,
-    );
-    buffers.push(encoder.finish());
     queue.submit(buffers);
-    readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
-    let mapped = readback.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
-    let rgba = mapped.chunks(row as usize).flat_map(|r| &r[..4 * width as usize]).copied().collect();
+    let rgba = rbr_render::renderer::read_texture(&device, &queue, encoder, &target).map_err(|e| e.to_string())?;
     let mut overflows = crate::responsive::take_overflows(&context);
     overflows.extend(crate::responsive::scan(&context));
     Ok((rgba, overflows))

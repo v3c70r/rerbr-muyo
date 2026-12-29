@@ -28,7 +28,11 @@ use crate::gpu_util::{self, CLEAR, FILTERING, UNIFORM};
 use crate::post::SCENE_FORMAT;
 use crate::renderer::{depth_binding, TEXTURE};
 
-pub(crate) const SHADER: &str = concat!(include_str!("taa.wgsl"), include_str!("particle_layer.wgsl"));
+const SHADER: &str =
+    concat!(include_str!("taa.wgsl"), include_str!("particle_layer.wgsl"), include_str!("colour.wgsl"));
+#[cfg(test)]
+crate::shader_check::wgsl_builds!(the_taa_shader_builds, SHADER);
+
 /// The new frame's base share of the history.
 const BLEND: f32 = 0.1;
 /// The kept distances' format ([`Targets::distances`]): metres to [`DISTANCE_CAP`], to 1 in 2048.
@@ -240,6 +244,12 @@ impl Taa {
     /// Starts the history again with the next frame.
     pub(crate) fn reset(&mut self) {
         self.last = None;
+    }
+
+    /// [`Taa::reset`], and the jitter's phase from the start again.
+    pub(crate) fn restart(&mut self) {
+        self.last = None;
+        self.frame = 0;
     }
 
     /// The resolve's uniform buffer, holding the current frame's clip space to the previous frame's

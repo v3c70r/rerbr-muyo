@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::car_body::layout::CarOwn;
-use crate::collision::layout::CarCollision;
+use crate::collision::layout::SolverState;
 use crate::engine_driveline::layout::{CarDrive, CarEngine, DamageOptions};
 use crate::entities::layout::{Entities, Fences};
 use crate::load::{CompleteSetup, SetupOptions};
@@ -41,9 +41,8 @@ pub struct Typed {
     /// through `boot_store` below, as the setup's does.
     pub setup_options: SetupOptions,
     /// The boot definition store's ranges (`store::boot_store`) outside every owned, retired and watched one:
-    /// constants a step reads and never writes, retired from the image at the boot's end ([`Typed::retired`])
-    /// and watched ([`Typed::watched`]); the captures in `defs`, `setup_options` and the owned homes are their
-    /// only copies.
+    /// constants a step reads and never writes, retired from the image at the boot's end ([`Typed::retired`]).
+    /// The captures in `defs`, `setup_options` and the owned homes are their only copies.
     pub boot_store: Vec<(Range<u32>, String)>,
     /// Every entity in the world, with the solid's held words where it is one: one search answers the lists and the
     /// solids alike. Every push, unlink, refile and walk, and every reader of a solid's words at its address, runs
@@ -155,7 +154,7 @@ impl Typed {
         car: u32,
         stage: Arc<Stage>,
         core: Core,
-        collision: CarCollision,
+        collision: SolverState,
         entities: Entities,
         boot: CarBoot,
         solid_defs: crate::store::defs::Blocks,
@@ -228,7 +227,7 @@ impl Typed {
         self.defs = defs;
         // The hinged definitions, decoded after `UpdateMrr`'s refresh built their frames (the store is
         // still live here; `freeze` below ends it).
-        self.defs.hinges = crate::entities::layout::capture_defs(mem, &self.entities);
+        self.defs.world.hinges = crate::entities::layout::capture_defs(mem, &self.entities);
         self.defs.lift_mounted(&view, &self.entities);
         self.setup = setup;
         self.setup_options = setup_options;
@@ -258,20 +257,8 @@ impl Typed {
         self.link_targets.borrow().get(&at).copied()
     }
 
-    /// Stores the registered link target's word at `at`; false where no target registers there.
-    pub fn set_link_target_word(&self, at: u32, value: u32) -> bool {
-        match self.link_targets.borrow_mut().get_mut(&at) {
-            Some(word) => {
-                *word = value;
-                true
-            }
-            None => false,
-        }
-    }
-
     /// The byte ranges retired from the image, named: a retired subsystem's typed state is never lowered
-    /// ([`Typed::lower`]) and, under the `poison` feature, its image words stay poisoned permanently from the
-    /// end of boot (any image access panics, between steps too).
+    /// ([`Typed::lower`]); from the end of boot its image words are gone.
     pub fn retired(&self) -> Vec<(Range<u32>, String)> {
         let mut retired = self.car.retired();
         retired.extend(self.core.owned());
@@ -358,15 +345,6 @@ impl Typed {
             .with_link_targets(Some(&self.link_targets))
             .with_damage_handler(self.damage_handler.as_ref())
             .with_drive(Some(&self.car.drive))
-    }
-
-    /// The byte ranges a step must not write, named: the held definitions', the stage blocks' and the boot
-    /// definition store's ranges.
-    pub fn watched(&self) -> Vec<(Range<u32>, String)> {
-        let mut watched = self.defs.watched();
-        watched.extend(self.stage_blocks.watched());
-        watched.extend(self.boot_store.iter().cloned());
-        watched
     }
 }
 
@@ -456,12 +434,12 @@ pub struct CarTyped {
     pub tyres: RefCell<CarTyres>,
     pub wheels: CarWheels,
     pub own: CarOwn,
-    pub collision: CarCollision,
+    pub collision: SolverState,
 }
 
 impl CarTyped {
     /// Uses boot's directly constructed car subsystems.
-    pub fn from_boot(collision: CarCollision, boot: CarBoot) -> Self {
+    pub fn from_boot(collision: SolverState, boot: CarBoot) -> Self {
         CarTyped {
             struts: RefCell::new(boot.struts),
             vcu: boot.vcu,
@@ -475,8 +453,7 @@ impl CarTyped {
     }
 
     /// The byte ranges retired from the image, named: every subsystem's owned words (the collision's the boot's). Their
-    /// typed copies are the only copy: under `poison` their image words panic from the end of the boot's construction,
-    /// and the image after the handover is the constant blocks alone.
+    /// typed copies are the only copy, and the image after the handover is the constant blocks alone.
     pub fn retired(&self) -> Vec<(Range<u32>, String)> {
         let mut retired = self.struts.borrow().owned();
         retired.extend(self.vcu.owned());

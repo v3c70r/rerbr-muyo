@@ -3,6 +3,8 @@
 //! NUL-terminated name, its size, its data's absolute offset and its size again. Layout as Ego Engine Modding's
 //! `Archive/Jpk` reads it (cited in `notes/references/README.md`), checked on every route of the install.
 
+use rbr_formats::le::{c_str, u32_at};
+
 /// One entry: its name (`qt_01_10_00.vcqtc`) and its bytes' range in the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -11,8 +13,7 @@ pub struct Entry {
 }
 
 fn word(bytes: &[u8], at: usize) -> Result<usize, String> {
-    let b = bytes.get(at..at + 4).ok_or("JPAK truncated")?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    Ok(u32_at(bytes, at).ok_or("JPAK truncated")? as usize)
 }
 
 /// The entries of a JPAK file.
@@ -29,11 +30,10 @@ pub fn entries(bytes: &[u8]) -> Result<Vec<Entry>, String> {
             if size != again {
                 return Err(format!("JPAK entry {k} is compressed ({size} of {again} bytes)"));
             }
-            let name = bytes.get(name_at..).ok_or("JPAK name past the end")?;
-            let name = String::from_utf8_lossy(&name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())]);
+            let name = c_str(bytes.get(name_at..).ok_or("JPAK name past the end")?);
             let data = data_at
                 ..data_at.checked_add(size).filter(|&end| end <= bytes.len()).ok_or("JPAK entry past the end")?;
-            Ok(Entry { name: name.into_owned(), data })
+            Ok(Entry { name, data })
         })
         .collect()
 }
@@ -50,6 +50,7 @@ mod tests {
         file.extend(b"a.bin\0xyz");
         assert_eq!(entries(&file).unwrap(), [Entry { name: "a.bin".into(), data: 0x46..0x49 }]);
         assert_eq!(&file[0x46..0x49], b"xyz");
+        rbr_formats::damage::never_panics(&file, &[0, 0x7f, 0xff], |b| drop(entries(b)));
         file.truncate(0x47);
         assert!(entries(&file).is_err());
         assert!(entries(b"PKZP").is_err());

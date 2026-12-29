@@ -17,6 +17,7 @@
 //! See `notes/formats.md` "Markers" for the evidence and the open tags.
 
 use crate::dls::{self, DlsAnimationEntry, DlsFile};
+use crate::le::{c_str, until_nul};
 use std::fmt::{self, Display, Formatter};
 
 /// Start line (`CTimeKeeper::Load` reads it into `m_f30`).
@@ -33,8 +34,6 @@ pub const TAG_DISTANCE: u32 = 0x0d;
 pub const TAG_CREST: u32 = 16;
 /// Jump.
 pub const TAG_JUMP: u32 = 20;
-/// Bridge (spoken with ONTO, not INTO).
-pub const TAG_BRIDGE: u32 = 0x1b;
 /// Most split keys the timekeeper keeps (`CTimeKeeper::Load` stops at 16).
 pub const MAX_SPLITS: usize = 16;
 /// Animation set name the loader selects with `_stricmp` (`FUN_004789b0`).
@@ -159,9 +158,7 @@ pub fn named_triggers(file: &DlsFile<'_>) -> Vec<NamedTrigger> {
     file.table_9
         .iter()
         .filter_map(|r| {
-            let name = file.string_bytes.get(r.words[1] as usize..)?;
-            let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-            Some(NamedTrigger { name: String::from_utf8_lossy(&name[..end]).into_owned(), object: r.words[0] })
+            Some(NamedTrigger { name: c_str(file.string_bytes.get(r.words[1] as usize..)?), object: r.words[0] })
         })
         .collect()
 }
@@ -267,16 +264,13 @@ pub fn from_dls(file: &DlsFile<'_>) -> Result<StageMarkers, Error> {
     Ok(keys_from_words(&array.words))
 }
 
-/// Finds the `Driveline` entry. The loader compares the names
-/// case-insensitively and takes the first match.
-/// The `Driveline` animation set of `file` (the first, by its name compared case-insensitively).
+/// The `Driveline` animation set of `file`: the first by that name, compared case-insensitively as the loader does.
 pub fn driveline_entry<'a>(file: &'a DlsFile<'_>) -> Result<&'a DlsAnimationEntry, Error> {
     for entry in &file.animation_entries {
         let offset = entry.fields[0];
         let name =
             file.string_bytes.get(offset as usize..).ok_or(Error::BadName { offset, len: file.string_bytes.len() })?;
-        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        if name[..end].eq_ignore_ascii_case(SET_NAME.as_bytes()) {
+        if until_nul(name).eq_ignore_ascii_case(SET_NAME.as_bytes()) {
             return Ok(entry);
         }
     }

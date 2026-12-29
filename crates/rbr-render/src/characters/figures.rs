@@ -13,7 +13,7 @@
 
 use super::anim::{Clip, Skeleton, Skin, Track};
 use super::load::{Assets, Model, ModelMesh};
-use crate::stage::{Address, Bounds, Draw, DrawState, Layer, Lod, Mesh, Vertex};
+use crate::stage::{Bounds, Draw, DrawState, Lod, Mesh, Vertex};
 use glam::{Mat4, Quat, Vec3};
 use rbr_formats::sgs;
 use std::collections::HashMap;
@@ -90,13 +90,12 @@ static CLIPS: [&[u8]; 2] =
 
 /// The hips' bone, the one bone whose clip moves it (the others only turn).
 const HIPS: &str = "Bip01 Pelvis";
-/// Samples per second of a baked clip (as stored), and of the walk.
+/// Samples per second of a baked clip (as stored), and of the walk and run.
 const RATE: f32 = 15.0;
 const WALK_RATE: f32 = 30.0;
-/// The clips each figure is given, in [`super::crowd::Clip`] order: its idle, its reaction (a cheer, a wave, a photo),
-/// the walk and the push.
-const WALK: &str = "walk_neutral_01";
-const PUSH: &str = "push";
+/// The walk and the run each figure is given after its idle and its reaction (a cheer, a wave, a photo), in
+/// [`super::crowd::Clip`] order; its rest comes last.
+const PACES: [&str; 2] = ["walk_neutral_01", "run_neutral_01"];
 
 /// A figure read: its tree, rest and model index.
 pub(super) struct Glb {
@@ -197,17 +196,19 @@ impl Cast {
             }
         }
         let set = self.sets[set].as_ref()?;
-        let baked: Vec<usize> = [figure.idle, figure.react, WALK, PUSH]
+        let mut baked: Vec<usize> = [figure.idle, figure.react, PACES[0], PACES[1]]
             .iter()
             .map(|name| {
                 let animation = set.animations.iter().find(|a| a.name == *name);
                 if animation.is_none() {
                     eprintln!("crowd: {}: no clip {name}", figure.name);
                 }
-                clips.push(bake(&glb, set, animation, if *name == WALK { WALK_RATE } else { RATE }));
+                clips.push(bake(&glb, set, animation, if PACES.contains(name) { WALK_RATE } else { RATE }));
                 clips.len() - 1
             })
             .collect();
+        clips.push(bake(&glb, set, None, RATE));
+        baked.push(clips.len() - 1);
         self.read.insert(index, (glb.model, baked.clone()));
         Some((glb.model, baked))
     }
@@ -401,24 +402,16 @@ pub(super) fn read(
                     color: [255, 255, 255, 255],
                     uv0: *uv,
                     uv1: [0.5; 2],
-                    uv2: [0.0; 2],
                     normal: n.to_array(),
-                    specular: [0.0; 3],
-                    occlusion: 0.0,
-                    sky_dir: 0,
-                    bounce: [0; 2],
-                    wet: 0.0,
-                    edge: 0.0,
+                    ..Default::default()
                 })
                 .collect();
             let template = Mesh {
-                layer: Layer::Solid,
                 bounds: Some(Bounds { center: Vec3::ZERO, half_extent: Vec3::ONE }),
-                cell: None,
                 vertices,
                 draws: vec![Draw { indices: 0..wound.len(), state: draw_state(texture, cut), lod: Lod::Always }],
                 indices: wound,
-                sun_cascades: true,
+                ..Default::default()
             };
             meshes.push(ModelMesh {
                 positions,
@@ -508,19 +501,10 @@ fn image_texture(
 fn draw_state(texture: crate::stage::TextureRef, cut: bool) -> DrawState {
     DrawState {
         textures: [Some(texture), None],
-        address: [Address::Wrap; 2],
-        second_texture: false,
         alpha_ref: cut.then_some(super::load::ALPHA_REF),
-        mip_bias: false,
-        ground: false,
-        grass: None,
         cull_back: !cut,
-        blend: false,
-        depth_test: true,
-        depth_write: true,
         shade: Some(super::load::SHADE),
-        specular: None,
-        surface: None,
+        ..Default::default()
     }
 }
 
@@ -545,7 +529,7 @@ mod tests {
             assert!(meshes.iter().any(|m| m.ends_with("_lod")), "{}: no far LOD {meshes:?}", figure.name);
             assert!(meshes.iter().any(|m| !m.ends_with("_lod")), "{}: no near mesh", figure.name);
             let set = &sets[usize::from(figure.female)];
-            for name in [figure.idle, figure.react, WALK, PUSH] {
+            for name in [figure.idle, figure.react, PACES[0], PACES[1]] {
                 let animation = set.animations.iter().find(|a| a.name == name);
                 let animation = animation.unwrap_or_else(|| panic!("{}: no clip {name}", figure.name));
                 for (node, channels) in animation.nodes.iter().enumerate() {

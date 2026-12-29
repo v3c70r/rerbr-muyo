@@ -3,9 +3,10 @@
 use super::frame::FrameStats;
 use super::views::FrameView;
 use super::Renderer;
-use glam::Mat4;
+use crate::gpu_util;
+use glam::{Mat4, Vec3};
 
-/// Why an offscreen frame could not be read back.
+/// Why what the GPU drew or wrote could not be read back.
 #[derive(Debug)]
 pub enum ReadbackError {
     Poll(wgpu::PollError),
@@ -45,6 +46,23 @@ impl Renderer {
     ) -> Result<(FrameStats, Vec<u8>), ReadbackError> {
         let views = [(view_projection, sky_view_projection)];
         self.render_offscreen_view(size, FrameView { views: &views, index: 0, first: true, at: None }, overlay)
+    }
+
+    /// [`Renderer::render_offscreen`] under an exact orthographic projection (the stage editor's map): `eye` is the
+    /// camera the frame's eye-derived systems (reach culling, shadows, grass, uniforms) read instead of the
+    /// view-projection's, which has no perspective camera. The map's matrix serves as its own sky's.
+    pub fn render_offscreen_ortho(
+        &mut self,
+        size: (u32, u32),
+        view_projection: Mat4,
+        eye: Vec3,
+    ) -> Result<(FrameStats, Vec<u8>), ReadbackError> {
+        let views = [(view_projection, view_projection)];
+        let frame = FrameView { views: &views, index: 0, first: true, at: None };
+        self.ortho = Some((eye, Vec3::new(0.0, -1.0, 0.0)));
+        let rendered = self.render_offscreen_view(size, frame, |_, _| {});
+        self.ortho = None;
+        rendered
     }
 
     /// [`Renderer::render_offscreen_with`] for one of a frame's views ([`Renderer::render_view`]; its
@@ -90,54 +108,8 @@ impl Renderer {
         })
     }
 
-    /// Submits `encoder` and reads `target`'s pixels back once it is done (`width * height * 4` bytes, rows top to
-    /// bottom).
-    pub fn read_back(
-        &self,
-        mut encoder: wgpu::CommandEncoder,
-        target: &wgpu::Texture,
-    ) -> Result<Vec<u8>, ReadbackError> {
-        let (width, height) = (target.width(), target.height());
-        let row_bytes = width * 4;
-        let padded_row = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: u64::from(padded_row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: target,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-        );
-        self.queue.submit([encoder.finish()]);
-
-        let (sender, receiver) = std::sync::mpsc::channel();
-        readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            // The receiver waits below, so the send cannot fail.
-            let _ = sender.send(result);
-        });
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(ReadbackError::Poll)?;
-        receiver.recv().expect("map callback runs before poll returns").map_err(ReadbackError::Map)?;
-
-        let mapped = readback.slice(..).get_mapped_range().expect("mapped above");
-        let pixels =
-            mapped.chunks_exact(padded_row as usize).flat_map(|row| &row[..row_bytes as usize]).copied().collect();
-        drop(mapped);
-        readback.unmap();
-        Ok(pixels)
+    /// Submits `encoder` and reads `target`'s pixels back once it is done ([`read_texture`](super::read_texture)).
+    pub fn read_back(&self, encoder: wgpu::CommandEncoder, target: &wgpu::Texture) -> Result<Vec<u8>, ReadbackError> {
+        gpu_util::read_texture(&self.device, &self.queue, encoder, target)
     }
 }

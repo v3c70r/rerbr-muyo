@@ -613,17 +613,6 @@ impl WheelStore for WheelView<'_> {
         }
     }
 
-    /// Word `index` of the blend ops block at `ops`: the held wheel's typed word (a wheel the table
-    /// holds but this tyre is not panics, as `pointers` does); with no wheels held, the image's.
-    #[inline]
-    fn blend_ops_word(&self, ops: u32, index: u32) -> u32 {
-        match (self.wheels, self.held(ops - BLEND_OPS)) {
-            (_, Some(wheel)) => wheel.borrow().blend_ops[index as usize],
-            (Some(_), None) => panic!("the wheel at {:#x} is not the car's", ops - BLEND_OPS),
-            (None, None) => self.u32(ops + 4 * index),
-        }
-    }
-
     #[inline]
     fn set_blend_ops_word(&mut self, ops: u32, index: u32, value: u32) {
         match (self.wheels, self.held(ops - BLEND_OPS)) {
@@ -692,8 +681,7 @@ impl WheelStore for WheelView<'_> {
     }
 
     /// The car `M3A8A0` reads (`this+0x44`): the held parent id's address while the wheel is in the table (the
-    /// wheel's car word is its entity parent), else the image's. The default reads the image's, which is poisoned
-    /// while held.
+    /// wheel's car word is its entity parent), else the image's.
     #[inline]
     fn load_xform_car(&self, this: u32) -> u32 {
         self.solid_u32(this + XFORM_CAR)

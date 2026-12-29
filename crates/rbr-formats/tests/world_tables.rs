@@ -2,12 +2,12 @@
 //! file's but for the material manager's values (NGP.dll's stage table is applied in them) and the time step. Runs
 //! only when `RBR_NGP_PHYSICS` names the `physics.rbz` (and, for the values, `RBR_NGP_DLL` NGP 7.4.778's DLL).
 
+use rbr_formats::data::Data;
 use rbr_formats::lsp::{self, Node};
 use rbr_formats::lsp_keys::Class;
 use rbr_formats::lsp_keys_ngp::ngp_key_offset;
 use rbr_formats::{ngp, rbz, world};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
 use std::path::PathBuf;
 
 fn root_of(file: &[Node]) -> Vec<Node> {
@@ -39,9 +39,7 @@ fn the_embedded_tree_is_physics_lsp_with_the_tables_values() {
         eprintln!("skipping: RBR_NGP_PHYSICS not set");
         return;
     };
-    let mut zip = rbz::open(&path).unwrap();
-    let mut text = String::new();
-    rbz::by_name(&mut zip, "Physics/physics.lsp").unwrap().read_to_string(&mut text).unwrap();
+    let text = String::from_utf8(rbz::read_from(&path, "Physics/physics.lsp").unwrap()).unwrap();
     let file = root_of(&lsp::parse(&text).unwrap());
     let ours = root_of(&world::nodes());
     assert_eq!(file.len(), ours.len(), "the root group's items");
@@ -69,7 +67,7 @@ fn the_embedded_tree_is_physics_lsp_with_the_tables_values() {
     let (want, got) = (manager(&file), manager(&ours));
     assert_eq!(want.keys().collect::<Vec<_>>(), got.keys().collect::<Vec<_>>(), "the material entries");
     let words = std::env::var_os("RBR_NGP_DLL")
-        .and_then(|dll| ngp::parse(&std::fs::read(dll).ok()?).ok())
+        .and_then(|_| ngp::load(&Data::new("", None)).ok())
         .map(|t| t.stage[0].iter().map(|&(offset, _)| offset).collect::<BTreeSet<u32>>());
     let mut same = 0;
     for (name, body) in &want {

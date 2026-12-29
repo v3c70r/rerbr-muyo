@@ -1,8 +1,11 @@
+pub mod assembly;
 pub mod bank;
 pub mod control;
 pub mod corridor;
 pub mod geometry;
+pub mod gltf;
 pub mod ini;
+pub mod iri;
 pub mod materials;
 pub mod mesh;
 pub mod objects;
@@ -13,3 +16,4 @@ pub mod road;
 pub mod stage;
 pub mod surfaces;
 pub mod textures;
+pub mod trees;

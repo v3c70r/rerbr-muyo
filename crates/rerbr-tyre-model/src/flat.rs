@@ -2,14 +2,13 @@
 //! brush ([`crate::wheel::Brush`]) carries once it is given a rim ([`crate::wheel::Brush::with_flat`]); a tyre without
 //! one is the tyre as it was, bit for bit.
 //!
-//! **The rim.** The section height `h` is the outer radius less the rim's. The tyre's wall can be squeezed to a crushed
-//! layer between the rim's edge and the ground (the tread, the belt and the plies under the flange): `BOTTOM_MARGIN` of
-//! `h` (G: DOT 139's plunger test stops "when the plunger bottoms out against the rim", `gent-walter-2006` ch. 17; a
-//! low-profile tyre's crushed layer is 20-25 mm, a quarter of a 94 mm section). Past that deflection `d_b = (1 - margin) h`
-//! the crushed layer takes the load as a spring of [`RIM_OVER_TYRE`] times the tyre's own vertical stiffness (G: a
+//! **The rim.** The section height `h` is the outer radius less the rim's at the bead seat. The rim's edge stands
+//! [`FLANGE`] above the seat, and the tyre's wall can be squeezed to a crushed layer between it and the ground (the
+//! tread, the belt and the folded wall), [`CRUSHED_LAYER`]. Past that deflection `d_b = h - flange - layer` the crushed
+//! layer takes the load as a spring of [`RIM_OVER_TYRE`] times the tyre's own vertical stiffness (G: a
 //! confined rubber layer 20-25 mm thick under a flange line of about 0.1 m by 0.02 m at 20 MPa is 1.7 MN/m, 5 times a
-//! rally tyre's 0.37 MN/m). The wheel's rolling radius is the outer radius while the tyre is whole and falls to the
-//! rim's plus the crushed layer, `r_rim + margin h`, as the air goes (a flat tyre's loaded radius).
+//! rally tyre's 0.37 MN/m). The wheel goes on rolling the length of the tyre's belt, which hardly stretches: its rolling
+//! radius falls by [`ROLLING_LOSS`] only, whatever its hub's height.
 //!
 //! **The pinch.** The energy stored in the crushed layer, `E = K_rim (d - d_b)^2 / 2`, against [`PINCH_ENERGY`]: the
 //! 1950 in lb (220 J) DOT 139 sets as the least energy a passenger tyre's tread must take in the plunger test without
@@ -25,10 +24,17 @@
 
 use crate::loose::Loose;
 use crate::pressure::Factors;
-use crate::wheel::{BrushCompound, Surface};
+use crate::wheel::{rolling_pressure, BrushCompound, Surface};
 
-/// The share of the section height the crushed layer keeps at the bottom of the rim's squeeze (G).
-pub const BOTTOM_MARGIN: f64 = 0.25;
+/// The height of a rim's flange over its bead seat, m ("rims have a constant flange height of 17.5mm", `gent-walter-2006`
+/// ch. 5).
+pub const FLANGE: f64 = 0.0175;
+/// The thickness of the crushed layer under the flange, m: a rallycross 225/640 D17 on a plate meets its rim at 57-62 mm
+/// of its 104 mm section (`kth-2015-rallycross-jump-simulation` Fig. 3, read off the plot), which leaves 25-30 mm.
+pub const CRUSHED_LAYER: f64 = 0.0275;
+/// The rolling radius a tyre loses with all its air: 0.9 % for 46 % of the pressure, 260 to 140 kPa, a passenger car's
+/// tyre ("The measurement of dynamic radii for passenger car tyre", fig. 3, IOP Conf. Ser. 252, 2017), carried on in a line.
+pub const ROLLING_LOSS: f64 = 0.02;
 /// The crushed layer's stiffness over the tyre's vertical stiffness (G).
 pub const RIM_OVER_TYRE: f64 = 5.0;
 /// The crushed layer's energy at which the wall is cut, J: DOT 139's least plunger energy, 1950 in lb.
@@ -79,7 +85,7 @@ impl Flat {
 
     /// The deflection at which the rim's edge takes the load, m.
     pub fn bottom(&self, radius: f64) -> f64 {
-        (1.0 - BOTTOM_MARGIN) * self.section(radius)
+        (self.section(radius) - FLANGE - CRUSHED_LAYER).max(MIN_SECTION)
     }
 
     pub fn rim_stiffness(&self) -> f64 {
@@ -112,14 +118,9 @@ impl Flat {
         }
     }
 
-    /// The wheel's rolling radius, m: the outer radius whole, the rim's plus the crushed layer flat.
-    pub fn rolling_radius(&self, radius: f64) -> f64 {
-        let d = self.deflation();
-        if d == 0.0 {
-            return radius;
-        }
-        let flat = self.rim_radius + BOTTOM_MARGIN * self.section(radius);
-        radius - d * (radius - flat).max(0.0)
+    /// The share of the whole tyre's rolling radius left.
+    pub fn rolling_share(&self) -> f64 {
+        1.0 - ROLLING_LOSS * self.deflation()
     }
 
     /// Start a leak of time constant `tau` s (no effect on a tyre that already leaks).
@@ -134,7 +135,7 @@ impl Flat {
         if self.tau <= 0.0 || self.kpa <= 0.0 {
             return false;
         }
-        self.kpa *= (-dt / self.tau).exp();
+        self.kpa *= libm::exp(-dt / self.tau);
         if self.kpa < 1e-3 * self.built_kpa {
             self.kpa = 0.0;
         }
@@ -160,6 +161,8 @@ impl Flat {
         c.calibration.cx0 = base.calibration.cx0 * is.cx / was.cx;
         c.carcass_y = base.carcass_y * is.carcass_y / was.carcass_y;
         c.half_length = base.half_length * was.pressure_kpa / is.pressure_kpa;
+        c.dpi = is.dpi;
+        c.rolling_pressure = rolling_pressure(self.reference_kpa, self.kpa);
         c.vertical.stiffness = base.vertical.stiffness * is.vertical / was.vertical;
         let loose = base_loose.map(|(cy, cx)| (cy * is.cy / was.cy, cx * is.cx / was.cx));
         (c, loose)
@@ -180,16 +183,15 @@ pub fn leak_time_constant(ratio: f64) -> f64 {
 
 /// The rim's friction on `surface`: [`RIM_FRICTION`] by the two classes' blend, less the wet loss.
 pub fn rim_friction(surface: &Surface) -> f64 {
-    let of = |class: u32| {
-        if class == crate::tuning::ICE_CLASS && surface.soil_depth > 0.0 {
+    let of = |k: usize| {
+        let class = surface.class[k];
+        if class == crate::loose::ICE_CLASS && surface.is_soil(k) {
             RIM_FRICTION[6]
         } else {
             RIM_FRICTION.get(class as usize).filter(|_| class <= 5).copied().unwrap_or(RIM_FRICTION[0])
         }
     };
-    let b = f64::from(surface.blend.clamp(0.0, 1.0));
-    let mu = of(surface.class[0]) * (1.0 - b) + of(surface.class[1]) * b;
-    mu * (1.0 - RIM_WET_LOSS * f64::from(surface.wetness.clamp(0.0, 1.0)))
+    surface.mean(|k| of(k) * (1.0 - RIM_WET_LOSS * f64::from(surface.wetness[k])))
 }
 
 #[cfg(test)]
@@ -202,11 +204,13 @@ mod tests {
     }
 
     #[test]
-    fn the_rim_takes_the_load_at_three_quarters_of_the_section_and_the_pinch_grows_with_the_crush() {
+    fn the_rim_meets_the_ground_where_a_measured_one_does_and_the_pinch_grows_with_the_crush() {
         let f = flat();
-        let (radius, h) = (0.3226, 0.094);
-        assert!((f.bottom(radius) - 0.75 * h).abs() < 1e-12);
-        assert_eq!((f.rim_force(0.05, radius), f.pinch(0.05, radius, f64::INFINITY)), (0.0, 0.0));
+        let radius = 0.3226;
+        // The rallycross 225/640 D17 on a plate: 57-62 mm.
+        let bottom = Flat::new(0.2159, 160.0, 160.0, 270_000.0).bottom(0.320);
+        assert!((0.057..0.062).contains(&bottom), "{bottom}");
+        assert_eq!((f.rim_force(0.045, radius), f.pinch(0.045, radius, f64::INFINITY)), (0.0, 0.0));
         let (a, b) = (
             f.pinch(f.bottom(radius) + 0.01, radius, f64::INFINITY),
             f.pinch(f.bottom(radius) + 0.02, radius, f64::INFINITY),
@@ -230,15 +234,15 @@ mod tests {
         }
         assert!((f.kpa - 220.0 * (-1.0f64).exp()).abs() < 1e-6, "{}", f.kpa);
         assert!(leak_time_constant(2.0) < leak_time_constant(1.2) && leak_time_constant(100.0) == LEAK_TAU_FAST);
-        assert!(f.deflation() > 0.6 && f.rolling_radius(0.3226) < 0.3226);
+        assert!(f.deflation() > 0.6 && f.rolling_share() < 1.0);
         let mut flat = flat();
         flat.set_deflation(1.0);
-        assert!((flat.rolling_radius(0.3226) - (0.2286 + 0.25 * 0.094)).abs() < 1e-9);
+        assert_eq!(flat.rolling_share(), 1.0 - ROLLING_LOSS);
     }
 
     #[test]
     fn a_rim_grips_least_on_ice_and_less_wet() {
-        let surface = |class, wetness| Surface { class: [class; 2], wetness, ..Surface::default() };
+        let surface = |class, wetness| Surface { class: [class; 2], wetness: [wetness; 2], ..Surface::default() };
         assert!(rim_friction(&surface(2, 0.0)) > rim_friction(&surface(1, 0.0)));
         assert!(rim_friction(&surface(5, 0.0)) < 0.1);
         assert!(rim_friction(&surface(2, 1.0)) < rim_friction(&surface(2, 0.0)));

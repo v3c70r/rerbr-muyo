@@ -11,6 +11,8 @@
 //! way from the game's (a pedal resting at the other end) sets its channel's invert (`input.ini`'s,
 //! `Bindings::invert`).
 
+mod gamepad;
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -18,12 +20,13 @@ use egui::{Align, ComboBox, DragValue, Layout, RichText, Ui};
 use rbr_formats::car_pack::SLOT;
 use rbr_formats::rsf::settings::{personal, Sources};
 use rbr_formats::saves::action_map::Object;
+use rbr_formats::saves::edit_text;
 use rbr_gameplay::poll::Invert;
-use rbr_gameplay::race_options::DriverAids;
 use rbr_gameplay::steering;
 use rbr_input::bindings::{self, Action, Bindings, Device, PadInput};
 use rbr_input::devices::{values, Joysticks};
 use rbr_input::ffb;
+use rbr_input::shifter::Shifting;
 use rbr_input::soft_lock::SoftLock;
 use rbr_input::wheel_rotation::{self, Wheel};
 use rbr_render::hud::ffb_page::SMOOTHING_HELP;
@@ -64,7 +67,7 @@ const WHEEL: [(Action, &str); 5] = [
 ];
 
 /// The shifter rows.
-const SHIFTER: [(Action, &str); 9] = [
+const SHIFTER: [(Action, &str); 10] = [
     (Action::GearUp, "Shift up"),
     (Action::GearDown, "Shift down"),
     (Action::Reverse, "Reverse"),
@@ -74,6 +77,7 @@ const SHIFTER: [(Action, &str); 9] = [
     (Action::Gear4, "4th"),
     (Action::Gear5, "5th"),
     (Action::Gear6, "6th"),
+    (Action::Gear7, "7th"),
 ];
 
 /// How often the joysticks are looked for again while nothing is being set (a wheel plugged in).
@@ -126,9 +130,7 @@ fn ffb_ui(rows: &mut Rows, ffb: &mut ffb::Options, settings: &Path, read_only: b
 
 /// Writes `key` (the strength, the smoothing) into the settings file's `[ffb]`, the rest of the file kept.
 fn write_ffb(settings: &Path, key: &str, value: &str) {
-    let file = std::fs::read_to_string(settings).unwrap_or_default();
-    let text = rbr_formats::ini::set_value(&file, "ffb", key, value);
-    if let Err(e) = std::fs::write(settings, text) {
+    if let Err(e) = edit_text(settings, |file| rbr_formats::ini::set_value(file, "ffb", key, value)) {
         eprintln!("launcher: {}: {e}", settings.display());
     }
 }
@@ -261,8 +263,7 @@ fn car_display(key: &str, cars: &[Car]) -> String {
 
 /// Writes `cars` into the settings file's `[ffb_cars]` section, the rest of the file kept.
 fn write_ffb_cars(settings: &Path, cars: &ffb::CarSensitivity) {
-    let file = std::fs::read_to_string(settings).unwrap_or_default();
-    if let Err(e) = std::fs::write(settings, cars.replace_in(&file)) {
+    if let Err(e) = edit_text(settings, |file| cars.replace_in(file)) {
         eprintln!("launcher: {}: {e}", settings.display());
     }
 }
@@ -456,6 +457,7 @@ pub fn unbound(bindings: &Bindings) -> bool {
 }
 
 pub struct ControlsPage {
+    pub(crate) gamepad: gamepad::Gamepad,
     capture: Option<Capture>,
     /// The page was shown at the first start, for a wheel nothing drives from yet.
     offered: bool,
@@ -478,6 +480,7 @@ pub struct ControlsPage {
 impl ControlsPage {
     pub fn new() -> ControlsPage {
         ControlsPage {
+            gamepad: gamepad::Gamepad::default(),
             capture: None,
             offered: false,
             joysticks: None,
@@ -515,19 +518,15 @@ impl ControlsPage {
     }
 
     /// A key pressed while a binding is being set: Escape cancels it, any other bindable key sets a
-    /// key binding. Whether the bindings changed.
-    pub fn key(&mut self, bindings: &mut Bindings, key: KeyCode) -> bool {
+    /// key binding.
+    pub fn key(&mut self, bindings: &mut Bindings, key: KeyCode) {
         match self.capture {
-            _ if key == KeyCode::Escape => {
-                self.capture = None;
-                false
-            }
+            _ if key == KeyCode::Escape => self.capture = None,
             Some(Capture::Key(action)) if bindings::bindable(key) => {
                 bindings.actions[action as usize].key = Some(key);
                 self.capture = None;
-                true
             }
-            _ => false,
+            _ => {}
         }
     }
 
@@ -619,7 +618,19 @@ impl ControlsPage {
         self.connected().into_iter().map(|(_, name)| name).collect()
     }
 
-    /// The page: the connected devices, the wheel, the shifter, the aids and the force feedback in two columns, the
+    /// Follow the same axis pair as the drive. A wheel or an unplugged device leaves the preview manual.
+    fn stick_travel(&self, bindings: &Bindings) -> Option<f32> {
+        let joysticks = self.joysticks.as_ref()?;
+        let pad = bindings.steering_axis()?;
+        let Object::Axis(axis) = pad.object else { return None };
+        let k = (0..joysticks.len()).find(|&k| joysticks.device(k) == pad.device && !joysticks.lost[k])?;
+        let partner = joysticks.stick_partner(k, axis)?;
+        let x = live_value(bindings, Action::SteerLeft, self.read(pad)?);
+        let y = self.read(PadInput { object: Object::Axis(partner), ..pad })?;
+        Some(steering::stick_travel(x, y))
+    }
+
+    /// The page: the connected devices, the wheel, the shifter and the force feedback in two columns, the
     /// keyboard and "Reset all" under them.
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
@@ -627,7 +638,7 @@ impl ControlsPage {
         ui: &mut Ui,
         bindings: &mut Bindings,
         ffb: &mut ffb::Options,
-        aids: &mut DriverAids,
+        auto_gears: &mut bool,
         head_gasket: &mut i32,
         ffb_cars: &mut ffb::CarSensitivity,
         ffb_load: &ffb::Loads,
@@ -639,6 +650,11 @@ impl ControlsPage {
         settings: &Path,
         read_only: bool,
     ) {
+        if self.gamepad.open {
+            let travel = self.stick_travel(bindings);
+            self.gamepad.ui(ui, &mut bindings.steering, travel);
+            return;
+        }
         let pads = self.pads();
         if pads.is_empty() {
             ui.label(
@@ -654,7 +670,7 @@ impl ControlsPage {
         ui.add_space(8.0);
         responsive::stacks(ui, responsive::PANE, |ui, group| match group {
             0 => {
-                kit::group_label(ui, "Wheel and pedals", None);
+                kit::group_label(ui, "Steering and pedals", None);
                 kit::panel(ui, |rows| {
                     self.pad_rows(rows, bindings, WHEEL);
                     invert_ui(rows, bindings);
@@ -662,27 +678,24 @@ impl ControlsPage {
                     rows.switch_row("Rev lights", Some(REV_LIGHTS_HELP), &mut ffb.rev_lights);
                 });
                 ui.add_space(14.0);
-                kit::group_label(ui, "Wheel buttons", None);
-                kit::panel(ui, |rows| self.pad_rows(rows, bindings, BUTTONS));
-                ui.add_space(14.0);
-                if kit::group_label(ui, "Gamepad stick and keys", Some("Defaults")) {
-                    bindings.steering = steering::Settings::default();
+                if gamepad::entry(ui, &mut bindings.steering) {
+                    self.capture = None;
+                    self.gamepad.open = true;
+                    // The player's own values are not left hidden.
+                    self.gamepad.advanced |= bindings.steering.stick.feel().is_none();
                 }
-                kit::panel(ui, |rows| steering_ui(rows, &mut bindings.steering));
+                ui.add_space(14.0);
+                kit::group_label(ui, "Buttons", None);
+                kit::panel(ui, |rows| self.pad_rows(rows, bindings, BUTTONS));
             }
             _ => {
                 kit::group_label(ui, "Shifter", None);
                 kit::panel(ui, |rows| {
+                    shifting_ui(rows, &mut bindings.shifting, auto_gears);
                     self.pad_rows(rows, bindings, SHIFTER);
-                    shifter_ui(rows, bindings);
                 });
                 ui.add_space(4.0);
                 kit::hint(ui, "With gears bound and Neutral not, letting go of the H-shifter selects neutral.");
-                ui.add_space(14.0);
-                if kit::group_label(ui, "Driver aids", Some("Game defaults")) {
-                    *aids = DriverAids::default();
-                }
-                kit::panel(ui, |rows| aids_ui(rows, aids));
                 ui.add_space(14.0);
                 kit::group_label(ui, "Car", None);
                 kit::panel(ui, |rows| head_gasket_ui(rows, head_gasket));
@@ -734,7 +747,7 @@ impl ControlsPage {
         let steering = action == Action::SteerLeft;
         let capturing = matches!(&self.capture, Some(Capture::Pad(c)) if c.action == action);
         let text = if capturing {
-            Some(if steering { "turn the wheel left…" } else { "move it…" }.to_owned())
+            Some(if steering { "steer left…" } else { "move it…" }.to_owned())
         } else if steering {
             Some(steering_label(bindings, connected)).filter(|t| t != "-")
         } else {
@@ -784,23 +797,7 @@ impl ControlsPage {
     /// wheel when changed, and by the viewer when a drive starts.
     fn rotation_ui(&mut self, rows: &mut Rows, ffb: &mut ffb::Options, car: Option<(&str, Option<u16>)>) {
         let mut commit = false;
-        row_tip(rows, "Steering rotation", ROTATION_HELP, |ui| {
-            const MODES: [(Option<bool>, &str); 3] =
-                [(None, "Wheel as it is"), (Some(false), "Same for every car"), (Some(true), "Each car's own, up to")];
-            let mut mode = ffb.rotation.map(|_| ffb.rotation_per_car);
-            let mut degrees = ffb.rotation.unwrap_or(900);
-            if let Some(per_car) = mode {
-                commit |= degrees_ui(ui, &mut degrees, "");
-                ffb.rotation_per_car = per_car;
-            }
-            let name = MODES.iter().find(|(m, _)| *m == mode).map_or("", |(_, n)| n);
-            ComboBox::from_id_salt("rotation").selected_text(name).show_ui(ui, |ui| {
-                for (m, n) in MODES {
-                    commit |= ui.selectable_value(&mut mode, m, n).changed();
-                }
-            });
-            ffb.rotation = mode.map(|_| degrees);
-        });
+        row_tip(rows, "Steering rotation", ROTATION_HELP, |ui| commit = rotation_choice(ui, ffb));
         row_tip(rows, "Lock stop", LOCK_STOP_HELP, |ui| {
             let mut soft = ffb.wheel_rotation.is_some();
             let mut degrees = ffb.wheel_rotation.unwrap_or(900);
@@ -1024,6 +1021,24 @@ fn degrees_ui(ui: &mut Ui, degrees: &mut u16, prefix: &str) -> bool {
     (r.changed() && !r.dragged()) || r.drag_stopped()
 }
 
+/// Which rotation the wheel gets, and its degrees; whether the choice settled on a new one.
+fn rotation_choice(ui: &mut Ui, ffb: &mut ffb::Options) -> bool {
+    const MODES: [(Option<bool>, &str); 3] =
+        [(None, "Wheel as it is"), (Some(false), "Same for every car"), (Some(true), "Each car's own, up to")];
+    let mut mode = ffb.rotation.map(|_| ffb.rotation_per_car);
+    let mut degrees = ffb.rotation.unwrap_or(900);
+    let mut commit = mode.is_some() && degrees_ui(ui, &mut degrees, "");
+    let name = MODES.iter().find(|(m, _)| *m == mode).map_or("", |(_, n)| n);
+    ComboBox::from_id_salt("rotation").selected_text(name).show_ui(ui, |ui| {
+        for (m, n) in MODES {
+            commit |= ui.selectable_value(&mut mode, m, n).changed();
+        }
+    });
+    ffb.rotation = mode.map(|_| degrees);
+    ffb.rotation_per_car = mode.unwrap_or(ffb.rotation_per_car);
+    commit
+}
+
 /// What the selected car, `car` (its name and lock, degrees, when its setup loaded), gets from the rotation settings,
 /// worked out as the drive does (`ffb::Options::rotation_for`, `SoftLock::new`); `settable` when a wheel's driver
 /// takes the rotation.
@@ -1068,23 +1083,23 @@ const LOCK_STOP_HELP: &str = "How the wheel stops at full lock. Wheel stops itse
      own software (often 900°): ReRBR reaches full lock earlier and pushes the wheel back past it. A steering rotation \
      above it, say a car of 1050 on a 900 wheel, reaches full lock at the wheel's end.";
 
-fn shifter_ui(rows: &mut Rows, bindings: &mut Bindings) {
-    let shifter = &mut bindings.shifter;
-    rows.switch_row("Advanced H-shifter", Some("A gear needs the clutch or matched revs"), &mut shifter.advanced)
-        .on_hover_text(
-            "With gears 1-6 and reverse bound to the shifter. Off: the gears select at once, as NGP has them. \
-             The Drive page's Gearbox picks each car's: an H-pattern car drives without Clutch Help and the \
-             automatic gearbox, a sequential one (every car until picked) keeps both and shifts as before. The \
-             grind plays RBRControls' Shifter_Error.wav from the RSF folder.",
-        );
-    if !shifter.advanced {
-        return;
+/// How the player shifts, and what goes with it: the automatic gears are simplified shifting's.
+fn shifting_ui(rows: &mut Rows, shifting: &mut Shifting, auto_gears: &mut bool) {
+    const MODES: [(Shifting, &str); 2] = [(Shifting::Simplified, "Simplified"), (Shifting::Realistic, "Realistic")];
+    rows.row("Shifting", |ui| kit::segmented(ui, "shifting", shifting, &MODES)).on_hover_text(SHIFTING_HELP);
+    match shifting {
+        Shifting::Simplified => {
+            rows.hint("Every gear goes in at once, by the lever or the buttons. The clutch is worked for you.");
+            rows.switch_row("Automatic gears", None, auto_gears).on_hover_text("Shifts up and down for you");
+        }
+        Shifting::Realistic => rows.hint("The car's own gearbox, H-pattern or sequential. You work the clutch."),
     }
-    rows.row("Clutch threshold", |ui| {
-        ui.add(egui::Slider::new(&mut shifter.clutch_threshold, 0.0..=0.95))
-            .on_hover_text("How far the clutch pedal must be pressed to count as in");
-    });
 }
+
+const SHIFTING_HELP: &str = "Realistic: an H-pattern car shifts by the lever, with the clutch or matched revs, a \
+     sequential one by gear up and gear down. It needs a clutch pedal to pull away. Without a lever, gear up and gear \
+     down shift an H-pattern car too, in the time a driver takes. A car that does not say its gearbox is sequential \
+     until you pick one on the Drive page. The farther the revs are off, the higher the grind sounds.";
 
 /// NGP's `headGasketDurability` with RSF's "Engine head gasket durability fix" on, as its install has it.
 const HEAD_GASKET_FIX: i32 = 10;
@@ -1092,42 +1107,6 @@ const HEAD_GASKET_FIX: i32 = 10;
 /// What the head gasket fix does.
 const HEAD_GASKET_HELP: &str = "RSF's fix: the head gasket wears 10 times slower, so realistic damage no longer kills \
      the engine unexpectedly. Off is NGP's default.";
-
-/// The game's gearbox aids (its English labels, `bstrings.eng`); "Game defaults" is the group's link. A car with an
-/// H-pattern gearbox under the advanced H-shifter drives without the automatic gearbox and clutch help.
-fn aids_ui(rows: &mut Rows, aids: &mut DriverAids) {
-    const H_PATTERN: &str = "; off for a car whose gearbox is H-pattern under the advanced H-shifter";
-    let list = [
-        ("Automatic gearbox", &mut aids.auto_gears, format!("Shifts up and down for you{H_PATTERN}")),
-        ("Gear Protection", &mut aids.gear_guard, "Stops a shift into a gear that would over-rev".into()),
-        ("Neutral Lock", &mut aids.neutral_lock, "Keeps the gearbox from slipping into neutral".into()),
-        ("Clutch Help", &mut aids.clutch_help, format!("Works the clutch for you when you shift{H_PATTERN}")),
-    ];
-    for (label, value, tip) in list {
-        rows.switch_row(label, None, value).on_hover_text(tip);
-    }
-}
-
-/// The head gasket fix (NGP's `headGasketDurability`, 1 off).
-/// The steering of a gamepad stick and of the keys (`[steering]`, `rbr_gameplay::steering`): the stick's dead zone,
-/// saturation, turn and return times and speed curve, the keys' turn and return times. A wheel is not filtered.
-fn steering_ui(rows: &mut Rows, steering: &mut steering::Settings) {
-    let percent = |rows: &mut Rows, label: &str, value: &mut f32, range, help: &str| {
-        rows.row(label, |ui| {
-            ui.add(DragValue::new(value).range(range).speed(0.5).fixed_decimals(0).suffix(" %")).on_hover_text(help)
-        });
-    };
-    percent(rows, "Stick dead zone", &mut steering.stick_dead_zone, 0.0..=50.0, STICK_DEAD_ZONE_HELP);
-    percent(rows, "Stick saturation", &mut steering.stick_saturation, 50.0..=100.0, STICK_SATURATION_HELP);
-    seconds_row(rows, "Stick turn time", &mut steering.stick.rates.rise, TURN_HELP);
-    seconds_row(rows, "Stick return time", &mut steering.stick.rates.fall, RETURN_HELP);
-    let mut curve = steering.stick.curve * 100.0;
-    percent(rows, "Stick speed curve", &mut curve, steering::CURVE_RANGE, CURVE_HELP);
-    steering.stick.curve = curve / 100.0;
-    seconds_row(rows, "Key turn time", &mut steering.keys.rise, TURN_HELP);
-    seconds_row(rows, "Key return time", &mut steering.keys.fall, RETURN_HELP);
-    rows.hint("A gamepad stick and the keys steer through these. A wheel steers as it is turned.");
-}
 
 /// A rate (per second, `steering::RATE_RANGE`) shown and set as the seconds it takes across the whole lock.
 fn seconds_row(rows: &mut Rows, label: &str, rate: &mut f32, help: &str) {
@@ -1142,14 +1121,10 @@ fn seconds_row(rows: &mut Rows, label: &str, rate: &mut f32, help: &str) {
     });
 }
 
-const STICK_DEAD_ZONE_HELP: &str = "How far the stick moves from the centre before the wheels turn.";
-const STICK_SATURATION_HELP: &str = "How far the stick moves for full lock: below 100 %, before the stick's end.";
 const TURN_HELP: &str = "How long the wheels take from straight ahead to full lock.";
 const RETURN_HELP: &str = "How long the wheels take from full lock back to straight ahead.";
-const CURVE_HELP: &str = "How much of the stick's travel goes to small angles at speed: 0 % follows the stick \
-                          straight, 100 % is fitted to the lock drivers use at each speed. Full lock stays at the \
-                          stick's end at every speed, and a slide counts as slower.";
 
+/// The head gasket fix (NGP's `headGasketDurability`, 1 off).
 fn head_gasket_ui(rows: &mut Rows, head_gasket: &mut i32) {
     let mut fix = *head_gasket > 1;
     if rows.switch_row("Head gasket durability fix", None, &mut fix).on_hover_text(HEAD_GASKET_HELP).changed() {
@@ -1187,27 +1162,30 @@ impl crate::Form {
         let settings = self.paths.settings.clone();
         let (read_only, car) = (self.read_only, self.car);
         let car_lock = self.setup.steering_lock().map(wheel_rotation::car_degrees);
-        let physical = self.drive_physics() == crate::physics::PhysicsProfile::Physical;
-        egui::ScrollArea::vertical().id_salt("controls").auto_shrink([false, false]).show(ui, |ui| {
-            kit::body(ui, |ui| {
-                self.controls.ui(
-                    ui,
-                    &mut self.bindings,
-                    &mut self.ffb,
-                    &mut self.options.aids,
-                    &mut self.head_gasket,
-                    &mut self.ffb_cars,
-                    &self.ffb_load,
-                    &self.catalog.cars,
-                    car,
-                    car_lock,
-                    physical,
-                    &root,
-                    &settings,
-                    read_only,
-                )
-            })
-        });
+        let physical = self.drive_physics().is_physical();
+        egui::ScrollArea::vertical()
+            .id_salt(("controls", self.controls.gamepad.open))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                kit::body(ui, |ui| {
+                    self.controls.ui(
+                        ui,
+                        &mut self.bindings,
+                        &mut self.ffb,
+                        &mut self.options.aids.auto_gears,
+                        &mut self.head_gasket,
+                        &mut self.ffb_cars,
+                        &self.ffb_load,
+                        &self.catalog.cars,
+                        car,
+                        car_lock,
+                        physical,
+                        &root,
+                        &settings,
+                        read_only,
+                    )
+                })
+            });
     }
 }
 
@@ -1260,15 +1238,54 @@ mod tests {
             "Full lock at your wheel's own end, whatever it is set to."
         );
     }
+
+    /// A choice picked in "Steering rotation" stays, also from one rotation to the other.
+    #[test]
+    fn a_picked_rotation_choice_stays() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut ffb = ffb::Options::default();
+        let mut click = |label: &str| {
+            let mut frame = |events| {
+                let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0)));
+                let input = egui::RawInput { screen_rect, events, ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| _ = rotation_choice(ui, &mut ffb));
+                out.textures_delta.clear();
+                out
+            };
+            frame(vec![]);
+            let at = frame(vec![]).shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.rect.center().to_vec2()),
+                _ => None,
+            });
+            let pos = at.unwrap_or_else(|| panic!("no {label}"));
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let button = egui::PointerButton::Primary;
+                frame(vec![egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]);
+            }
+            (ffb.rotation, ffb.rotation_per_car)
+        };
+        let (own, same, wheel) = ("Each car's own, up to", "Same for every car", "Wheel as it is");
+        let mut shown = wheel;
+        for (pick, want) in [(own, (Some(900), true)), (same, (Some(900), false)), (own, (Some(900), true))] {
+            click(shown);
+            assert_eq!(click(pick), want, "{shown} to {pick}");
+            shown = pick;
+        }
+        click(shown);
+        assert_eq!(click(wheel).0, None);
+    }
+
     use rbr_input::bindings::Device;
 
     const G923: Device = Device { vendor: 0x046d, product: 0xc266, index: 0 };
 
-    /// The per-car hover: each surface with 20 s of driving, at the car's own sensitivity there.
+    /// The per-car hover: each surface with 60 s of driving, at the car's own sensitivity there.
     #[test]
     fn the_per_car_hover_says_how_often_the_wheel_maxed_out() {
         let loads = ffb::Loads::parse(
-            "[ffb_load]\nrsf-81 gravel = 0,0,0,0,0,0,0,0,200\nrsf-81 tarmac = 0,300\nrsf-81 snow = 10\n",
+            "[ffb_load]\nrsf-81 gravel = 0,0,0,0,0,0,0,0,600\nrsf-81 tarmac = 0,600\nrsf-81 snow = 10\n",
         );
         // x 42.5 maxes out at 30 %, not at 100 %; snow has 1 s only.
         assert_eq!(

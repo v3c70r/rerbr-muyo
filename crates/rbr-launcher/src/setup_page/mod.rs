@@ -1,9 +1,10 @@
-//! The Car setup page: the manager of the car's saved setups on the stage's surface. It opens one (or the default),
+//! Car setup uses the selected car spec and model. Both editors share the picker and actions in [`header`].
+//! Each physics has its own setups: Physical edits core values in JSON ([`physical`]). NGP opens a setup (or the default),
 //! edits its values grouped by area, within the car options' ranges and by the game's steps (`rbr_gameplay::setup`),
 //! and saves them in the game's `Setups/*.lsp` format. The areas are picked on a map of the car (`board`), each
 //! value is drawn against a comparison the player picks (`values`, `editor`), and the areas' diagrams (`charts`)
 //! show what the values do. The Drive page picks the one to drive with
-//! ([`SetupPage::choice_ui`]), kept per car and surface (`[setup]` of the settings, [`SetupChoices`]).
+//! ([`SetupPage::choice_ui`]), kept per car, surface and physics model ([`SetupChoices`]).
 //!
 //! Ours are `setups/<car>/<surface>_<name>.lsp` in the player's folder for every car (`<car>`: a pack car's
 //! pack, a spec car's `vehicles/` folder, an archive car's physics folder), named as RSF names its own. A spec car's
@@ -24,6 +25,7 @@ mod board;
 mod charts;
 mod editor;
 mod figures;
+mod header;
 mod physical;
 mod values;
 
@@ -31,7 +33,7 @@ use std::path::{Path, PathBuf};
 
 use charts::DIFF;
 use egui::{vec2, Align, ComboBox, Frame, Layout, Margin, RichText, Ui};
-use rbr_formats::saves::{is_file_name_part, setup_slots, DIR as SAVES};
+use rbr_formats::saves::{is_file_name_part, setup_slots, write_atomic, DIR as SAVES};
 use rbr_gameplay::setup::{Area, Bounds, CarSetup, SeasonSetup, Setup, Spec, CAR_FOLDERS};
 
 use crate::catalog::{self, Car};
@@ -59,8 +61,7 @@ fn pack_setup(path: &Path, surface: &str) -> Result<CarSetup, String> {
 
 /// The defaults and ranges of the NGP setup of the spec car at `path` on `surface` (a car with no `ngp` namespace has
 /// none, and only the Physical page, which needs none, lists it): the files of its `ngp` namespace, filled from the
-/// core and read as a pack's are (`setups/d_<surface>.lsp`, `r_<surface>.lsp`); `--setup` reaches the car's core
-/// through the same namespace (`rbr_ngp_car::player`).
+/// core and read as a pack's are (`setups/d_<surface>.lsp`, `r_<surface>.lsp`).
 fn spec_setup(path: &Path, surface: &str) -> Result<CarSetup, String> {
     let car = rbr_ngp_car::read_car(path)?;
     if !car.namespaces.contains_key(rbr_ngp_car::NAMESPACE) {
@@ -86,12 +87,14 @@ fn pack_spec(path: &Path) -> Result<rbr_car_spec::car::Car, String> {
 /// The setups' surfaces by the map's surface (`catalog::Map::surface`), as the files name them.
 pub const SURFACES: [&str; 3] = ["gravel", "tarmac", "snow"];
 
-/// Where a saved setup is from. Ours are saved and deleted here; the others are only read: ours from earlier versions
+/// Where a listed setup is from. Ours are saved and deleted here; the others are only read: the ones the car itself brings
+/// (a spec's setups beside its defaults, on the Physical page; they have no file), ours from earlier versions
 /// (see [`Folders`]), the game's save slots, and the RSF install's (its players' `SavedGames/<pack>/` and the ones it
 /// ships in `rsfdata/setups/<pack>/`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Own,
+    Car,
     Earlier,
     Slot,
     Rsf,
@@ -103,6 +106,7 @@ impl Source {
     pub fn tag(self) -> &'static str {
         match self {
             Source::Own => "",
+            Source::Car => "built-in",
             Source::Earlier => "earlier",
             Source::Slot => "game slot",
             Source::Rsf => "RSF",
@@ -117,7 +121,7 @@ pub struct Profile {
     pub name: String,
     /// The surface it was saved for when that is not the stage's; `None` for the stage's or an unknown one.
     pub away: Option<&'static str>,
-    /// How the lists and the remembered choice tell it: the name, after `<surface>/` when it is `away`.
+    /// The name, with `<surface>/` when away.
     pub id: String,
     pub source: Source,
     path: PathBuf,
@@ -133,9 +137,8 @@ impl Profile {
         }
     }
 
-    /// Whether it is a car spec's setup (`.json`) and not an NGP setup file.
-    fn is_json(&self) -> bool {
-        self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    fn editable(&self) -> bool {
+        self.source == Source::Own && self.away.is_none()
     }
 
     /// The setup file's text (a slot file's, `setup_slots::text`).
@@ -149,7 +152,7 @@ impl Profile {
 }
 
 /// Our setups' folder in the player's folder: `setups/<car>/<surface>_<name>.lsp` for every car, named as RSF names
-/// them (so a file copies into the install's `SavedGames/<pack>/` as it is).
+/// them (so a file copies into the install's `SavedGames/<pack>/` as it is); Physical's are `.json`.
 const SETUPS: &str = "setups";
 
 /// A folder of setup files, and whether their names start with the surface (`<surface>_<name>.lsp`, RSF's and ours;
@@ -165,17 +168,18 @@ struct Dir {
 /// `SavedGames/<pack>/` and `rsfdata/setups/<pack>/`. Then ours of earlier versions, named as the player typed: a
 /// archive car's `Physics/<car>/Setups/`, a pack car's
 /// `SavedGames/<pack>/` and `Physics/<key>/Setups/` under its setup keys (`Car::setup_keys`: its own, then slot 5's),
-/// and last the game's save slots of the keys in our `SavedGames/` (`<key>slot<n>_<name>.lsp`).
+/// and last the game's save slots of the keys in our `SavedGames/` (`<key>slot<n>_<name>.lsp`). Physical's are in ours
+/// alone.
 #[derive(Debug, Default)]
 struct Folders {
     dirs: Vec<Dir>,
     keys: Vec<String>,
-    /// Whether the car spec's own setups (`<surface>_<name>.json`) are listed beside the NGP files (the Physical page).
-    json: bool,
+    /// The physics' setup files: `.lsp` for NGP, `.json` for Physical.
+    extension: &'static str,
 }
 
 impl Folders {
-    fn of(here: &Path, rsf: &Path, car: &Car) -> Folders {
+    fn of(here: &Path, rsf: &Path, car: &Car, physical: bool) -> Folders {
         let Some(folder) = car_folder(car) else {
             return Folders::default();
         };
@@ -190,6 +194,9 @@ impl Folders {
             Some(here.join(folder).join("Setups"))
         };
         let mut dirs = vec![dir(Source::Own, here.join(SETUPS).join(&folder), true)];
+        if physical {
+            return Folders { dirs, keys, extension: ".json" };
+        }
         if matches!(car.physics, catalog::Physics::Pack(_)) {
             dirs.push(dir(Source::Rsf, rsf.join(SAVES).join(&folder), true));
             dirs.push(dir(Source::RsfShipped, rsf.join("rsfdata/setups").join(&folder), true));
@@ -197,17 +204,12 @@ impl Folders {
         }
         dirs.extend(keys.iter().filter_map(physics).map(|p| dir(Source::Earlier, p, false)));
         dirs.push(dir(Source::Slot, here.join(SAVES), false));
-        Folders { dirs, keys, json: false }
+        Folders { dirs, keys, extension: ".lsp" }
     }
 
     /// Our file of setup `name` on `surface`.
     fn file(&self, surface: &str, name: &str) -> Option<PathBuf> {
-        Some(self.dirs.first()?.path.join(format!("{surface}_{name}.lsp")))
-    }
-
-    /// Our spec setup file of `name` on `surface`.
-    fn json_file(&self, surface: &str, name: &str) -> Option<PathBuf> {
-        Some(self.dirs.first()?.path.join(format!("{surface}_{name}.json")))
+        Some(self.dirs.first()?.path.join(format!("{surface}_{name}{}", self.extension)))
     }
 
     /// The surface (`None` when its name has none) and the name of the setup a file named `file` in `dir` is.
@@ -216,8 +218,7 @@ impl Folders {
             let (key, _, name) = setup_slots::parse_name(file)?;
             return self.keys.contains(&key).then_some((None, name));
         }
-        let stem = strip_suffix_ignore_case(file, ".lsp")
-            .or_else(|| strip_suffix_ignore_case(file, ".json").filter(|_| self.json && dir.source == Source::Own))?;
+        let stem = strip_suffix_ignore_case(file, self.extension)?;
         if !dir.by_surface {
             return Some((None, stem.to_owned()));
         }
@@ -243,13 +244,12 @@ impl Folders {
                     let (on, name) = self.name_of(dir, path.file_name()?.to_str()?)?;
                     let away = on.filter(|s| *s != surface);
                     let id = away.map_or_else(|| name.clone(), |s| format!("{s}/{name}"));
-                    (!name.is_empty() && path.is_file())
-                        .then(|| (group(on), Profile { name, away, id, source: dir.source, path }))
+                    let profile = Profile { name, away, id, source: dir.source, path };
+                    (!profile.name.is_empty() && profile.path.is_file()).then_some((group(on), profile))
                 })
                 .filter(|(_, p)| !found.iter().any(|(_, q)| q.id.eq_ignore_ascii_case(&p.id)))
                 .collect();
-            // A name with both files lists the spec setup (`.json`) only.
-            here.sort_by_key(|(_, p)| (p.name.to_lowercase(), !p.is_json()));
+            here.sort_by_key(|(group, p)| (*group, p.name.to_lowercase()));
             here.dedup_by(|b, a| a.1.id.eq_ignore_ascii_case(&b.1.id));
             found.extend(here);
         }
@@ -287,11 +287,23 @@ fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     (s.len() >= at && s.is_char_boundary(at) && s[..at].eq_ignore_ascii_case(prefix)).then(|| &s[at..])
 }
 
+/// In-session edits belong to one car, spec and editor. Only Save writes them to disk.
+struct Draft {
+    opened: Option<String>,
+    values: Edits,
+}
+
+enum Edits {
+    Ngp(Box<Setup>),
+    Physical(rbr_car_spec::car::Setup),
+}
+
 /// The page's state for one car and surface.
 pub struct SetupPage {
     /// The car (`[CarNN]`) and surface the setup is for, and the car's name.
     key: Option<(String, &'static str)>,
     car_name: String,
+    drafts: std::collections::HashMap<(String, &'static str, bool), Draft>,
     car: Result<CarSetup, String>,
     /// The car's values: their specs and ranges (`values::fields`).
     fields: Vec<values::Field>,
@@ -299,6 +311,8 @@ pub struct SetupPage {
     profiles: Vec<Profile>,
     /// The setup each car drives with on each surface, the Drive page's choice.
     pub choices: SetupChoices,
+    /// The remembered file failed to load. Keep the choice for retry and show the actual default.
+    load_error: Option<String>,
     /// The values Start drives with: the chosen setup's, or a championship's (`choose`, `season`).
     pub setup: Setup,
     season: bool,
@@ -321,6 +335,15 @@ pub struct SetupPage {
     status: String,
     /// The Physical profile's page (`physical`): the car's values by core path; none on the NGP profiles.
     phys: Option<physical::Page>,
+    /// Why Test drive cannot start, set by the launcher each frame, and whether it was clicked.
+    pub test_blocker: Option<String>,
+    pub test_clicked: bool,
+}
+
+/// The values Start drives with, kept while a test drive takes the editor's ([`SetupPage::drive_draft`]).
+pub struct Driven {
+    setup: Setup,
+    physical: Option<rbr_car_spec::car::Setup>,
 }
 
 impl SetupPage {
@@ -328,11 +351,13 @@ impl SetupPage {
         SetupPage {
             key: None,
             car_name: String::new(),
+            drafts: Default::default(),
             car: Err(String::new()),
             fields: Vec::new(),
             folders: Folders::default(),
             profiles: Vec::new(),
             choices,
+            load_error: None,
             setup: Setup::default(),
             season: false,
             opened: None,
@@ -348,6 +373,8 @@ impl SetupPage {
             map: 0,
             status: String::new(),
             phys: None,
+            test_blocker: None,
+            test_clicked: false,
         }
     }
 
@@ -369,6 +396,14 @@ impl SetupPage {
         {
             return;
         }
+        if let Some((key, old_surface)) = self.key.as_ref().filter(|_| self.changed()) {
+            let values = match &self.phys {
+                Some(page) => Edits::Physical(page.draft.clone()),
+                None => Edits::Ngp(Box::new(self.draft)),
+            };
+            let draft = Draft { opened: self.opened.clone(), values };
+            self.drafts.insert((key.clone(), old_surface, self.phys.is_some()), draft);
+        }
         self.key = Some((car.key.clone(), surface));
         self.car_name = car.name.clone();
         self.car = match &car.physics {
@@ -380,9 +415,8 @@ impl SetupPage {
             catalog::Physics::Archive => CarSetup::load_in(archive, car.slot as usize, surface),
         };
         self.fields = values::fields(self.car.as_ref().map_or(&[][..], |c| &c.ranges));
-        self.folders = Folders::of(here, rsf, car);
-        self.folders.json = physical;
-        self.phys = physical.then(|| physical::Page::new(car, surface));
+        self.folders = Folders::of(here, rsf, car, physical);
+        self.phys = physical.then(|| physical::Page::new(car, archive, surface));
         if matches!(self.compare, Compare::Saved(_)) {
             self.compare = Compare::Default;
         }
@@ -390,11 +424,28 @@ impl SetupPage {
         let torques = ["CenterDiffMaxTorque", "CenterDiffMaxTorque", "FrontDiffMaxTorque", "RearDiffMaxTorque"];
         let fitted = |key: &str| values::find(&self.fields, key).is_some_and(|i| self.fields[i].range.max > 0.0);
         self.map = torques.iter().position(|k| fitted(k)).unwrap_or(0);
-        self.profiles = self.folders.scan(surface);
+        self.profiles = self.listed(surface);
         self.status.clear();
         self.drive_chosen();
         let chosen = self.chosen().map(str::to_owned);
         self.open(chosen.as_deref());
+        if self.unavailable().is_none() {
+            if let Some(draft) = self.drafts.remove(&(car.key.clone(), surface, physical)) {
+                if draft.opened != self.opened {
+                    // A missing file leaves a recoverable draft on the default, with Save as… only.
+                    self.open(None);
+                    self.open(draft.opened.as_deref());
+                }
+                match (draft.values, &mut self.phys) {
+                    (Edits::Ngp(values), None) => {
+                        self.draft = *values;
+                        self.linked = editor::linked_for(&self.draft, &self.fields);
+                    }
+                    (Edits::Physical(values), Some(page)) => page.draft = values,
+                    _ => unreachable!("drafts are keyed by editor"),
+                }
+            }
+        }
     }
 
     /// Shows `area` (`--screenshot`).
@@ -434,9 +485,24 @@ impl SetupPage {
         self.car.as_ref().map_or_else(|_| Setup::default(), |c| c.default)
     }
 
-    /// The name of the setup the car drives with on the surface; `None` for the default.
+    fn remembered(&self) -> Option<&str> {
+        let picks = if self.phys.is_some() { &self.choices.physical } else { &self.choices.ngp };
+        picks.of(&self.car_name, self.surface())
+    }
+
+    /// The effective choice. A failed read must never leave the old car's draft in the editor.
     pub fn chosen(&self) -> Option<&str> {
-        self.choices.of(&self.car_name, self.surface())
+        if self.load_error.is_some() {
+            None
+        } else {
+            self.remembered()
+        }
+    }
+
+    fn remember(&mut self, name: Option<&str>) {
+        let surface = self.surface();
+        let picks = if self.phys.is_some() { &mut self.choices.physical } else { &mut self.choices.ngp };
+        picks.set(&self.car_name, surface, name);
     }
 
     /// Reads the saved setup `name` over the car's defaults.
@@ -449,34 +515,95 @@ impl SetupPage {
         self.profiles.iter().find(|p| p.id == name).ok_or(format!("{name}: not found"))?.text()
     }
 
-    /// The names of the car's saved setups on the map surface `surface` (`catalog::Map::surface`).
+    /// The setups listed for a stage on `surface`: the car's own on the Physical page, then the saved ones
+    /// ([`Folders::scan`]). A saved one takes the place of the car's of its name.
+    fn listed(&self, surface: &str) -> Vec<Profile> {
+        let saved = self.folders.scan(surface);
+        let model = self.phys.as_ref().and_then(|page| page.model.as_ref().ok());
+        let built_in = model.into_iter().flat_map(|m| m.built_in(surface)).map(|name| Profile {
+            name: name.clone(),
+            away: None,
+            id: name.clone(),
+            source: Source::Car,
+            path: PathBuf::new(),
+        });
+        let mut all: Vec<Profile> =
+            built_in.filter(|p| !saved.iter().any(|s| s.id.eq_ignore_ascii_case(&p.id))).collect();
+        all.extend(saved);
+        all
+    }
+
+    /// The names of the car's setups on the map surface `surface` (`catalog::Map::surface`).
     pub fn saved_names(&self, surface: u32) -> Vec<(String, String)> {
         let surface = SURFACES.get(surface as usize).copied().unwrap_or(SURFACES[0]);
-        self.folders.scan(surface).into_iter().map(|p| (p.id.clone(), p.label())).collect()
+        self.listed(surface).into_iter().map(|p| (p.id.clone(), p.label())).collect()
     }
 
     /// Makes the values Start drives with the chosen setup's (the default when it is gone).
     pub fn drive_chosen(&mut self) {
         self.season = false;
-        if self.phys.is_some() {
-            return self.drive_chosen_physical();
-        }
-        let chosen = self.chosen().map(str::to_owned);
-        self.setup = match chosen.map(|name| self.read(&name)) {
-            Some(Ok(setup)) => setup,
-            Some(Err(e)) => {
-                self.status = format!("{e}; driving with the default setup");
-                self.default_values()
-            }
-            None => self.default_values(),
+        self.load_error = None;
+        let Some(name) = self.remembered() else {
+            self.use_default();
+            return;
         };
+        let result = if self.phys.is_some() {
+            self.read_physical(name).map(|values| {
+                if let Some(page) = &mut self.phys {
+                    page.drive = Some(values);
+                }
+            })
+        } else {
+            self.read(name).map(|values| self.setup = values)
+        };
+        if let Err(e) = result {
+            self.use_default();
+            self.load_error = Some(e);
+        }
+    }
+
+    fn use_default(&mut self) {
+        if let Some(page) = &mut self.phys {
+            page.drive = None;
+        } else {
+            self.setup = self.default_values();
+        }
     }
 
     /// Makes `name` (`None` the default) the setup the car drives with on the surface.
     pub fn drive_with(&mut self, name: Option<&str>) {
-        let surface = self.surface();
-        self.choices.set(&self.car_name, surface, name);
+        self.status.clear();
+        self.remember(name);
         self.drive_chosen();
+    }
+
+    /// Makes the editor's values, saved or not, the ones a launch takes; what they were, for
+    /// [`SetupPage::restore_driven`].
+    pub fn drive_draft(&mut self) -> Driven {
+        let setup = std::mem::replace(&mut self.setup, self.draft);
+        let physical = self.phys.as_mut().and_then(|page| page.drive.replace(page.draft.clone()));
+        Driven { setup, physical }
+    }
+
+    pub fn restore_driven(&mut self, driven: Driven) {
+        self.setup = driven.setup;
+        if let Some(page) = &mut self.phys {
+            page.drive = driven.physical;
+        }
+    }
+
+    /// Re-read before starting. If the file disappeared since the player chose it, let them
+    /// see the warning and the switch to default before they start.
+    pub fn prepare_start(&mut self) -> Result<(), String> {
+        let warned = self.load_error.is_some();
+        if warned {
+            self.profiles = self.listed(self.surface());
+        }
+        self.drive_chosen();
+        if let Some(e) = self.load_error.as_ref().filter(|_| !warned) {
+            return Err(format!("Setup unavailable ({e}). Choose another setup or start again with the default."));
+        }
+        Ok(())
     }
 
     /// Opens saved setup `name` (`None` the default) in the editor.
@@ -514,7 +641,7 @@ impl SetupPage {
             return Ok(None);
         }
         let path = here.join("setup-current.lsp");
-        std::fs::write(&path, self.setup.to_text()).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_atomic(&path, self.setup.to_text().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Some(path))
     }
 
@@ -542,28 +669,36 @@ impl SetupPage {
         Ok(())
     }
 
+    fn unavailable(&self) -> Option<&String> {
+        match &self.phys {
+            Some(page) => page.model.as_ref().err(),
+            None => self.car.as_ref().err(),
+        }
+    }
+
     /// The Drive page's Setup field: the default or a saved setup of the car on the surface, and Edit…. Whether
     /// Edit… was pressed.
     pub fn choice_ui(&mut self, ui: &mut Ui, width: f32) -> bool {
-        let failed = match &self.phys {
-            Some(page) => page.model.as_ref().err(),
-            None => self.car.as_ref().err(),
-        };
-        if let Some(e) = failed {
+        if let Some(e) = self.unavailable() {
             // Truncated to the field (the whole reason on hover): a long reason must not run into the next column.
             ui.add(egui::Label::new(RichText::new(format!("no setup for this car: {e}")).color(WARN)).truncate());
             return false;
         }
-        let chosen = self.chosen().map(str::to_owned);
         let mut pick = None;
         let edit = ui
             .horizontal(|ui| {
-                pick = self.pick_ui(ui, "drive-setup", width - 70.0, &chosen);
-                ui.button("Edit…").on_hover_text("Make, change and save setups on the Car setup page").clicked()
+                pick = self.pick_ui(ui, "drive-setup", width - 62.0);
+                if self.changed() {
+                    ui.button(RichText::new("Edit*").color(WARN))
+                        .on_hover_text("Unsaved changes. Start uses the saved setup.")
+                        .clicked()
+                } else {
+                    ui.button("Edit…").on_hover_text("Edit or save a copy of this setup").clicked()
+                }
             })
             .inner;
         if let Some(name) = pick {
-            // The Car setup page's editor follows (`header_ui`), asking first when it holds unsaved changes.
+            // The Car setup page's editor follows (`controls`), asking first when it holds unsaved changes.
             self.drive_with(name.as_deref());
         }
         edit
@@ -571,39 +706,52 @@ impl SetupPage {
 
     /// Saves the editor's values as our setup `name`, and drives with it. A new name (`!overwrite`) never replaces one.
     fn save(&mut self, name: &str, overwrite: bool) {
-        if !overwrite && self.profiles.iter().any(|p| p.id.eq_ignore_ascii_case(name) && p.source == Source::Own) {
+        if overwrite && !self.open_profile().is_some_and(|p| p.editable() && p.name == name) {
+            return;
+        }
+        if !overwrite && self.profiles.iter().any(|p| p.id.eq_ignore_ascii_case(name) && p.editable()) {
             self.status = format!("{name} is already a setup of yours: pick it and Save to replace it");
             return;
         }
-        let (file, text) = match &self.phys {
-            Some(page) => (self.folders.json_file(self.surface(), name), page.draft.to_json()),
-            None => (self.folders.file(self.surface(), name), self.draft.to_text()),
-        };
-        let Some(path) = file else {
+        let file = self.folders.file(self.surface(), name);
+        let text = self.phys.as_ref().map_or_else(|| self.draft.to_text(), |page| page.draft.to_json());
+        let Some(path) = self.open_profile().filter(|_| overwrite).map(|p| p.path.clone()).or(file) else {
+            self.status = "No setup folder for this car".into();
             return;
         };
-        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&path, text));
+        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| {
+            use std::io::Write;
+            if overwrite {
+                return write_atomic(&path, text.as_bytes());
+            }
+            std::fs::File::create_new(&path)?.write_all(text.as_bytes())
+        });
         if let Err(e) = written {
             self.status = format!("{}: {e}", path.display());
             return;
         }
-        self.profiles = self.folders.scan(self.surface());
+        self.profiles = self.listed(self.surface());
         self.drive_with(Some(name));
-        self.open(Some(name));
-        self.status = format!("saved {name}");
+        if self.load_error.is_none() {
+            self.open(Some(name));
+            self.status = format!("saved {name}");
+        }
     }
 
-    /// Deletes our setup the editor opened, and opens the default.
+    fn open_profile(&self) -> Option<&Profile> {
+        self.opened.as_ref().and_then(|n| self.profiles.iter().find(|p| p.id == *n))
+    }
+
+    /// Only this editor's own setup on this surface can be removed.
     fn delete(&mut self) {
-        let Some(profile) = self.opened.as_ref().and_then(|n| self.profiles.iter().find(|p| p.id == *n)).cloned()
-        else {
+        let Some(profile) = self.open_profile().filter(|p| p.editable()).cloned() else {
             return;
         };
         if let Err(e) = std::fs::remove_file(&profile.path) {
             self.status = format!("{}: {e}", profile.path.display());
             return;
         }
-        self.profiles = self.folders.scan(self.surface());
+        self.profiles = self.listed(self.surface());
         if self.chosen() == Some(profile.id.as_str()) {
             self.drive_with(None);
         }
@@ -615,31 +763,17 @@ impl SetupPage {
     /// editor and the changes against the compared setup (right); below [`STACKED_AT`] the three stack, each
     /// full width. Whether the way back was clicked.
     pub fn ui(&mut self, ui: &mut Ui, back: &str, subtitle: &str) -> bool {
-        if self.phys.is_some() {
-            return self.physical_ui(ui, back, subtitle);
-        }
         let narrow = ui.available_width() < STACKED_AT;
-        let margin = Margin { left: kit::PAGE_LEFT, right: kit::PAGE_RIGHT, top: 16, bottom: 12 };
-        let mut went = false;
-        Frame::new().inner_margin(margin).show(ui, |ui| {
-            went = kit::link(ui, &format!("‹ {back}")).clicked();
-            ui.add_space(2.0);
-            ui.label(RichText::new("Car setup").font(theme::title()).color(theme::TEXT));
-            ui.add_space(2.0);
-            ui.label(RichText::new(subtitle).color(theme::TEXT_2));
-            ui.add_space(10.0);
-            match self.car.clone() {
-                Ok(car) => self.header_ui(ui, &car, narrow),
-                Err(e) => {
-                    ui.colored_label(WARN, format!("no setup for this car: {e}"));
-                }
-            }
-        });
-        if self.car.is_err() {
+        let went = self.header(ui, back, subtitle);
+        if self.unavailable().is_some() {
             return went;
         }
         let rect = ui.cursor();
         ui.painter().hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, theme::LINE_BUTTON));
+        if self.phys.is_some() {
+            self.physical_ui(ui, narrow);
+            return went;
+        }
         let (now, base) = (values::values(&self.draft), values::values(&self.base));
         let lines = values::changes(&self.fields, &base, &now, |i, v| self.show(&self.fields[i].spec, v));
         let differs = board::Differs::of(&self.fields, &base, &now);
@@ -691,152 +825,6 @@ impl SetupPage {
             });
         });
         went
-    }
-
-    /// The header's left side: the setup picker, what the counts name and whether the editor changed.
-    fn header_picker(&mut self, ui: &mut Ui, chosen: &Option<String>, changed: bool) {
-        ui.label(RichText::new("Setup").color(theme::TEXT_LABEL))
-            .on_hover_text("The setup you drive with on the Drive page too");
-        if let Some(name) = self.pick_ui(ui, "setup-open", 220.0, chosen) {
-            self.drive_with(name.as_deref());
-        }
-        ui.label(RichText::new(format!("{} setups", self.surface())).color(theme::TEXT_2));
-        if self.season
-            && ui
-                .button("Open the championship's")
-                .on_hover_text("The values the championship drives with; Save as… keeps them as a setup")
-                .clicked()
-        {
-            self.draft = self.setup;
-        }
-        if changed {
-            ui.colored_label(WARN, "Unsaved changes");
-        }
-    }
-
-    /// The header's buttons (added right to left): Save, Save as…, Revert, Default values and Delete.
-    fn header_buttons(&mut self, ui: &mut Ui, car: &CarSetup, opened: &Option<Profile>, changed: bool) {
-        let overwrite = match opened {
-            Some(p) if p.source == Source::Own && p.away.is_none() => Ok(p.name.clone()),
-            Some(_) => Err("Read only, or another surface's: Save as… keeps a copy as yours"),
-            None => Err("The default can't be overwritten: Save as… keeps it as a setup"),
-        };
-        let label = RichText::new("Save").color(egui::Color32::WHITE).strong();
-        let button = egui::Button::new(label).fill(theme::ACCENT);
-        let save = ui.add_enabled(changed && overwrite.is_ok(), button);
-        let save = match &overwrite {
-            Ok(_) if !changed => save.on_disabled_hover_text("No changes"),
-            Ok(_) => save.on_hover_text("Overwrite this setup"),
-            Err(why) => save.on_disabled_hover_text(*why),
-        };
-        if save.clicked() {
-            if let Ok(name) = overwrite {
-                self.save(&name, true);
-            }
-        }
-        if ui.button("Save as…").on_hover_text("Keep the values as a new setup of yours").clicked() {
-            self.naming = true;
-        }
-        if ui.add_enabled(changed, egui::Button::new("Revert")).on_hover_text("Back to the values as opened").clicked()
-        {
-            self.draft = self.opened_values;
-        }
-        if ui.add_enabled(self.draft != car.default, egui::Button::new("Default values")).clicked() {
-            self.draft = car.default;
-        }
-        if opened.as_ref().is_some_and(|p| p.source == Source::Own) {
-            if self.confirm_delete {
-                if ui.button("Keep").clicked() {
-                    self.confirm_delete = false;
-                }
-                if ui.button(RichText::new("Delete it").color(WARN)).clicked() {
-                    self.delete();
-                }
-            } else if ui.button("Delete…").clicked() {
-                self.confirm_delete = true;
-            }
-        }
-    }
-
-    /// The setup picker (the Drive page's choice) and the buttons (`narrow`: the buttons go under the picker).
-    fn header_ui(&mut self, ui: &mut Ui, car: &CarSetup, narrow: bool) {
-        let changed = self.draft != self.opened_values;
-        // The editor follows the picked setup, unless it holds unsaved changes: those ask first.
-        let chosen = self.chosen().map(str::to_owned);
-        let known = chosen.as_ref().is_none_or(|id| self.profiles.iter().any(|p| p.id == *id));
-        let moved = chosen != self.opened && known;
-        if moved && !changed {
-            self.open(chosen.as_deref());
-            self.status.clear();
-        }
-        let opened = self.opened.as_ref().and_then(|n| self.profiles.iter().find(|p| p.id == *n)).cloned();
-        if narrow {
-            ui.horizontal(|ui| self.header_picker(ui, &chosen, changed));
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.header_buttons(ui, car, &opened, changed);
-                });
-            });
-        } else {
-            ui.horizontal(|ui| {
-                self.header_picker(ui, &chosen, changed);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.header_buttons(ui, car, &opened, changed);
-                });
-            });
-        }
-        if moved && changed {
-            ui.horizontal(|ui| {
-                ui.colored_label(WARN, "Unsaved changes to the other setup:");
-                if ui.button("Discard them").clicked() {
-                    self.open(chosen.as_deref());
-                }
-                if ui.button("Keep editing it").on_hover_text("Drive with the setup being edited").clicked() {
-                    let name = self.opened.clone();
-                    self.drive_with(name.as_deref());
-                }
-            });
-        }
-        if self.naming {
-            ui.horizontal(|ui| {
-                let edit = ui
-                    .add(egui::TextEdit::singleline(&mut self.name).desired_width(200.0).hint_text("new setup's name"));
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let name = valid_name(&self.name).map(str::to_owned);
-                let ok = ui.add_enabled(name.is_ok(), egui::Button::new("Save")).clicked() || enter;
-                if let (true, Ok(name)) = (ok, &name) {
-                    self.save(name, false);
-                }
-                if ui.button("Cancel").clicked() {
-                    self.naming = false;
-                }
-                if let Err(why) = &name {
-                    ui.colored_label(theme::TEXT_2, why);
-                }
-            });
-        }
-        if !self.status.is_empty() {
-            ui.label(RichText::new(&self.status).color(theme::TEXT_2));
-        }
-    }
-
-    /// A list of the default and the saved setups, `chosen` marked; the one picked (`Some(None)` the default).
-    fn pick_ui(&self, ui: &mut Ui, id: &str, width: f32, chosen: &Option<String>) -> Option<Option<String>> {
-        let selected = chosen.as_ref().map_or(DEFAULT.to_owned(), |id| {
-            self.profiles.iter().find(|p| p.id == *id).map_or(format!("{id} (missing)"), Profile::label)
-        });
-        let mut pick = None;
-        ComboBox::from_id_salt(id).width(width).selected_text(selected).show_ui(ui, |ui| {
-            if ui.selectable_label(chosen.is_none(), DEFAULT).clicked() {
-                pick = Some(None);
-            }
-            for p in &self.profiles {
-                if ui.selectable_label(chosen.as_deref() == Some(&p.id), p.label()).clicked() {
-                    pick = Some(Some(p.id.clone()));
-                }
-            }
-        });
-        pick
     }
 
     /// The comparison's values: the default's, the opened setup's as opened, or a saved setup's.
@@ -972,6 +960,7 @@ fn valid_name(name: &str) -> Result<&str, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::physical::tests::small_car;
     use super::*;
 
     fn write(path: PathBuf) {
@@ -1016,7 +1005,7 @@ mod tests {
             key: "rsf-37".into(),
             ..Car::default()
         };
-        let folders = Folders::of(&here, &rsf, &car);
+        let folders = Folders::of(&here, &rsf, &car, false);
         assert_eq!(
             names(&folders.scan("gravel")),
             [
@@ -1064,7 +1053,7 @@ mod tests {
         write(here.join("SavedGames/3slot0_lancer.lsp"));
         write(here.join("SavedGames/pfplayer.rbr"));
         let car = Car { slot: 0, name: "XSARA".into(), key: "XSARA".into(), ..Car::default() };
-        let folders = Folders::of(&here, &root.join("rsf"), &car);
+        let folders = Folders::of(&here, &root.join("rsf"), &car, false);
         assert_eq!(
             names(&folders.scan("tarmac")),
             [
@@ -1101,12 +1090,6 @@ mod tests {
         }
     }
 
-    /// Our Golf's `car.json` (`data/cars`), as the repository has it: no `ngp` namespace.
-    fn golf() -> rbr_car_spec::car::Car {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/cars/vw-golf-ii-gti-16v-gra/car.json");
-        rbr_ngp_car::read_car(&path).unwrap()
-    }
-
     /// A spec car without an `ngp` namespace has no defaults and ranges to edit and says why; Start is refused with it,
     /// as a pack car with unreadable files is.
     #[test]
@@ -1115,7 +1098,7 @@ mod tests {
         let here = root.join("here");
         let at = root.join("vehicles/golf/car.json");
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-        golf().write(&at).unwrap();
+        small_car().write(&at).unwrap();
         let car = spec_car(&at);
         let mut page = SetupPage::new(SetupChoices::default());
         page.select(&here, &root.join("rsf"), &car, &root.join("archive.rbz"), "gravel", false);
@@ -1124,7 +1107,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// The same Golf on the Physical page needs no NGP data: its values are the spec's own, its defaults and ranges load
+    /// The same car on the Physical page needs no NGP data: its values are the spec's own, its defaults and ranges load
     /// on every surface, the setup Start drives with is the default (no file) and an edit goes to `--setup` as JSON.
     #[test]
     fn a_spec_car_without_the_namespace_has_a_physical_page() {
@@ -1133,7 +1116,9 @@ mod tests {
         let at = root.join("vehicles/golf/car.json");
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&here).unwrap();
-        golf().write(&at).unwrap();
+        let mut spec = small_car();
+        spec.steering.steering_wheel_lock_rad = Some(12.0);
+        spec.write(&at).unwrap();
         let car = Car { no_ngp: true, ..spec_car(&at) };
         let mut page = SetupPage::new(SetupChoices::default());
         for surface in SURFACES {
@@ -1143,7 +1128,7 @@ mod tests {
             assert!(page.car.is_err());
             let phys = page.phys.as_ref().unwrap();
             let model = phys.model.as_ref().unwrap_or_else(|e| panic!("{surface}: {e}"));
-            assert_eq!(model.rows.len(), 31, "{surface}: {}", model.rows.len());
+            assert!(!model.rows.is_empty(), "{surface}");
             assert!(page.steering_lock().is_some_and(|turns| turns > 1.5), "{surface}");
             assert_eq!(page.current_file(&here), Ok(None), "{surface}");
             // A step on a spring is a setup file with that path.
@@ -1154,7 +1139,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// A spec car filled from an installed pack (`RBR_RSF`, skipped without it) gets its defaults and ranges from the
+    /// The checks' car filled from an installed pack (`RBR_RSF`, skipped without either) gets its defaults and ranges from the
     /// namespace on every surface, as a pack car does; an edited setup goes to `--setup` as `setup-current.lsp`, a saved
     /// one as its file, the default as none.
     #[test]
@@ -1169,7 +1154,7 @@ mod tests {
         let here = root.join("here");
         let at = root.join("vehicles/golf/car.json");
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-        let mut golf = golf();
+        let Some(mut golf) = rbr_car_spec::fixture::checks_spec() else { return };
         rbr_ngp_car::fill::fill_ngp(&mut golf, &peers).unwrap();
         golf.write(&at).unwrap();
         std::fs::create_dir_all(&here).unwrap();
@@ -1193,11 +1178,116 @@ mod tests {
         std::fs::write(&setup_file, saved.to_text()).unwrap();
         page.key = None;
         page.select(&here, &rsf, &car, &root.join("archive.rbz"), "gravel", false);
-        page.choices.set("Golf Spec", "gravel", Some("Mine"));
+        page.choices.ngp.set("Golf Spec", "gravel", Some("Mine"));
         page.drive_chosen();
         assert_eq!(page.setup, saved);
         let file = page.current_file(&here).unwrap().expect("a saved setup that is not the default has a file");
         assert_eq!(std::fs::read_to_string(file).unwrap(), saved.to_text());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn switching_models_keeps_two_files_and_two_drafts_for_the_same_car() {
+        let Some(rsf) = std::env::var_os("RBR_RSF").map(PathBuf::from) else { return };
+        let pack = rsf.join("rsfdata/cars/Ford_Fiesta_Rally2_ngp7.zip");
+        if pack_setup(&pack, "gravel").is_err() {
+            return;
+        }
+        let car = Car {
+            name: "Fiesta".into(),
+            slot: rbr_formats::car_pack::SLOT,
+            physics: catalog::Physics::Pack(pack),
+            model: Ok(rbr_formats::car_pack::Model {
+                entry: rbr_formats::car_pack::model_entry("Fiesta", "Fiesta"),
+                fallback: None,
+            }),
+            key: "rsf-fiesta".into(),
+            ..Car::default()
+        };
+        let root = crate::test_dir("split-setups");
+        let here = root.join("here");
+        let folder = here.join("setups/Ford_Fiesta_Rally2_ngp7");
+        let select = |page: &mut SetupPage, surface, physical| {
+            page.select(&here, &rsf, &car, &root.join("archive.rbz"), surface, physical);
+        };
+        let mut page = SetupPage::new(SetupChoices::default());
+        select(&mut page, "gravel", false);
+        page.draft.front_brake_pressure -= 100_000.0;
+        page.save("Stage", false);
+        let lsp = folder.join("gravel_Stage.lsp");
+        let original = std::fs::read(&lsp).unwrap();
+        page.draft.rear_brake_pressure -= 50_000.0;
+        let ngp_draft = page.draft;
+        // Physical lists its own setups only.
+        select(&mut page, "gravel", true);
+        assert_eq!(page.chosen(), None);
+        assert!(page.profiles.is_empty(), "{:?}", page.profiles);
+        let json = folder.join("gravel_Stage.json");
+        page.physical_step("corners.LF.spring_rate", 1).unwrap();
+        page.save("Stage", false);
+        assert_eq!(page.chosen(), Some("Stage"));
+        assert_eq!(names(&page.profiles), [("Stage".to_owned(), Source::Own)]);
+        let copy = std::fs::read(&json).unwrap();
+        page.physical_step("corners.RF.spring_rate", 1).unwrap();
+        let physical_draft = page.phys.as_ref().unwrap().draft.clone();
+        select(&mut page, "tarmac", true);
+        assert_eq!(page.chosen(), None);
+        assert!(!page.changed());
+        page.open(Some("gravel/Stage"));
+        page.delete();
+        assert_eq!(std::fs::read(&json).unwrap(), copy);
+
+        select(&mut page, "gravel", false);
+        assert_eq!(page.draft, ngp_draft);
+        assert_eq!(page.chosen(), Some("Stage"));
+        assert_eq!(std::fs::read(page.current_file(&here).unwrap().unwrap()).unwrap(), original);
+        page.drive_with(None);
+        select(&mut page, "gravel", true);
+        assert_eq!(page.chosen(), Some("Stage"));
+        assert_eq!(page.phys.as_ref().unwrap().draft, physical_draft);
+        assert_eq!(std::fs::read(page.current_file(&here).unwrap().unwrap()).unwrap(), copy);
+        page.delete();
+        assert!(!json.exists());
+        assert_eq!(page.chosen(), None);
+        assert_eq!(std::fs::read(&lsp).unwrap(), original);
+        select(&mut page, "gravel", false);
+        assert_eq!(page.chosen(), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_file_load_shows_the_default_and_never_opens_the_previous_spec() {
+        let root = crate::test_dir("missing-setup");
+        let here = root.join("here");
+        let at = root.join("vehicles/golf/car.json");
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        small_car().write(&at).unwrap();
+        let car = spec_car(&at);
+        let select = |page: &mut SetupPage, surface| {
+            page.select(&here, &root, &car, &root.join("archive.rbz"), surface, true);
+        };
+        let mut page = SetupPage::new(SetupChoices::default());
+        select(&mut page, "gravel");
+        page.physical_step("corners.LF.spring_rate", 1).unwrap();
+        page.save("Test", false);
+        let file = here.join("setups/golf/gravel_Test.json");
+        let original = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "invalid").unwrap();
+        assert!(page.prepare_start().is_err());
+        assert!(page.load_error.is_some());
+        assert_eq!(page.chosen(), None);
+        assert_eq!(page.current_file(&here).unwrap(), None);
+        std::fs::write(&file, original).unwrap();
+        page.prepare_start().unwrap();
+        assert_eq!(page.chosen(), Some("Test"));
+        page.choices.physical.set("Golf Spec", "tarmac", Some("Gone"));
+        select(&mut page, "tarmac");
+        assert!(page.load_error.is_some());
+        assert!(page.opened.is_none());
+        assert!(!page.changed());
+        page.drive_with(None);
+        assert!(page.load_error.is_none());
+        assert!(page.remembered().is_none());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

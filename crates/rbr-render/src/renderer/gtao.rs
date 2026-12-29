@@ -5,7 +5,7 @@
 //! it stands at for the stage's bilateral upsample.
 
 use super::pipelines::{texture_entry, Context, TEXTURE};
-use crate::gpu_util::{self, UNIFORM};
+use crate::gpu_util::{self, CLEAR, UNIFORM};
 use bytemuck::{bytes_of, Pod, Zeroable};
 use glam::{DMat4, Mat4};
 use std::cell::Cell;
@@ -121,6 +121,12 @@ impl Gtao {
         self.previous.set(None);
     }
 
+    /// [`Gtao::reset`], and the noise's phase from the start again.
+    pub(super) fn restart(&self) {
+        self.previous.set(None);
+        self.frame.set(0);
+    }
+
     /// The texture the stage's draws read.
     pub(super) fn contact(&self) -> &wgpu::TextureView {
         &self.targets.contact_view
@@ -145,12 +151,12 @@ impl Gtao {
         queue.write_buffer(&self.uniform, 0, bytes_of(&run));
         let targets = &self.targets;
         let groups = [[frame, &targets.history.groups[0], depth], [frame, &targets.history.groups[1], depth]];
-        gpu_util::full_screen_pass(encoder, "gtao", &targets.raw, gpu_util::CLEAR, &self.raw_pipeline, &groups[0]);
+        gpu_util::full_screen_pass(encoder, "gtao", &targets.raw, CLEAR, &self.raw_pipeline, &groups[0]);
         gpu_util::full_screen_pass(
             encoder,
             "gtao resolve",
             &targets.contact_view,
-            gpu_util::CLEAR,
+            CLEAR,
             &self.resolve_pipeline,
             &groups[1],
         );

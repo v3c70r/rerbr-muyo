@@ -1,7 +1,8 @@
 //! A grass field over the off-road ground near the road: a renderer addition behind
 //! [`crate::renderer::Enhance::grass`] (ours, a proof of concept, not the game's look).
 //!
-//! The ground within [`BAND`] of the driveline (the off-road ground, [`crate::puddles::mark_ground`], and the road mesh,
+//! Tracks can opt into grass on all marked ground with `whole_track=1` in `[ReRbrGrass]`. By default,
+//! the ground within [`BAND`] of the driveline (the off-road ground, [`crate::puddles::mark_ground`], and the road mesh,
 //! whose shoulders can be grass) gets clumps of two crossed cards of grass blades drawn here ([`texture`]), up to
 //! [`DENSITY`] a square metre where its untinted textures are green or straw ([`green`]) across the clump's footprint,
 //! or, off the road, look like vegetation at all, dry or green ([`vegetation`]), as far as the collision under the ground
@@ -21,14 +22,15 @@
 
 use crate::foliage::test_texels;
 use crate::parallel::in_parallel;
-use crate::particles::wheel_spray::ground::smoothstep;
 use crate::puddles::{self, GROUND_MARK};
+use crate::skylight::LUMA;
 use crate::stage::{
     Address, Cover, Draw, DrawState, GrassOccluder, Image, Layer, Lod, Mesh, Stage, StageTexture, TextureName,
     TextureRef, TextureSet, Vertex, OBJECT_ALPHA_REF,
 };
 use glam::{Mat4, Vec2, Vec3, Vec3Swizzles, Vec4Swizzles};
 use rbr_formats::dds;
+use rbr_math::math::smoothstep;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -537,16 +539,26 @@ impl Light {
 
 /// Keeps the grass's ground of `stage` (after its textures are loaded and its ground and roads marked) at `level`, and
 /// adds its texture and the mesh standing for the grass the GPU makes ([`made_mesh`], before the blended ones) for the
-/// renderer ([`crate::renderer::Renderer::set_grass`]). `None` on a snow stage or without a driveline.
+/// renderer ([`crate::renderer::Renderer::set_grass`]). `None` on snow. Only corridor grass requires a driveline.
 pub fn add(stage: &mut Stage, level: Level) -> Option<Field> {
-    if stage.snow_ground || stage.driveline.len() < 2 {
+    if stage.snow_ground {
         return None;
     }
     // A converted stage's marked materials: the grass grows on them alone, drawn from the atlas it ships if it loaded.
     let marked = |m: &Mesh, d: &Draw| m.layer == Layer::Solid && d.state.grass.is_some() && d.state.alpha_ref.is_none();
     let fx_stage = stage.grass_fx.is_some() && stage.meshes.iter().any(|m| m.draws.iter().any(|d| marked(m, d)));
     let grows = |m: &Mesh, d: &Draw| if fx_stage { marked(m, d) } else { puddles::ground(m, d) };
-    let line = Line::new(&stage.driveline);
+    let line = if stage.grass_fx.as_ref().is_some_and(|fx| fx.settings.whole_track) {
+        if !fx_stage {
+            return None;
+        }
+        Line::WholeTrack
+    } else {
+        if stage.driveline.len() < 2 {
+            return None;
+        }
+        Line::new(&stage.driveline)
+    };
     let hidden = stage
         .grass_fx
         .as_ref()
@@ -564,10 +576,7 @@ pub fn add(stage: &mut Stage, level: Level) -> Option<Field> {
     // The ground draws' textures' texels, made over the load's threads (one after another they took 0.7 s on 580),
     // numbered as the draws below first use them.
     let ground = stage.meshes.iter().flat_map(|m| m.draws.iter().filter(|d| d.lod != Lod::Far && grows(m, d)));
-    let wanted: BTreeSet<TextureRef> = ground
-        .flat_map(|d| [d.state.textures[0], d.state.textures[1].filter(|_| d.state.second_texture)])
-        .flatten()
-        .collect();
+    let wanted: BTreeSet<TextureRef> = ground.flat_map(|d| d.state.textures).flatten().collect();
     let wanted: Vec<TextureRef> = wanted.into_iter().collect();
     let spans = spans(stage, grows);
     let made = in_parallel(&wanted, |&t| {
@@ -605,7 +614,7 @@ pub fn add(stage: &mut Stage, level: Level) -> Option<Field> {
         let (own, index) = (index, if index < blended { index } else { index + 1 });
         for draw in mesh.draws.iter().filter(|d| d.lod != Lod::Far && grows(mesh, d)) {
             let Some(first) = texels(draw.state.textures[0]) else { continue };
-            let second = if draw.state.second_texture { texels(draw.state.textures[1]) } else { None };
+            let second = texels(draw.state.textures[1]);
             for t in mesh.indices[draw.indices.clone()].chunks_exact(3) {
                 let corners = [t[0], t[1], t[2]];
                 let v = corners.map(|i| &mesh.vertices[i as usize]);
@@ -634,7 +643,7 @@ pub fn add(stage: &mut Stage, level: Level) -> Option<Field> {
                 }
                 let alpha = v.iter().map(|v| f32::from(v.color[3])).sum::<f32>() / (3.0 * 255.0);
                 let look = match draw.state.textures {
-                    [_, Some(over)] if draw.state.second_texture && alpha > 0.5 => Some(over),
+                    [_, Some(over)] if alpha > 0.5 => Some(over),
                     [first, _] => first,
                 };
                 let class = surface_class(hit.flatten().map(|h| h.surface));
@@ -843,28 +852,10 @@ fn made_mesh(texture: TextureRef) -> Mesh {
     let state = DrawState {
         textures: [Some(texture), None],
         address: [Address::Clamp; 2],
-        second_texture: false,
         alpha_ref: Some(OBJECT_ALPHA_REF),
-        mip_bias: false,
-        ground: false,
-        grass: None,
-        cull_back: false,
-        blend: false,
-        depth_test: true,
-        depth_write: true,
-        shade: None,
-        specular: None,
-        surface: None,
+        ..Default::default()
     };
-    Mesh {
-        layer: Layer::Solid,
-        bounds: None,
-        cell: None,
-        draws: vec![Draw { indices: 0..0, state, lod: Lod::Close }],
-        vertices: Vec::new(),
-        indices: Vec::new(),
-        sun_cascades: true,
-    }
+    Mesh { draws: vec![Draw { indices: 0..0, state, lod: Lod::Close }], ..Default::default() }
 }
 
 /// How far a point `offset` from the eye (stage x and z) counts for the eye looking along `forward` (unit, or zero for
@@ -903,13 +894,11 @@ fn spans(stage: &Stage, grows: impl Fn(&Mesh, &Draw) -> bool) -> HashMap<Texture
     let mut spans: HashMap<TextureRef, (f32, f32)> = HashMap::new();
     for mesh in &stage.meshes {
         for draw in mesh.draws.iter().filter(|d| d.lod != Lod::Far && grows(mesh, d)) {
-            let layers =
-                [(draw.state.textures[0], 0), (draw.state.textures[1].filter(|_| draw.state.second_texture), 1)];
             for t in mesh.indices[draw.indices.clone()].chunks_exact(3) {
                 let v = [0, 1, 2].map(|k| &mesh.vertices[t[k] as usize]);
                 let p = v.map(|v| Vec3::from(v.position));
                 let world = (p[1] - p[0]).cross(p[2] - p[0]).length() * 0.5;
-                for (texture, layer) in layers {
+                for (layer, texture) in draw.state.textures.into_iter().enumerate() {
                     let Some(texture) = texture else { continue };
                     let uv = v.map(|v| Vec2::from(if layer == 0 { v.uv0 } else { v.uv1 }));
                     let span = spans.entry(texture).or_default();
@@ -1069,7 +1058,7 @@ fn hidden(
 
 /// The linear luminance of a display colour (0 to 1).
 fn luminance(c: Vec3) -> f32 {
-    c.powf(2.2).dot(Vec3::new(0.2126, 0.7152, 0.0722))
+    c.powf(2.2).dot(LUMA)
 }
 
 /// The tint of a ground vertex of colour `rgb`, as `own_light` in `shader.wgsl` takes it on the near ground: its hue,
@@ -1132,9 +1121,10 @@ fn blur(rgba: &[u8], width: usize, height: usize, step: (usize, usize), radius: 
     out
 }
 
-/// The driveline's segments in a grid, for the distance across to it.
-pub(crate) struct Line {
-    grid: HashMap<(i32, i32), Vec<(Vec2, Vec2)>>,
+/// Grass coverage over all marked ground or along a gridded driveline.
+pub(crate) enum Line {
+    WholeTrack,
+    Corridor(HashMap<(i32, i32), Vec<(Vec2, Vec2)>>),
 }
 
 impl Line {
@@ -1149,7 +1139,7 @@ impl Line {
                 }
             }
         }
-        Line { grid }
+        Line::Corridor(grid)
     }
 
     fn cell(c: f32) -> i32 {
@@ -1158,7 +1148,9 @@ impl Line {
 
     /// The distance across from `p` to the driveline, up to just past [`BAND`].
     pub(crate) fn distance(&self, p: Vec2) -> f32 {
-        let segments = self.grid.get(&(Line::cell(p.x), Line::cell(p.y)));
+        // The triangle filter, occluders and GPU tile density all use this distance.
+        let Self::Corridor(grid) = self else { return 0.0 };
+        let segments = grid.get(&(Line::cell(p.x), Line::cell(p.y)));
         segments.into_iter().flatten().fold(BAND + 1.0, |near, &(a, b)| {
             let ab = b - a;
             let t = ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
@@ -1399,6 +1391,7 @@ mod tests {
     fn a_converted_stages_grass_takes_ground_by_luminance_and_pieces_by_weight() {
         use rbr_btb::track::{GrassFx, GrassGroup, GrassPiece};
         let mut settings = GrassFx {
+            whole_track: false,
             texture: None,
             grid: [8, 3],
             base: 1.0,

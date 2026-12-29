@@ -11,7 +11,7 @@ use super::json::{rows, Row};
 use crate::car_pack::{self, Pack};
 use crate::cars::{self, CarEntry};
 use crate::data::Data;
-use crate::ini::Section;
+use crate::ini::{self, Section};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::io::Read;
@@ -206,9 +206,8 @@ pub fn headlights_on(model: &Path) -> Option<PathBuf> {
 
 /// A car-parts option's `name` and `state` (`metadata.ini`, `[rsf_info]`).
 pub fn option_info(option: &Path) -> Option<(String, String)> {
-    let text = std::fs::read(cars::resolve(option, "metadata.ini")?).ok()?;
-    let sections = crate::ini::parse(&String::from_utf8_lossy(&text)).ok()?;
-    let info = crate::car_parts::section(&sections, "rsf_info")?;
+    let sections = ini::read(&cars::resolve(option, "metadata.ini")?).ok()?;
+    let info = ini::section(&sections, "rsf_info")?;
     Some((info.get("name")?.trim().to_owned(), info.get("state")?.trim().to_owned()))
 }
 
@@ -361,6 +360,8 @@ pub fn night_options(model: &Path) -> NightPick {
         groups.entry(option.name.to_lowercase()).or_default().push(option);
     }
     for (group, options) in &groups {
+        // Some cars call their headlights' group `Lights` (as [`headlights_on`]).
+        let headlights = group.contains("head") || group == "lights";
         // The on candidates: the `on` states, else the folders claiming `on` of an on/off group.
         let mut candidates: Vec<&ModelOption> = options.iter().filter(|o| has_word(&o.state, "on")).collect();
         if candidates.is_empty() {
@@ -385,7 +386,7 @@ pub fn night_options(model: &Path) -> NightPick {
             .filter(|o| o.state.to_lowercase().contains("all") || has_word(&o.state, "full"))
             .collect();
         let bare: Vec<&&ModelOption> = candidates.iter().filter(|o| o.state.to_lowercase() == "on").collect();
-        let high: Vec<&&ModelOption> = if group.contains("head") && all.is_empty() && bare.is_empty() {
+        let high: Vec<&&ModelOption> = if headlights && all.is_empty() && bare.is_empty() {
             candidates
                 .iter()
                 .filter(|o| option_folder(o).to_lowercase().contains("high") || o.state.to_lowercase().contains("high"))
@@ -395,7 +396,7 @@ pub fn night_options(model: &Path) -> NightPick {
         };
         let narrowest = [&all, &bare, &high].into_iter().find(|set| !set.is_empty());
         let chosen = narrowest.map_or(candidates[0], |set| *set[0]);
-        let list = if group.contains("head") { &mut pick.headlights } else { &mut pick.extras };
+        let list = if headlights { &mut pick.headlights } else { &mut pick.extras };
         list.push(chosen.dir.clone());
     }
     pick.extras.sort();
@@ -440,15 +441,7 @@ pub fn read_option_files(dir: &Path) -> Result<OptionFiles, String> {
         Ok(paths.pop())
     };
     let (settings, parts) = (one(settings, "_settings.ini")?, one(parts, "model .ini")?);
-    let read = |path: Option<PathBuf>| -> Result<Vec<Section>, String> {
-        path.map(|path| {
-            std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display())).and_then(|text| {
-                crate::ini::parse(&String::from_utf8_lossy(&text)).map_err(|e| format!("{}: {e}", path.display()))
-            })
-        })
-        .transpose()
-        .map(|sections| sections.unwrap_or_default())
-    };
+    let read = |path: Option<PathBuf>| path.map_or(Ok(Vec::new()), |path| ini::read(&path));
     Ok(OptionFiles { dir: dir.to_owned(), parts: read(parts)?, settings: read(settings)? })
 }
 
@@ -499,7 +492,7 @@ fn adds_no_points(merged_parts: &[Section], extra: &OptionFiles) -> bool {
         .parts
         .iter()
         .filter(|s| s.name.to_lowercase().starts_with("point_"))
-        .all(|s| crate::car_parts::section(merged_parts, &s.name).is_some_and(|have| same_entries(have, s)))
+        .all(|s| ini::section(merged_parts, &s.name).is_some_and(|have| same_entries(have, s)))
 }
 
 /// `option`'s sections over `parts` and `settings`, recording whose value each section key holds in
@@ -870,20 +863,20 @@ mod tests {
 
     #[test]
     fn overlay_merges_sections_key_by_key() {
-        let base = crate::ini::parse("[a]\r\nx = 1\r\ny = 2\r\n[b]\r\nz = 3\r\n").unwrap();
-        let over = crate::ini::parse("[A]\r\nX = 1\r\ny = 20\r\nw = 4\r\n[c]\r\nv = 5\r\n").unwrap();
+        let base = ini::sections("[a]\r\nx = 1\r\ny = 2\r\n[b]\r\nz = 3\r\n");
+        let over = ini::sections("[A]\r\nX = 1\r\ny = 20\r\nw = 4\r\n[c]\r\nv = 5\r\n");
         let merged = overlay_sections(&base, &over);
         assert_eq!(merged.len(), 3);
         // Unchanged sections keep the model's text; changed ones take the option's keys.
-        let a = crate::car_parts::section(&merged, "a").unwrap();
+        let a = ini::section(&merged, "a").unwrap();
         assert_eq!(
             a.entries,
             [("x".to_owned(), "1".to_owned()), ("y".to_owned(), "20".to_owned()), ("w".to_owned(), "4".to_owned())]
         );
         assert_eq!(merged[1].name, "b");
-        assert_eq!(crate::car_parts::section(&merged, "c").unwrap().entries.len(), 1);
+        assert_eq!(ini::section(&merged, "c").unwrap().entries.len(), 1);
         // Whitespace-only differences are no change.
-        let spaced = crate::ini::parse("[a]\r\nx=1\r\ny=2\r\n").unwrap();
+        let spaced = ini::sections("[a]\r\nx=1\r\ny=2\r\n");
         assert_eq!(overlay_sections(&base, &spaced)[0].entries, base[0].entries);
     }
 
@@ -940,6 +933,20 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
             .collect();
         assert_eq!(names, ["headlights_on", "africalights_on_83", "extralights_all_on_inner"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_lights_group_is_the_headlights() {
+        let files = [
+            ("carparts/lights_on/metadata.ini", "[rsf_info]\r\nname=Lights\r\nstate=Full\r\n"),
+            ("carparts/lights_off/metadata.ini", "[rsf_info]\r\nname=Lights\r\nstate=Off\r\n"),
+            ("carparts/extralights_on/metadata.ini", "[rsf_info]\r\nname=Extralights\r\nstate=On\r\n"),
+        ];
+        let root = model_tree("lights", &files);
+        let pick = night_options(&root);
+        assert_eq!(pick.headlights, [root.join("carparts/lights_on")]);
+        assert_eq!(pick.extras, [root.join("carparts/extralights_on")]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1023,8 +1030,7 @@ mod tests {
                         let stem = sgc.file_stem().unwrap().to_str().unwrap().to_owned();
                         let read = |suffix: &str| {
                             cars::resolve(&model, &format!("{stem}{suffix}"))
-                                .and_then(|p| std::fs::read(p).ok())
-                                .and_then(|text| crate::ini::parse(&String::from_utf8_lossy(&text)).ok())
+                                .and_then(|p| ini::read(&p).ok())
                                 .unwrap_or_default()
                         };
                         (read(".ini"), read("_settings.ini"))

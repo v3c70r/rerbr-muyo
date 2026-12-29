@@ -282,7 +282,8 @@ fn build_package(
             None => None,
         };
         let texture2 = match state.textures[1] {
-            Some(reference) if state.second_texture => decode(reference)?,
+            // The second blends in by its alpha and the vertex alpha wherever one is set (`double`).
+            Some(reference) => decode(reference)?,
             _ => None,
         };
         let key = (texture, texture2, state.alpha_ref, state.blend, state.cull_back, sky);

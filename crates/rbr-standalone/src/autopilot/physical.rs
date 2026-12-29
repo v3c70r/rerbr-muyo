@@ -1,32 +1,24 @@
-//! Our physical car on a real stage (`--physics physical --autopilot`, slice 4): the stage boots as
-//! today and stays the world — `StageWorld` ground and surfaces for the car, the typed `DriveLine` for its
-//! progress, the stage's `.trk` driveline for the controller — while the car itself is
-//! `rerbr-car-physics`' (built by [`physical::build_physical_car`] from the chosen car's spec core),
-//! placed at the pose the boot gave NGP's car and stepped at its own step (0.007 s) through the contract.
-//! The autopilot drives it through [`SenseCar`]: `pose`, `wheels`, `drive` and `DriveLine::progress`, never
-//! through NGP's image.
+//! Our physical car on a real stage (`--physics physical --autopilot`): the stage is booted alone, without NGP's car,
+//! and is the world — `StageWorld` ground and surfaces for the car, the typed `DriveLine` for its progress, the stage's
+//! `.trk` driveline for the controller — while the car is built as a live drive's ([`physical::fitted`]), placed at the
+//! stage's start and stepped at its own step (0.007 s) through the contract. The autopilot drives it through
+//! [`SenseCar`]: `pose`, `wheels`, `drive` and `DriveLine::progress`.
 //!
-//! NGP's car stays where the boot left it: `live` is never stepped by this loop, so its car sits parked and
-//! frozen at the start in the booted world. It cannot interfere: there are no contacts between the cars yet
-//! (contract item 5), and the ground queries run over the stage's static meshes, as they do under the pad
-//! closeness tests with NGP's car parked beside the physical one. The gameplay loop (countdown, timing,
-//! finish) is not stepped either: the loop holds the handbrake for the race clock's countdown itself, and
-//! the drive ends at the finish line (the driveline's end without one), at `stop_distance` (the closeness tests' first
-//! 5 km), when the controller gives up (stuck, rolled), when the car is over `OFF_ROAD` m off the driveline for
-//! `OFF_ROAD_STEPS` steps, or when it falls (no wheel on the ground, sinking) or its pose goes non-finite.
+//! The gameplay loop (countdown, timing, finish) is not stepped: this loop holds the handbrake for the race clock's
+//! countdown itself, and the drive ends at the finish line (the driveline's end without one), at `stop_distance` (the
+//! closeness tests' first 5 km), when the controller gives up (stuck, rolled), when the car is over `OFF_ROAD` m off the
+//! driveline for `OFF_ROAD_STEPS` steps, or when it falls (no wheel on the ground, sinking) or its pose goes non-finite.
 //! Saves, records and replays are out of scope (rejected in `args`).
 //!
 //! The controller is the same [`Driver`] the NGP drive runs, at its 7 ms step (`per == 1`, so none of its
 //! NGP-only launch, declutch and stall logic runs: our car has its own clutch, and no clutch help). The
-//! countdown holds the handbrake with the engine revved in neutral, as the NGP drive does. On gravel the
-//! brush runs at the world's friction for the surface: the loose-surface tyre is not wired through the
-//! `Tyre` interface yet (slice 4 reports the behaviour as it is).
+//! countdown holds the handbrake with the engine revved in neutral, as the NGP drive does.
 
 use std::fmt::Write as _;
 
 use rbr_gameplay::control::QuantizedControl;
 use rbr_gameplay::race_clock::COUNTDOWN;
-use rbr_physics::step::read::StageWorld;
+use rbr_world::StageWorld;
 use rerbr_car_contract::{CarControl, CarPhysics};
 use rerbr_car_physics::aids;
 
@@ -51,10 +43,11 @@ const TRACE_HEADER: &str =
 
 /// The research trace's front wheel columns (`RERBR_TRACE_WHEELS`).
 const WHEEL_HEADER: &str = " fl_fz fl_fy fl_fx fl_sy fl_mz fl_travel fr_fz fr_fy fr_fx fr_sy fr_mz fr_travel \
-     align lateral longitudinal load fl_gz fl_nx fl_ny fr_gz fr_nx fr_ny\n";
+     align lateral longitudinal load struck fl_gz fl_nx fl_ny fr_gz fr_nx fr_ny rl_fz rl_travel rr_fz rr_travel vz\n";
 
 /// The front wheels' columns after the step: load, lateral and longitudinal force, lateral slip, aligning moment,
-/// strut travel; then the column torque's parts summed over the two wheels.
+/// strut travel; then the column torque's parts summed over the two wheels, the ground under them, the rear wheels'
+/// load and strut travel, and the car's vertical speed (the ride).
 fn front_wheels(car: &Physical) -> String {
     let wheels = car.car.wheels();
     let mut line = String::new();
@@ -72,6 +65,10 @@ fn front_wheels(car: &Physical) -> String {
     for g in &car.car.ground_reads()[..2] {
         let _ = write!(line, " {:.5} {:.5} {:.5}", g[2], g[3], g[4]);
     }
+    for w in &wheels[2..] {
+        let _ = write!(line, " {:.1} {:.5}", w.load, w.pose.strut_travel);
+    }
+    let _ = write!(line, " {:.4}", car.pose().velocity[2]);
     line
 }
 
@@ -149,6 +146,8 @@ pub fn drive_physical(
     let (line, line_values) = stage.line();
     let mut driver = Driver::new(line, line_values.to_vec(), top, None)
         .with_step(step_s)
+        .with_physical_car()
+        .with_gears(car.top_gear())
         .with_flat_out(flat_out)
         .with_obstacles(&stage.obstacles);
     if let Some(plan) = plan {
@@ -171,7 +170,8 @@ pub fn drive_physical(
         _ => total - 1.0,
     };
     let finish_dist = if stage.period().is_some() { f32::INFINITY } else { end_dist.max(0.0) };
-    let mut world = StageWorld::new(live.runner());
+    let handle = live.runner().world_handle();
+    let mut world = StageWorld::new(&handle);
     let mut samples: Vec<StageSample> = Vec::new();
     let mut trace = String::from(TRACE_HEADER);
     if trace_wheels {
@@ -210,9 +210,14 @@ pub fn drive_physical(
             end = format!("a non-finite pose at step {k}");
             break;
         }
+        let resets = car.car.resets();
+        if !resets.none() {
+            end = format!("a non-finite state put back at step {k} (hubs {}, tyres {})", resets.hubs, resets.tyres);
+            break;
+        }
         let at_dist = distance(&driver.values, sense.parameter);
         let off_pt = sub(pose.position, point(driver.track, sense.parameter));
-        let off = off_pt[0].hypot(off_pt[1]);
+        let off = libm::hypotf(off_pt[0], off_pt[1]);
         samples.push(StageSample { step: k, t: elapsed - COUNTDOWN, dist: at_dist, speed: pose.speed(), off });
         let (glong, glat) = before.map_or((0.0, 0.0), |v| specific_force(&pose, v, step_s));
         before = Some(pose.velocity);
@@ -264,7 +269,7 @@ pub fn drive_physical(
             break;
         }
         let wheels = car.car.wheels();
-        let tilt = pose.rotate([0.0, 0.0, 1.0])[2].clamp(-1.0, 1.0).acos().to_degrees();
+        let tilt = libm::acosf(pose.rotate([0.0, 0.0, 1.0])[2].clamp(-1.0, 1.0)).to_degrees();
         if tilt > tilt_max {
             (tilt_max, tilt_step) = (tilt, k);
         }
@@ -375,7 +380,7 @@ pub fn drive_physical(
     }
     // Each tyre's state at the end of the run (the finish, or the step limit): the tread worn is the share of its depth
     // and the distance's share of 20 km is the Sardinia stage the abrasion coefficient is set to
-    // (`rerbr_tyre_model::tread::ABRASION`).
+    // (`rerbr_tyre_model::tread::Data::abrasion`).
     let driven = samples.last().map_or(0.0, |s| s.dist - samples.first().map_or(0.0, |f| f.dist));
     for (name, r) in ["front left", "front right", "rear left", "rear right"].iter().zip(car.car.tread_reports()) {
         if let Some(r) = r {
@@ -429,10 +434,11 @@ pub fn drive_physical(
         let fx = d.effects();
         let most = |words: &mut dyn Iterator<Item = f32>| words.fold(0.0f32, |m, w| m.max(w.abs()));
         eprintln!(
-            "physical: the wheel words at the end, the most of the four wheels: top mount {:.3} up / {:.3} side, steering rod {:.3}, hub {:.3}",
+            "physical: the wheel words at the end, the most of the four wheels: top mount {:.3} up / {:.3} side, steering rod {:.3}, control arm {:.3}, hub {:.3}",
             most(&mut fx.top_mount.iter().map(|w| w[0])),
             most(&mut fx.top_mount.iter().map(|w| w[1])),
             most(&mut fx.steering_rod.iter().copied()),
+            most(&mut fx.control_arm.iter().copied()),
             most(&mut fx.hub.iter().copied())
         );
     }

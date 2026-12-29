@@ -1,9 +1,10 @@
 //! The catalogue tyre against its running pressure (`notes/tyre-catalogue.md`, "Pressure"): the reference pressure
 //! changes nothing, the factors go the published way and size, the input is safe. `lab_sweep` prints the sweep
-//! (`cargo test -p rerbr-tyre-model --test pressure -- --ignored --nocapture`).
+//! (`cargo test -p rerbr-tyre-model --test all pressure -- --ignored --nocapture`).
 
 use rerbr_tyre_model::catalogue::{self, Size, Type, CX_OVER_CY, PATCH_FILL, SIGMA_OVER_RADIUS};
-use rerbr_tyre_model::wheel::{Brush, Force, Input, Surface, Tyre};
+use rerbr_tyre_model::rig::settle;
+use rerbr_tyre_model::wheel::{Brush, Force, Input, Surface};
 
 fn near(value: f64, expected: f64, tolerance: f64, what: &str) {
     assert!((value - expected).abs() <= tolerance, "{what}: {value} against {expected} ± {tolerance}");
@@ -38,8 +39,6 @@ fn the_reference_pressure_is_bit_identical_to_the_unpressured_build() {
             assert_eq!(c.carcass_y, cy0 / (SIGMA_OVER_RADIUS * size.radius));
             let tread = size.tread_width.unwrap_or(size.width * t.reference.tread_ratio);
             assert_eq!(c.half_length, fz0 / (2.0 * tread * PATCH_FILL * t.pressure_kpa * 1000.0));
-            assert_eq!(c.calibration.mu_ys, t.brush.mu_ys);
-            assert_eq!(c.calibration.mu_xk, t.brush.mu_xk);
             if let Some(k) = size.vertical_stiffness {
                 assert_eq!(c.vertical.stiffness, k);
             }
@@ -53,7 +52,7 @@ fn half_a_bar_more_moves_the_tarmac_tyre_the_published_way() {
     let size = t.reference_size();
     let (a, b) = (t.build(&size).compound, t.build_at(&size, Some(t.pressure_kpa + 50.0)).compound);
     let ratio = |x: f64, y: f64| y / x - 1.0;
-    // MF 6.1 at 4 kN, +0.5 bar from 2.0-2.6 bar (`notes/tyre-model.md`): Kyα -11 to -14 %, Kx -14 to -17 %,
+    // MF 6.1 at 4 kN, +0.5 bar from 2.0-2.6 bar (`notes/physical-realism.md`): Kyα -11 to -14 %, Kx -14 to -17 %,
     // c_y +13-16 %; the pressure balance, half length ∝ 1/p; k_z +0.71 kN/m per kPa (+15 %).
     let cy = ratio(a.calibration.cy0, b.calibration.cy0);
     assert!((-0.14..=-0.08).contains(&cy), "Kyα {cy}");
@@ -63,8 +62,7 @@ fn half_a_bar_more_moves_the_tarmac_tyre_the_published_way() {
     assert!((0.10..=0.18).contains(&carcass), "carcass {carcass}");
     near(b.half_length / a.half_length, t.pressure_kpa / (t.pressure_kpa + 50.0), 1e-12, "half length");
     // The peak frictions are held (the sets disagree in sign).
-    assert_eq!((a.calibration.mu_ys, a.calibration.mu_yk), (b.calibration.mu_ys, b.calibration.mu_yk));
-    assert_eq!((a.calibration.mu_xs, a.calibration.mu_xk), (b.calibration.mu_xs, b.calibration.mu_xk));
+    assert_eq!(a.grip, b.grip);
     let kz = ratio(a.vertical.stiffness, b.vertical.stiffness);
     assert!((0.12..=0.22).contains(&kz), "k_z {kz}");
     // Relaxation length C_y / c_y shortens: MF 6.1 -21 to -26 %, op het Veld -12 %.
@@ -102,6 +100,25 @@ fn the_loose_tyre_keeps_its_slip_stiffnesses_and_levels() {
 }
 
 #[test]
+fn a_heavier_load_always_holds_more_on_loose_ground() {
+    // The soil's shear strength rises with the load on it: the grip per load falls, the force does not.
+    for t in catalogue::types().iter().filter(|t| t.loose.is_some()) {
+        let levels = t.build(&t.reference_size()).loose.unwrap().levels;
+        let rated = levels.load[levels.load.len() - 1] / 5.0;
+        let mut last = (0.0, 0.0);
+        for k in 1..=60 {
+            let load = f64::from(k) * 0.1 * rated;
+            let (side, along) = levels.at(load);
+            assert!(side * load > last.0 && along * load > last.1, "{} at {load} N: {side} {along}", t.name);
+            last = (side * load, along * load);
+        }
+        // Past 1.5 times the reference load at the exponent the table has up to there.
+        let slope = |a: f64, b: f64| (levels.at(b * rated).0 / levels.at(a * rated).0).ln() / (b / a).ln();
+        near(slope(1.5, 5.0), slope(0.5, 1.5), 0.005, t.name.as_str());
+    }
+}
+
+#[test]
 fn any_pressure_is_safe_and_held_to_a_sane_range() {
     let t = tarmac();
     let size = t.reference_size();
@@ -115,7 +132,6 @@ fn any_pressure_is_safe_and_held_to_a_sane_range() {
         let in_range = |x: f64| x.is_finite() && x > 0.0;
         assert!(in_range(c.calibration.cy0) && in_range(c.calibration.cx0) && in_range(c.carcass_y), "{p}");
         assert!(in_range(c.half_length) && in_range(c.vertical.stiffness), "{p}");
-        assert!(in_range(c.calibration.mu_ys) && in_range(c.calibration.mu_xs), "{p}");
     }
     assert_eq!(format!("{:?}", held(-1.0)), format!("{:?}", lowest));
     assert_eq!(format!("{:?}", held(1e9)), format!("{:?}", highest));
@@ -124,29 +140,13 @@ fn any_pressure_is_safe_and_held_to_a_sane_range() {
 fn input(load: f32, radius: f32, alpha_deg: f32, kappa: f32) -> Input {
     let (s, c) = alpha_deg.to_radians().sin_cos();
     let speed = 15.0;
-    Input {
-        dt: 0.001,
-        load,
-        v_forward: speed * c,
-        v_left: speed * s,
-        spin: speed * c / radius * (1.0 + kappa),
-        radius,
-        width: 0.235,
-        camber_sin: 0.0,
-        surface: Surface {
-            class: [2, 2],
-            blend: 0.0,
-            friction_static: 1.15,
-            friction_kinetic: 0.95,
-            wetness: 0.0,
-            soil_depth: 0.0,
-        },
-    }
+    let rolling = Input::rolling([speed * c, speed * s], radius * tarmac().rolling_over_free as f32);
+    let spin = rolling.spin * (1.0 + kappa);
+    Input { dt: 0.001, load, spin, radius, width: 0.235, surface: Surface::hard(2, 1.15), ..rolling }
 }
 
 fn settled(t: &Type, p: f64, x: &Input) -> Force {
-    let mut brush = Brush::new(t.build_at(&t.reference_size(), Some(p)).compound);
-    (0..3000).map(|_| brush.contact(x)).last().unwrap()
+    settle(&mut Brush::new(t.build_at(&t.reference_size(), Some(p)).compound), x, 3000)
 }
 
 #[test]

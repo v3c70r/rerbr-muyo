@@ -1,15 +1,23 @@
 # reRBR (work in progress)
 
-![The cockpit of an Audi quattro A2 Group B sliding through the rocks of El Condor past the crowd, the dials lit by the low sun](docs/clips/condor-sideways-cockpit.webp)
+![The cockpit of our Ford Sierra RS Cosworth 4x4 sliding through the rocks of El Condor past the crowd in low sun](docs/clips/condor-sideways-cockpit.webp)
 
-Reimplementation of Richard Burns Rally 1.02 with NGP 7 physics. Not a mod, not a repackage, an actual rewrite from scratch. Everything you know and love, enhanced. It starts on its own and plays the stages and cars you give it: a RallySimFans or other RBR install, the game's disc image, or stages and cars you add one by one.
+Reimplementation of Richard Burns Rally for the next era of rally sims. Not a mod, not a repackage, an actual rewrite from scratch. Everything you know and love, enhanced. It starts on its own: the launcher downloads our own cars and a stage to drive them on. It also plays what you give it: a RallySimFans or other RBR install, the game's disc image, or stages and cars you add one by one.
 
 ## Why
 
 - **Native on Linux, macOS and Windows.** No Wine, no Proton.
 - **NGP 7 physics.** NGP 7.4.778 from your install, or downloaded by the launcher when you have none.
-- **No install needed.** Your stages and cars come from a list of sources. An RBR or RallySimFans folder is read
-  in place and never written. The game's disc image is imported once. With neither, you drive what you add.
+- **Experimental physics that go beyond NGP.** ReRBR's own suspension, drivetrain, tyres and damage. You choose them in
+  Settings > General > Physics. [Compare the models](docs/experimental-physics.md),
+  [choose tyres](docs/tyre-model.md) or [adjust a setup](docs/experimental-physics.md#setting-up-a-car).
+- **Our own cars.** An Alpine A110 1600S, Lancia Rally 037, Peugeot 205 Turbo 16, Ford Sierra RS Cosworth 4x4, VW
+  Golf II GTI 16V and Citroën Saxo Super 1600, modelled from scratch. The launcher downloads them, and they drive on
+  the experimental physics.
+- **The Playground.** Our own stage for free roam on gravel and tarmac, with an old slate quarry, a hamlet and a forest
+  road in the Ardennes. It is a download too.
+- **No install needed.** Our cars and the Playground run without RBR or NGP. If you have RBR, add it for its stages and
+  cars: an RBR or RallySimFans folder is read in place and never written, and the game's disc image is imported once.
 - **The original game around it.** Weather, damage, the service park, the championship and the stage records work
   as in RBR 1.02, checked against recordings of the original.
 - **The community's cars and stages.** Any original file format stage and NGP car works out of the box, and community BTB stages work experimentally.
@@ -24,32 +32,34 @@ Reimplementation of Richard Burns Rally 1.02 with NGP 7 physics. Not a mod, not 
 
 ## Gallery
 
+The cars are ReRBR's own, which the launcher downloads as [packs](docs/packs.md).
+
 | | |
 |---|---|
-| ![An Audi quattro A2 Group B on a wet Pengonpohja in the low evening sun, light through the pines and a puddle by the road, seen from a wide fly-by camera](docs/shots/golden-pengonpohja-quattro-flyby.jpg) | ![The cockpit of an Audi quattro A2 Group B passing a sunlit red barn on Pirttikulma in the afternoon, the road ahead through the windscreen](docs/shots/day-pirttikulma-quattro-cockpit.jpg) |
-| Audi quattro A2 Group B (model by Shenshee), Pengonpohja (stage by Justup & BTBfin) | Audi quattro A2 Group B (model by Shenshee), Pirttikulma (stage by Justup & BTBfin) |
-| ![A Toyota Celica ST185 Group A climbing the hairpins below the chalet on Joux Verte, spruces, spectators and the mountains behind](docs/shots/day-joux-verte-celica-chase.jpg) | ![A blue Toyota GR Yaris Rally2 in light fog on Comb I](docs/shots/fog-621-yaris-chase.jpg) |
-| Toyota Celica 2000GT-FOUR RC (ST185) Group A (model by gonzo_kool & kazuma_NARU), Joux Verte SS7 reversed (Assetto Corsa track by JCRR) | Toyota GR Yaris Rally2 (model by Ha3aP, [livery by Zenor Designs](http://rbrskinscenter.free.fr/shared_link.php?ID=1563)), Comb I (stage by Edd Hartley) |
-| ![A Ford Escort Mk II RS Group 4 on a snowy Peklo Snow](docs/shots/snow-peklo-escort-flyby.jpg) | ![A Ford Fiesta Rally2 lighting up a wooded bend on Gabiria–Legazpi 2004 at night](docs/shots/night-gabiria-fiesta-chase.jpg) |
-| Ford Escort Mk II RS Group 4 (model by Ha3aP, fixed by WorkerBee), Peklo Snow (stage by Miro Kurek) | Ford Fiesta Rally2 (model by G. Rodriguez & D. Antonelli), Gabiria–Legazpi 2004 (Assetto Corsa track by SuperStage) |
-| ![A Toyota GR Yaris Rally2 kicking up dust on a gravel bend between the trees on Comb I](docs/shots/golden-621-yaris-flyby.jpg) | ![A Toyota GR Yaris Rally2 on a wet stretch of Falstone II, with green and white course tape in the foreground](docs/shots/rain-falstone-yaris-flyby.jpg) |
-| Toyota GR Yaris Rally2 (model by Ha3aP), Comb I (stage by Edd Hartley) | Toyota GR Yaris Rally2 (model by Ha3aP), Falstone II, Great Britain |
-| ![The cockpit of a Fiat 131 Abarth Group 4 at night in the rain on Luceram Col Saint Roch, its dials lit red](docs/shots/night-luceram-131-cockpit.jpg) | ![A Renault Clio Rally3 in the low evening sun on Komarov Snow](docs/shots/golden-komarov-clio-chase.jpg) |
-| Fiat 131 Abarth Group 4 (model by DMRally74), Luceram Col Saint Roch (stage by Casgra11) | Renault Clio Rally3 (model by DMRally74), Komarov Snow (stage by Miro Kurek, Myra43 & Napa RBR Cup) |
-| ![The cockpit of a Ford Fiesta Rally2 on Luceram Col Saint Roch in the morning sun, the road ahead seen through the windscreen](docs/shots/day-luceram-fiesta-cockpit.jpg) | ![A Ford Escort Mk II RS Group 4 on a village lane in the morning mist on Semetin 2009](docs/shots/fog-semetin-escort-chase.jpg) |
-| Ford Fiesta Rally2 (model by G. Rodriguez & D. Antonelli), Luceram Col Saint Roch (stage by Casgra11) | Ford Escort Mk II RS Group 4 (model by Ha3aP, fixed by WorkerBee), Semetin 2009 (stage by Vasek Sourek) |
-| ![An Alpine A110 Rally RGT on Akina Uphill at dusk, guardrails, road signs and the forest behind](docs/shots/golden-akina-alpine-chase.jpg) | ![A BMW M3 E30 Group A rounding a sunlit bend on the Nordschleife, with painted asphalt and trees behind](docs/shots/golden-nordschleife-m3-flyby.jpg) |
-| Alpine A110 Rally RGT (model by DMRally74), Akina Uphill (Assetto Corsa track by Project Kaido) | BMW M3 E30 Group A (model by Atiwrc), Nordschleife (Assetto Corsa track) |
-| ![An Alpine A110 Rally RGT on a Sa Calobra hairpin in the low evening sun, long shadows over the rocks and the mountains hazy behind](docs/shots/golden-sa-calobra-alpine-flyby.jpg) | ![A Toyota GR Yaris Rally2 on Crequy in the morning fog, low sun through the trees](docs/shots/fog-crequy-yaris-chase.jpg) |
-| Alpine A110 Rally RGT (model by DMRally74), Sa Calobra (Assetto Corsa track by SuperStage) | Toyota GR Yaris Rally2 (model by Ha3aP), Crequy (Assetto Corsa track by JCRR) |
-| ![A Lancia Delta HF 4WD Group A throwing up snow between the pines on Col de Turini 2](docs/shots/golden-dr-turini2-delta-flyby.jpg) | ![A Ford Escort Mk II RS Group 4 on a gravel road through green hills on Hafren 2](docs/shots/golden-dr-hafren2-escort-flyby.jpg) |
-| Lancia Delta HF 4WD Group A, Col de Turini 2 (DiRT Rally stage) | Ford Escort Mk II RS Group 4, Hafren 2 (DiRT Rally stage) |
-| ![A Toyota GR Yaris Rally2 on a ledge of Ghymno 2 in the golden light](docs/shots/golden-dr-ghymno2-epic-ledge.jpg) | ![A Hyundai i20 Coupe WRC 2020 at a hairpin on Col de Turini 1 in the golden light](docs/shots/golden-dr-turini-epic-hairpin.jpg) |
-| Toyota GR Yaris Rally2, Ghymno 2 (DiRT Rally stage) | Hyundai i20 Coupe WRC 2020, Col de Turini 1 (DiRT Rally stage) |
-| ![A Hyundai i20 Coupe WRC 2020 trailing dust between the fences of a New England farm on North Fork Pass, pines and autumn trees in the golden light](docs/shots/golden-dr2-north-fork-i20-flyby.jpg) | ![A Toyota GR Yaris Rally2 trailing dust round a bend of Te Awanga Forward in the morning mist, ferns and bush in front, a cut bank beside the road and the hills fading into the haze](docs/shots/fog-dr2-te-awanga-yaris-flyby.jpg) |
-| Hyundai i20 Coupe WRC 2020, North Fork Pass (DiRT Rally 2.0 stage) | Toyota GR Yaris Rally2, Te Awanga Forward (DiRT Rally 2.0 stage) |
+| ![A white Peugeot 205 Turbo 16 trailing dust on a wet Pengonpohja in the low evening sun, light through the pines and puddles by the road, seen from a wide fly-by camera](docs/shots/golden-pengonpohja-205-flyby.jpg) | ![A Lancia Rally 037 rounding a sunlit bend on the Nordschleife, with painted asphalt and trees behind](docs/shots/golden-nordschleife-037-flyby.jpg) |
+| Peugeot 205 Turbo 16 Evolution 2 Group B, Pengonpohja (stage by Justup & BTBfin) | Lancia Rally 037 Evolution Group B, Nordschleife (Assetto Corsa track) |
+| ![A VW Golf II GTI kicking up dust on a gravel bend between the trees on Comb I](docs/shots/golden-621-golf-flyby.jpg) | ![The cockpit of an Alpine A110 on Luceram Col Saint Roch in the morning sun, the road ahead seen through the windscreen](docs/shots/day-luceram-alpine-cockpit.jpg) |
+| VW Golf II GTI 16V Group A, Comb I (stage by Edd Hartley) | Alpine A110 1600S Group 4, Luceram Col Saint Roch (stage by Casgra11) |
+| ![An Alpine A110 with its six yellow lamps lit in the fog on a snowy Peklo Snow](docs/shots/snow-peklo-alpine-flyby.jpg) | ![A red Citroën Saxo Super 1600 on a wet stretch of Falstone II, with green and white course tape in the foreground](docs/shots/rain-falstone-saxo-flyby.jpg) |
+| Alpine A110 1600S Group 4, Peklo Snow (stage by Miro Kurek) | Citroën Saxo Super 1600, Falstone II, Great Britain |
+| ![A Lancia Rally 037 climbing the hairpins below the chalet on Joux Verte, spruces, spectators and the mountains behind](docs/shots/day-joux-verte-037-chase.jpg) | ![The cockpit of a Ford Sierra RS Cosworth 4x4 passing a sunlit red barn on Pirttikulma in the afternoon, the road ahead through the windscreen](docs/shots/day-pirttikulma-sierra-cockpit.jpg) |
+| Lancia Rally 037 Evolution Group B, Joux Verte SS7 reversed (Assetto Corsa track by JCRR) | Ford Sierra RS Cosworth 4x4 Group A, Pirttikulma (stage by Justup & BTBfin) |
+| ![A VW Golf II GTI lighting up a wooded bend on Gabiria–Legazpi 2004 at night](docs/shots/night-gabiria-golf-chase.jpg) | ![A Citroën Saxo Super 1600 on Crequy in the morning fog, low sun through the trees](docs/shots/fog-crequy-saxo-chase.jpg) |
+| VW Golf II GTI 16V Group A, Gabiria–Legazpi 2004 (Assetto Corsa track by SuperStage) | Citroën Saxo Super 1600, Crequy (Assetto Corsa track by JCRR) |
+| ![An Alpine A110 on a Sa Calobra hairpin in the low evening sun, long shadows over the rocks and the mountains hazy behind](docs/shots/golden-sa-calobra-alpine-flyby.jpg) | ![A Ford Sierra RS Cosworth 4x4 throwing up snow between the pines on Col de Turini 2](docs/shots/golden-dr-turini2-sierra-flyby.jpg) |
+| Alpine A110 1600S Group 4, Sa Calobra (Assetto Corsa track by SuperStage) | Ford Sierra RS Cosworth 4x4 Group A, Col de Turini 2 (DiRT Rally stage) |
+| ![A VW Golf II GTI on a gravel road through green hills on Hafren 2](docs/shots/golden-dr-hafren2-golf-flyby.jpg) | ![The cockpit of a Lancia Rally 037 at night in the rain on Luceram Col Saint Roch, its dials lit orange](docs/shots/night-luceram-037-cockpit.jpg) |
+| VW Golf II GTI 16V Group A, Hafren 2 (DiRT Rally stage) | Lancia Rally 037 Evolution Group B, Luceram Col Saint Roch (stage by Casgra11) |
+| ![A Citroën Saxo Super 1600 trailing dust round a bend of Te Awanga Forward in the morning mist, ferns and bush in front, a cut bank beside the road and the hills fading into the haze](docs/shots/fog-dr2-te-awanga-saxo-flyby.jpg) | ![A Ford Sierra RS Cosworth 4x4 trailing dust between the fences of a New England farm on North Fork Pass, pines and autumn trees in the golden light](docs/shots/golden-dr2-north-fork-sierra-flyby.jpg) |
+| Citroën Saxo Super 1600, Te Awanga Forward (DiRT Rally 2.0 stage) | Ford Sierra RS Cosworth 4x4 Group A, North Fork Pass (DiRT Rally 2.0 stage) |
+| ![An Alpine A110 on a village lane in the morning mist on Semetin 2009](docs/shots/fog-semetin-alpine-chase.jpg) | ![A VW Golf II GTI in the low evening sun on Komarov Snow](docs/shots/golden-komarov-golf-chase.jpg) |
+| Alpine A110 1600S Group 4, Semetin 2009 (stage by Vasek Sourek) | VW Golf II GTI 16V Group A, Komarov Snow (stage by Miro Kurek, Myra43 & Napa RBR Cup) |
+| ![A Citroën Saxo Super 1600 on a ledge of Ghymno 2 in the golden light](docs/shots/golden-dr-ghymno2-epic-ledge.jpg) | ![An Alpine A110 at a hairpin on Col de Turini 1 in the golden light](docs/shots/golden-dr-turini-epic-hairpin.jpg) |
+| Citroën Saxo Super 1600, Ghymno 2 (DiRT Rally stage) | Alpine A110 1600S Group 4, Col de Turini 1 (DiRT Rally stage) |
+| ![A VW Golf II GTI on Akina Uphill at dusk, guardrails, road signs and the forest behind](docs/shots/golden-akina-golf-chase.jpg) | ![A Ford Sierra RS Cosworth 4x4 in light fog on Comb I](docs/shots/fog-621-sierra-chase.jpg) |
+| VW Golf II GTI 16V Group A, Akina Uphill (Assetto Corsa track by Project Kaido) | Ford Sierra RS Cosworth 4x4 Group A, Comb I (stage by Edd Hartley) |
 
-The whole set of 49: [docs/shots](docs/shots/README.md).
+The whole set of 49, community cars among them: [docs/shots](docs/shots/README.md).
 
 ## Goals
 
@@ -87,17 +97,18 @@ Development happens mostly on macOS and Linux, so Windows may have more bugs for
 1. **Download** your system's file from the newest [release](https://github.com/JodusNodus/rerbr/releases).
    Nothing else needs installing, and none of it is signed:
    - **Windows** 10 or later, x86_64: extract the `.zip` and start `rerbr.exe`. At "Windows protected your PC",
-     press **More info**, then **Run anyway**.
+     press **More info**, then **Run anyway**. When a newer version is out, ReRBR offers to install it itself.
    - **macOS** 11 or later, Apple silicon: drag ReRBR from the `.dmg` to Applications. The first time macOS blocks
      it: press **Done**, then **Open Anyway** in System Settings → Privacy & Security.
    - **Linux** x86_64: `chmod +x` the `.AppImage` and start it. It needs FUSE 2 or 3; without it, add
      `--appimage-extract-and-run`.
-2. **Start it** and add your sources ([below](#your-sources)). The launcher takes it from there.
+2. **Start it.** The launcher takes it from there: **Get cars…** and **Get stages…** download ReRBR's own and list the
+   community's. If you have Richard Burns Rally, add it too ([below](#adding-richard-burns-rally)).
 
-### Your sources
+### Adding Richard Burns Rally
 
-ReRBR's stages and cars come from your sources (Settings › General › Sources), first to last. Where two have the
-same stage or car, the first one's is used:
+ReRBR also plays the stages and cars of your own installs (Settings › General › Richard Burns Rally), first to last.
+Where two have the same stage or car, the first one's is used:
 - **A RallySimFans or other RBR install.** This is the easiest: it has the game, NGP, and the community's cars and
   stages. It is read in place and never written.
 - **The DVD image, and no Windows at all:** the retail stages, cars and rally school come from the game's disc
@@ -106,13 +117,62 @@ same stage or car, the first one's is used:
   ([docs/import-disc.md](docs/import-disc.md)). ReRBR never downloads it for you and bundles nothing from it.
 - **Nothing:** the cars and stages you add (and NGP, downloaded for you), without the rally school.
 
+### SimHub
+
+ReRBR sends its telemetry straight to [SimHub](https://www.simhubdash.com/) for dashboards, LEDs, bass shakers and
+motion, with both NGP and Physical cars. This is new: please report what works and what doesn't in
+[#18](https://github.com/JodusNodus/rerbr/issues/18).
+
+1. Install SimHub 9.11.5 or newer.
+2. In ReRBR, turn on **Send to SimHub** in Settings › General › Telemetry. Keep the address `127.0.0.1:6778`. On
+   Windows this also adds ReRBR to SimHub.
+3. Restart SimHub, find **ReRBR** in its list of games and activate it.
+4. Start a drive. The data arrives while you're on a stage, not in the launcher or in a replay.
+
+**ReRBR isn't in SimHub's list?** Close SimHub, copy [`ReRBR.simdef`](data/simhub/ReRBR.simdef) into
+`%LocalAppData%\SimHub\ExternalSims\Definitions\ReRBR\` (make the folder) and start SimHub again.
+
+**ReRBR on Linux or macOS, or on another PC than SimHub?** Copy the file as above on the PC with SimHub, set the
+address in ReRBR to that PC's, such as `192.168.1.20:6778`, and allow UDP port 6778 through its firewall.
+
+**Not sent yet:** steering wheel angle, oil temperature and pressure, damage, wheel slip and lock, lights, and your best
+time. On circuits the lap time is the whole session's. **Send NGP telemetry**, just above, is a different format for tools
+made for NGP; SimHub doesn't need it.
+
+## The Muyo backend (experimental)
+
+Besides the wgpu renderer, this fork carries a second rendering backend built on the
+[Muyo](https://github.com/v3c70r/muyo-renderer) library's render graph and device layer
+(`muyo_rg` / `muyo_device`). It is fully GPU-driven: a compute pass culls meshlets and writes the indirect
+draw commands, mesh shaders rasterise the stage into a visibility buffer (opaque, sky and alpha-tested
+cut-out streams), and a compute resolve shades the visible triangles from their ids. No CPU-built draw
+list reaches the GPU, and nothing is read back on the presented path.
+
+The backend lives in [`muyo/native`](muyo/native) as a C ABI shared library (`rerbr_muyo.dll`); the viewer
+loads it at run time and reaches it with `--backend muyo` (or `--muyo`). The stage is exported to it as a
+self-describing package by the same loader the wgpu renderer uses, including the interactive objects
+(signs, banners, the start board) and the stage's characters, whose meshes are re-skinned on the CPU and
+uploaded every frame so they animate. wgpu stays the default and the shipping renderer.
+
+```sh
+viewer track-10_O --muyo --screenshot muyo.png   # one off-screen frame through the Muyo backend
+viewer track-10_O --muyo                         # a window with a fly camera (WASD, mouse, Escape)
+```
+
+It is a test bed for Muyo's render graph features, stage-only for now (no car, HUD, weather, shadows or
+post-processing), and its look is simpler than wgpu's: the stage's baked light with the weather row's
+sun and an analytic sky, not the physically based sky, relight and exposure. How it is built, what is
+verified and what is still open is in [`muyo/README.md`](muyo/README.md) and
+[`notes/muyo-renderer.md`](notes/muyo-renderer.md).
+
 ## Contributing
 
 Found a bug? [Open an issue](https://github.com/JodusNodus/rerbr/issues/new?template=bug_report.yml). When a drive
 stops with an error, the launcher offers to open one filled in with the end of its log (in `logs/`).
 
 Start with [docs/development.md](docs/development.md): set up, running it, the code map, the rules and the checks.
-The open work is in [notes/status.md](notes/status.md).
+For physics, see the [engineering reference](docs/physical-reference.md) and
+[decisions and evidence](notes/physics-decisions.md). Open work is in [notes/status.md](notes/status.md).
 
 ## Credits
 
@@ -125,11 +185,13 @@ ReRBR stands on the work of many people. Thank you.
 [gvrc.de](https://gvrc.de/NGP.html) hosts NGP and the NGP car packs.
 
 **RallySimFans.** The team that keeps RBR alive, and every car and stage author whose work players drive. The
-captions above credit the car models and the community stages shown.
+captions above credit the community stages shown. Car models in [docs/shots](docs/shots/README.md) are by Shenshee (Audi
+quattro A2), DMRally74 (Renault Clio Rally3), Ha3aP with a fix by WorkerBee (Ford Escort Mk II), G. Rodriguez &
+D. Antonelli (Ford Fiesta Rally2), Atiwrc (BMW M3 E30) and others.
 
 **Plugins and projects we learned from.**
 - RBRHUD by Towerbrah: the cockpit dials are drawn from its gauge data.
-- RBRControls (Steven Lee, mika-n, Towerbrah, Detegr, RSWats): an initial reference for the advanced H-shifter.
+- RBRControls (Steven Lee, mika-n, Towerbrah, Detegr, RSWats): an initial reference for the realistic H-shifter.
 - [NGPCarMenu](https://github.com/mika-n/NGPCarMenu) by MIKA-N: its notes on the game's memory. Copyright (c) 2020
   by MIKA-N. All rights reserved. The full notice, which its licence asks us to keep, is in
   [`notes/references/ngpcarmenu/LicenseText.txt`](notes/references/ngpcarmenu/LicenseText.txt). NGPCarMenu in turn credits
@@ -143,9 +205,8 @@ captions above credit the car models and the community stages shown.
 - [openRBRVR](https://github.com/Detegr/openRBRVR) by Detegr.
 
 **Sounds, voice and models we ship.** Each keeps its own licence. The full credits are in the files linked here.
-- Built-in car (VW Golf II GTI 16V Group A): our own model, under this program's licence
-  ([`data/cars/vw-golf-ii-gti-16v-gra/MODEL.md`](data/cars/vw-golf-ii-gti-16v-gra/MODEL.md); what a ReRBR car is on
-  disc: [docs/cars.md](docs/cars.md)).
+- ReRBR's own cars and stages are downloads ([docs/packs.md](docs/packs.md)): each shows its licence and credits in the
+  launcher, and carries them. What such a car is on disc: [docs/cars.md](docs/cars.md).
 - Sounds: recordings by Freesound contributors, CC0 and one CC BY 4.0
   ([`crates/rbr-sound/sounds/CREDITS.md`](crates/rbr-sound/sounds/CREDITS.md)).
 - Built-in co-driver: the voice bm_daniel of [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad,
@@ -157,6 +218,9 @@ captions above credit the car models and the community stages shown.
 - Crowd, marshals and photographers: [Microsoft Rocketbox](https://github.com/microsoft/Microsoft-Rocketbox) avatars
   and animations, Copyright (c) 2020 Microsoft, MIT
   ([`crates/rbr-render/assets/crowd/CREDITS.md`](crates/rbr-render/assets/crowd/CREDITS.md)).
+- Driver and co-driver: Microsoft Rocketbox bodies (as above), their gloves on the hand of Blender Studio's
+  [Human Base Meshes](https://www.blender.org/download/demo-files/), CC0
+  ([`crates/rbr-render/assets/crew/CREDITS.md`](crates/rbr-render/assets/crew/CREDITS.md)).
 
 ## License
 

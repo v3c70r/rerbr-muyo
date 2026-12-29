@@ -2,7 +2,7 @@
 
 use super::feed::Feed;
 use super::input::{movement, select_gear};
-use crate::draw::{car_lens, choose_camera, demo_hint, draw_world, readout, take_live, update_dials};
+use crate::draw::{self, car_lens, choose_camera, demo_hint, draw_world, readout, take_live, update_dials};
 use crate::shown::{self, Feedback};
 use crate::triple;
 use rbr_input::bindings::{self, Action};
@@ -11,6 +11,7 @@ use rbr_input::nav::Nav;
 use rbr_input::shifter;
 use rbr_recording::pose::CarPose;
 use rbr_render::hud::hud_page;
+use rbr_render::hud::menu::Device;
 use rbr_render::hud::pause;
 use rbr_render::hud::results::{self as result_actions};
 use rbr_render::hud::school;
@@ -21,7 +22,7 @@ use rbr_render::renderer::FrameView;
 use std::time::{Duration, Instant};
 use winit::keyboard::KeyCode;
 
-use super::{App, DemoPlay, FAST_FACTOR, HIDDEN_FRAME, MAX_FRAME_SECONDS, WALK_SPEED, ZOOM_RATE};
+use super::{App, DemoPlay, FAST_FACTOR, HIDDEN_FRAME, MAX_FRAME_SECONDS, NOTICE_SECONDS, WALK_SPEED, ZOOM_RATE};
 
 impl App {
     /// Whether the lesson stands on the brief (the SCH1 record's brief state, the countdown waiting for the
@@ -130,28 +131,54 @@ impl App {
         let dt = (now - self.last_frame).as_secs_f32().min(MAX_FRAME_SECONDS);
         self.last_frame = now;
         span.next("input");
-        if let Some(gamepads) = &mut self.gamepads {
-            let navs = gamepads.poll(now);
-            if self.menu.is_some() {
-                navs.into_iter().for_each(|nav| self.menu_nav(nav));
-            } else if self.results.is_some() {
-                navs.into_iter().for_each(|nav| self.results_nav(nav));
-            } else if navs.contains(&Nav::Select) {
-                self.accept_message();
-            }
+        let pads = self.gamepads.as_mut().map(|gamepads| gamepads.poll(now)).unwrap_or_default();
+        let wheel = self.feed.as_ref().map(Feed::menu).unwrap_or_default();
+        // The wheel's own press of a move both devices read ([`nav::Held::moves`]).
+        let turned = wheel.contains(&true);
+        let paddles = (self.menu.is_some() || self.results.is_some()) && now >= self.paddles_from;
+        let navs = self.nav_held.moves(pads, wheel, paddles, now);
+        if !navs.is_empty() {
+            self.device = if turned { Device::Wheel } else { Device::Gamepad };
+        }
+        if self.menu.is_some() {
+            navs.into_iter().for_each(|nav| self.menu_nav(nav));
+        } else if self.results.is_some() {
+            navs.into_iter().for_each(|nav| self.results_nav(nav));
+        } else if navs.contains(&Nav::Select) {
+            self.accept_message();
         }
         // The devices' presses, as the input thread last polled them.
         let polled = self.feed.as_ref().map(Feed::polled);
         if let Some((pads, _)) = polled {
             let before = std::mem::replace(&mut self.pads, pads);
             for action in bindings::pad_presses(before, pads) {
+                self.device = match self.feed.as_ref().is_some_and(Feed::wheel_menu) {
+                    true => Device::Wheel,
+                    false => Device::Gamepad,
+                };
                 self.press(action);
             }
         }
+        let restarting = self.hold_restart();
+        self.show_pointer();
+        let lost = self.feed.as_ref().map(Feed::lost).unwrap_or_default();
+        if lost.len() > self.lost.len() {
+            eprintln!("viewer: not answering: {}", lost.join(", "));
+            self.pause_for_lost();
+        }
+        self.lost = lost;
         if !self.replay {
             self.sync_results();
         }
+        if let Some(feed) = &self.feed {
+            feed.set_menu_open(self.menu.is_some() || self.results.is_some());
+        }
         self.ffb_frame(dt);
+        // On the Sound page the last seconds of the drive play while it stands paused.
+        let auditions = self.menu.as_ref().is_some_and(|menu| menu.sound().is_some());
+        if let Some(sound) = &mut self.sound {
+            sound.audition(auditions.then_some(dt));
+        }
         if self.menu.is_none() {
             self.advance_demo(dt);
         }
@@ -173,17 +200,18 @@ impl App {
             // The input thread polls the devices (and `RBR_LATENCY`'s script) over these: the frame gives the flags
             // and the gear it selects.
             if let Some(shifter) = &mut self.shifter {
-                // The advanced H-shifter selects itself: NGP's poll sees no direct gear actions.
+                // The realistic H-shifter selects itself: NGP's poll sees no direct gear actions.
                 let polled = polled.map_or(self.controls, |(_, c)| c);
                 let held = |a: Action| held[a as usize] || self.pads[a as usize] > bindings::PRESS;
                 let action = |word| Action::ALL.into_iter().find(|a| a.gear() == Some(word)).is_some_and(held);
+                let car = &process.hud.car;
                 let inputs = shifter::Inputs {
                     lever: if held(Action::Neutral) { Some(shifter::NEUTRAL) } else { shifter::lever(action) },
-                    engaged: u8::try_from(process.hud.gear).unwrap_or(shifter::NEUTRAL),
+                    engaged: u8::try_from(car.driveline.gear).unwrap_or(shifter::NEUTRAL),
                     clutch: polled.clutch,
                     throttle: polled.throttle,
-                    engine_speed: process.hud.engine_speed,
-                    gearbox: process.hud.gearbox,
+                    engine_speed: car.engine.speed,
+                    ratios: Some(car.driveline.ratios),
                 };
                 if let Some(gear) = shifter.update((now - self.started).as_secs_f32(), inputs) {
                     select_gear(&mut self.controls, gear);
@@ -193,7 +221,7 @@ impl App {
                 }
             }
             if let Some(feed) = &self.feed {
-                feed.post(&mut self.controls, &self.held, self.bindings.shifter.advanced);
+                feed.post(&mut self.controls, &self.held, self.takes);
             }
             span.next("live link");
             let pumped = process.pump();
@@ -201,20 +229,12 @@ impl App {
                 latency.input(feed.take_sends(), process.take_steps(), process.newest_step());
             }
             match pumped {
-                Ok(frames) => {
-                    for frame in frames {
-                        match process.parse(&frame) {
-                            Ok(drive) => playback.push(drive),
-                            Err(e) => eprintln!("viewer: live frame: {e}"),
-                        }
-                    }
-                }
+                Ok(frames) => frames.into_iter().for_each(|frame| playback.push(frame)),
                 Err(e) => {
                     eprintln!("viewer: {e}");
-                    if self.replay {
-                        self.replay_failure = Some(e);
-                        self.exit = true;
-                    }
+                    // Nothing goes on without the live process: the exit's error is what the launcher shows.
+                    self.failure = Some(e);
+                    self.exit = true;
                     live_failed = true;
                 }
             }
@@ -261,7 +281,8 @@ impl App {
         if let Some(sound) = &mut self.sound {
             if let (Some((sounds, school_stop, school_ids, school)), Some(playback)) = (heard, &self.scene.playback) {
                 if let Some(mounts) = &self.scene.mounts {
-                    let lens = self.shown.lens(playback, mounts, None, self.look, self.fov);
+                    let scripted = self.scene.actors.camera().2;
+                    let lens = self.shown.lens(playback, mounts, scripted, self.look, self.fov);
                     let interior = self.shown.car_view().interior();
                     sound.set_scene(rbr_render::sound::scene(
                         &lens,
@@ -276,8 +297,7 @@ impl App {
                     self.scene.glass.as_ref(),
                     self.scene.roadside.as_ref(),
                     Some(playback.sample()),
-                    self.scene.live.as_ref().and_then(|live| live.hud.car),
-                    &self.scene.people,
+                    (&self.scene.people, self.scene.actors.cheering()),
                 ));
                 sounds.iter().for_each(|s| sound.step(s));
                 self.school_frame = self.school_frame.wrapping_add(1);
@@ -348,7 +368,10 @@ impl App {
         running.renderer.set_start_lamps(live.and_then(|l| l.hud.race.as_ref()));
         update_dials(&mut self.scene, &mut running.renderer, Some(dt));
         if let Some(lights) = &self.lights {
-            lights.show(self.scene.live.as_ref().and_then(|l| Some((l.hud.rpm(), l.hud.gear, l.hud.shift?))));
+            lights.show(self.scene.live.as_ref().map(|l| {
+                let drive = l.hud.car.driveline;
+                (l.hud.rpm(), drive.gear, drive.shift_points)
+            }));
         }
         span.next("render");
         // A curved panel draws one flat view covering it, then warps it onto the panel; anything else draws each
@@ -435,16 +458,30 @@ impl App {
                 }
                 readout
             });
-        if readout.is_some() || self.menu.is_some() || self.results.is_some() || demo_ride.is_some() {
+        let shown = readout.is_some() || self.menu.is_some() || self.results.is_some() || demo_ride.is_some();
+        let shown = shown || restarting.is_some();
+        if shown || !self.lost.is_empty() {
             // Spanned, the HUD and the menus go on the centre screen, or a curved panel's middle.
             running.overlay.set_region(running.hud_region());
+            let (_, menu_screen, _) = running.layout();
             let (gpu, menu) = (&running.gpu, &self.menu);
+            let notice = self.notice.as_ref().filter(|(_, at)| at.elapsed().as_secs_f32() < NOTICE_SECONDS);
             running.overlay.draw_with(&gpu.device, &gpu.queue, &mut encoder, &view, (width, height), |ctx, hud| {
                 readout.iter().for_each(|r| hud_overlay::paint_readout(ctx, hud, r));
-                menu.iter().for_each(|m| pause::paint(ctx, hud, m));
-                self.results.iter().for_each(|m| result_actions::paint(ctx, m));
+                // With the HUD: hidden with it, and under the menus.
+                if let Some((text, _)) = notice.filter(|_| readout.is_some() && menu.is_none()) {
+                    draw::notice(ctx, text, None);
+                }
+                if let Some(share) = restarting {
+                    draw::notice(ctx, "Keep holding to restart the stage", Some(share));
+                }
+                menu.iter().for_each(|m| pause::paint(ctx, menu_screen, hud, m, self.device));
+                self.results.iter().for_each(|m| result_actions::paint(ctx, m, self.device));
                 if let Some(ride) = demo_ride {
                     demo_hint(ctx, ride);
+                }
+                if !self.lost.is_empty() {
+                    draw::lost_notice(ctx, &self.lost.join(", "));
                 }
             });
         }
@@ -495,11 +532,11 @@ impl App {
     }
 
     /// Writes the live drive's ghost (`--save-ghost`); a replay saves none.
-    pub(super) fn finish_ghost(&self) {
+    pub(super) fn finish_ghost(&mut self) {
         if self.replay {
             return;
         }
-        if let (Some(ghost), Some(playback)) = (&self.scene.ghost, &self.scene.playback) {
+        if let (Some(ghost), Some(playback)) = (&mut self.scene.ghost, &self.scene.playback) {
             ghost.finish(playback);
         }
     }

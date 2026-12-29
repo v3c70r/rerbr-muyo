@@ -133,16 +133,9 @@ impl Canvas {
     }
 }
 
-/// The decal as a `DXT3` `.dds` with its full mip chain: white, with the cracks in the 4-bit alpha.
+/// The decal as a `DXT3` `.dds` with its mip chain down to 4 x 4: white, with the cracks in the 4-bit alpha.
 pub fn dds() -> Vec<u8> {
-    white_dxt3(SIZE, alpha(), true)
-}
-
-/// A white `DXT3` `.dds` of `size` x `size` texels (a power of two, at least 4) with `alpha` (0 to 1, row by row) and its
-/// mip chain down to 4 x 4. With `keep_thin`, each mip texel is halfway between the mean and the largest of its four, so
-/// that thin lines stay visible further off; else the mean.
-pub fn white_dxt3(size: usize, alpha: Vec<f32>, keep_thin: bool) -> Vec<u8> {
-    let mut levels = vec![alpha];
+    let mut levels = vec![alpha()];
     while levels.last().map_or(0, Vec::len) > 16 {
         let last = levels.last().unwrap();
         let size = (last.len() as f32).sqrt() as usize;
@@ -158,26 +151,12 @@ pub fn white_dxt3(size: usize, alpha: Vec<f32>, keep_thin: bool) -> Vec<u8> {
                     last[(y + 1) * size + x + 1],
                 ];
                 let mean = texels.iter().sum::<f32>() / 4.0;
-                if keep_thin {
-                    0.5 * mean + 0.5 * texels.iter().copied().fold(0.0, f32::max)
-                } else {
-                    mean
-                }
+                0.5 * mean + 0.5 * texels.iter().copied().fold(0.0, f32::max)
             })
             .collect();
         levels.push(next);
     }
-    let mut bytes = vec![0u8; 128];
-    bytes[..4].copy_from_slice(b"DDS ");
-    let put = |bytes: &mut Vec<u8>, at: usize, v: u32| bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
-    put(&mut bytes, 4, 124);
-    put(&mut bytes, 8, 0x2_1007);
-    put(&mut bytes, 12, size as u32);
-    put(&mut bytes, 16, size as u32);
-    put(&mut bytes, 28, levels.len() as u32);
-    put(&mut bytes, 76, 32);
-    put(&mut bytes, 80, 4);
-    bytes[84..88].copy_from_slice(b"DXT3");
+    let mut bytes = rbr_image::dds_header(*b"DXT3", SIZE as u32, SIZE as u32, SIZE * SIZE, levels.len() as u32, true);
     for level in &levels {
         let size = (level.len() as f32).sqrt() as usize;
         for by in 0..size / 4 {

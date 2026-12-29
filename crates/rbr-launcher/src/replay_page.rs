@@ -8,13 +8,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use egui::RichText;
 use rbr_recording::physics::PhysicsId;
-use rbr_recording::{realtime, replay, splits::Splits};
-
-use crate::settings::{Clouds, Rain};
+use rbr_recording::replay::{self, value};
+use rbr_recording::{realtime, splits::Splits};
 
 use crate::browser;
 use crate::kit;
 use crate::pages::{combo, Choice, WARN};
+use crate::settings::{Clouds, Rain};
+use crate::sound_page::Sound;
 use crate::theme::{self, TEXT, TEXT_2, TEXT_3, TEXT_LABEL, TEXT_LIST};
 use crate::Form;
 
@@ -76,6 +77,10 @@ impl Entry {
     fn foreign(&self) -> Option<String> {
         match &self.physics {
             Some(physics) if physics.is_current() => None,
+            Some(physics) if physics.is_retired() => Some(format!(
+                "Recorded under {}, a retired physics; it plays on the ngp-frozen build.",
+                physics.label()
+            )),
             Some(physics) => Some(format!("Recorded under {}, which this version does not run.", physics.label())),
             None => Some("Its physics is unknown.".into()),
         }
@@ -191,9 +196,9 @@ impl Replays {
     }
 }
 
-/// Removes a replay and the files kept beside it (its result, setup and physics); exported videos are not touched.
+/// Removes a replay and the files kept beside it; exported videos are not touched.
 fn delete_files(path: &Path) -> std::io::Result<()> {
-    for file in [path.to_path_buf(), replay::result_path(path), replay::setup_path(path), replay::physics_path(path)] {
+    for file in std::iter::once(path.to_path_buf()).chain(replay::beside(path)) {
         match fs::remove_file(file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -263,40 +268,43 @@ fn result_text(result: Option<&Splits>) -> String {
 fn conditions(args: &[String]) -> (String, Option<String>) {
     let replay::DriveArgs { viewer, command } = replay::DriveArgs::split(args);
     let command = command.unwrap_or_default();
-    let value =
-        |args: &[String], flag: &str| args.windows(2).rev().find(|pair| pair[0] == flag).map(|pair| pair[1].clone());
     let mut parts = Vec::new();
     if let Some(road) = value(viewer, "--weather").or_else(|| value(command, "--wetness")) {
-        parts.push(match road.as_str() {
+        parts.push(match road {
             "dry" => "Dry road".into(),
             "damp" => "Damp road".into(),
             "wet" => "Wet road".into(),
-            _ => road,
+            _ => road.into(),
         });
     }
-    if let Some(clouds) = value(viewer, "--clouds").and_then(|v| Clouds::parse(&v)) {
+    if let Some(clouds) = value(viewer, "--clouds").and_then(Clouds::parse) {
         parts.push(clouds.label().into());
     }
-    if let Some(rain) = value(viewer, "--precipitation").and_then(|v| Rain::parse(&v)) {
+    if let Some(rain) = value(viewer, "--precipitation").and_then(Rain::parse) {
         parts.push(if rain == Rain::None {
             "No precipitation".into()
         } else {
             format!("{} precipitation", rain.label())
         });
     }
-    if let Some(fog) = value(viewer, "--fog").filter(|v| v != "off") {
+    if let Some(fog) = value(viewer, "--fog").filter(|v| *v != "off") {
         parts.push(format!("{fog} fog"));
     }
-    let sun = || {
-        value(viewer, "--sun").and_then(|word| crate::time_of_day::StartTime::parse(&word)).map(|s| s.label().into())
-    };
+    let sun = || value(viewer, "--sun").and_then(crate::time_of_day::StartTime::parse).map(|s| s.label());
     let start = value(viewer, "--clock").or_else(sun).or_else(|| value(command, "--start-time"));
-    (if parts.is_empty() { "Stage defaults".into() } else { parts.join(" · ") }, start)
+    (if parts.is_empty() { "Stage defaults".into() } else { parts.join(" · ") }, start.map(str::to_owned))
 }
 
 /// Viewer options precede its saved live command, so replay expansion can override presentation settings.
-fn viewer_args(path: &Path, view: &str, video: Option<(&Path, (u32, u32), u32)>) -> Vec<String> {
+/// The `sound` is the launcher's choice now, not the drive's.
+pub(crate) fn viewer_args(
+    path: &Path,
+    view: &str,
+    sound: &Sound,
+    video: Option<(&Path, (u32, u32), u32)>,
+) -> Vec<String> {
     let mut args = vec!["--replay".into(), path.display().to_string(), "--view".into(), view.into()];
+    args.extend(sound.replay_args());
     if let Some((out, (width, height), fps)) = video {
         args.extend([
             "--video".into(),
@@ -650,6 +658,7 @@ impl Form {
             let args = viewer_args(
                 &path,
                 self.replays.view,
+                &self.sound,
                 video.as_deref().map(|p| (p, self.replays.size, self.replays.fps)),
             );
             let mut command = self.viewer_command(&args);
@@ -674,6 +683,20 @@ impl Form {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbr_sound::mixer::Listening;
+    use rbr_sound::Volumes;
+
+    /// A replay plays with the sound and the volumes chosen now, the intercom's off too.
+    #[test]
+    fn a_replay_is_told_the_sound() {
+        let volumes = Volumes::parse("1,0.5,1,1,1,1,1").unwrap();
+        let sound = |spatial, intercom| {
+            let sound = Sound { volumes, spatial, intercom };
+            viewer_args(Path::new("drive.rrp"), "cockpit", &sound, None)[4..].join(" ")
+        };
+        assert_eq!(sound(Listening::Speakers, false), "--spatial speakers --volumes 1,0.5,1,1,1,1,1 --intercom off");
+        assert_eq!(sound(Listening::Headphones, true), "--spatial headphones --volumes 1,0.5,1,1,1,1,1 --intercom on");
+    }
 
     #[test]
     fn saved_conditions_distinguish_viewer_weather_from_physics_options() {
@@ -772,7 +795,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::create_dir_all(home.join("videos")).unwrap();
         fs::write(home.join("videos/a.mp4"), b"v").unwrap();
-        for name in ["1-a.rrp", "1-a.rrp.splits", "1-a.rrp.setup", "2-b.rrp"] {
+        for name in ["1-a.rrp", "1-a.rrp.splits", "1-a.rrp.setup", "1-a.rrp.damage", "1-a.rrp.fingerprint", "2-b.rrp"] {
             fs::write(dir.join(name), b"x").unwrap();
         }
         let mut browser = Replays::default();

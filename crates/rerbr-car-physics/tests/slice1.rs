@@ -4,10 +4,11 @@
 
 use rbr_car_spec::car::Car as SpecCar;
 use rbr_car_spec::parts::DiffKind;
+use rerbr_car_contract::worlds::Flat;
 use rerbr_car_contract::{CarControl, CarPhysics};
 use rerbr_car_physics::support::{accelerate, autoshift_control, brake_from_100, settle, FlatPlane, STEP};
 
-mod common;
+use crate::common;
 use common::{synthetic, value};
 
 #[test]
@@ -434,58 +435,64 @@ fn every_pack_runs_its_strut_linkage_with_ngp_s_rate_at_init() {
     eprintln!("inner road-wheel lock {:.3}..{:.3} rad", locks.0, locks.1);
 }
 
-/// The tyre sees one grip: the surface's static level, whatever its kinetic one is, in its own kinetic over static.
-/// The brush's sliding friction is fitted to locked-wheel data, so the material's kinetic over static would count the
-/// slide's loss twice; a tyre calibrated on a surface with a kinetic level under its static one (the catalogue's) is
-/// given the same proportion on a hard class, not the whole grip as its kinetic level; on a loose class (a locked wheel's
-/// wedge) it is the whole grip.
+/// A step that loses a hub's or a tyre's state puts it back and counts it, so a run on the car can say so.
+#[test]
+fn a_lost_state_is_counted() {
+    use rerbr_car_contract::{GroundHit, SurfaceRead, WorldQuery};
+    use rerbr_tyre_model::wheel::{Force, Input, Tyre};
+    /// Ground too far up for a finite push on the hubs.
+    struct Overhead;
+    impl WorldQuery for Overhead {
+        fn ground(&self, from: [f32; 3], dir: [f32; 3], len: f32) -> Option<GroundHit> {
+            FlatPlane.ground(from, dir, len).map(|hit| GroundHit { point: [hit.point[0], hit.point[1], 1e38], ..hit })
+        }
+        fn surface(&self, tag: u32) -> SurfaceRead {
+            FlatPlane.surface(tag)
+        }
+    }
+    let mut car = common::build("curve");
+    car.settle(STEP, &mut FlatPlane, 1.0);
+    assert!(car.resets().none(), "{:?}", car.resets());
+    car.step(STEP, &CarControl::default(), &mut Overhead);
+    assert!(car.resets().hubs > 0, "{:?}", car.resets());
+
+    struct Losing;
+    impl Tyre for Losing {
+        fn reset(&mut self) {}
+        fn contact(&mut self, _: &Input) -> Force {
+            Force { lost: true, ..Force::default() }
+        }
+    }
+    let options = rerbr_car_physics::BuildOptions {
+        tyres: std::array::from_fn(|_| Box::new(Losing) as Box<dyn Tyre>),
+        ..Default::default()
+    };
+    let mut car = rerbr_car_physics::build_with(&synthetic(), options).unwrap();
+    car.step(STEP, &CarControl::default(), &mut FlatPlane);
+    assert_eq!((car.resets().hubs, car.resets().tyres), (0, 4));
+}
+
+/// The tyre sees one grip: the surface's static level, whatever its kinetic one is. What a slide loses is the tyre's own
+/// (fitted to locked-wheel data), so the material's kinetic over static would count it twice.
 #[test]
 fn the_tyres_get_the_surface_s_static_friction_as_their_grip() {
     use rerbr_tyre_model::wheel::{Force, Input, Tyre};
     use std::{cell::Cell, rc::Rc};
-    struct Spy(Rc<Cell<(f32, f32)>>, f32);
+    struct Spy(Rc<Cell<f32>>);
     impl Tyre for Spy {
-        fn kinetic_over_static(&self) -> f32 {
-            self.1
-        }
         fn reset(&mut self) {}
         fn contact(&mut self, x: &Input) -> Force {
-            self.0.set((x.surface.friction_static, x.surface.friction_kinetic));
+            self.0.set(x.surface.friction[0]);
             Force::default()
         }
     }
-    struct Kinetic(u32);
-    impl rerbr_car_contract::WorldQuery for Kinetic {
-        fn ground(&self, from: [f32; 3], dir: [f32; 3], len: f32) -> Option<rerbr_car_contract::GroundHit> {
-            FlatPlane.ground(from, dir, len)
-        }
-        fn surface(&self, tag: u32) -> rerbr_car_contract::SurfaceRead {
-            rerbr_car_contract::SurfaceRead {
-                class: self.0,
-                friction_static: 1.3,
-                friction_kinetic: 0.4,
-                ..FlatPlane.surface(tag)
-            }
-        }
-    }
-    let seen = Rc::new(Cell::new((0.0, 0.0)));
+    let mut slick = Flat { surface: rerbr_car_contract::SurfaceRead::dry(2, [1.3, 0.4]), ..Flat::TARMAC };
+    let seen = Rc::new(Cell::new(0.0));
     let options = rerbr_car_physics::BuildOptions {
-        tyres: std::array::from_fn(|_| Box::new(Spy(seen.clone(), 1.0)) as Box<dyn Tyre>),
+        tyres: std::array::from_fn(|_| Box::new(Spy(seen.clone())) as Box<dyn Tyre>),
         ..Default::default()
     };
     let mut car = rerbr_car_physics::build_with(&synthetic(), options).unwrap();
-    car.step(STEP, &CarControl::default(), &mut Kinetic(2));
-    assert_eq!(seen.get(), (1.3, 1.3));
-    let options = rerbr_car_physics::BuildOptions {
-        tyres: std::array::from_fn(|_| Box::new(Spy(seen.clone(), 0.8)) as Box<dyn Tyre>),
-        ..Default::default()
-    };
-    let mut car = rerbr_car_physics::build_with(&synthetic(), options).unwrap();
-    car.step(STEP, &CarControl::default(), &mut Kinetic(2));
-    assert_eq!(seen.get(), (1.3, 1.3 * 0.8));
-    // A loose class (gravel 1, snow 3, ice and grass 5) keeps the one grip as both levels, whatever the tyre's proportion.
-    for class in [1, 3, 5] {
-        car.step(STEP, &CarControl::default(), &mut Kinetic(class));
-        assert_eq!(seen.get(), (1.3, 1.3), "class {class}");
-    }
+    car.step(STEP, &CarControl::default(), &mut slick);
+    assert_eq!(seen.get(), 1.3);
 }

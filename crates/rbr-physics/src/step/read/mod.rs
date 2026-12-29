@@ -13,23 +13,23 @@ use crate::tyre::layout::{frame_of, Frame};
 use crate::wheel::layout::{WheelView, STRUT, TYRE_SCRATCH};
 
 mod car;
+mod car_record;
 mod engine;
 mod ffb;
 mod picture;
 mod pose;
 mod scenery;
-mod telemetry;
 mod tyre;
 mod tyre_probe;
 mod world;
 
 pub use car::*;
+pub use car_record::*;
 pub use engine::*;
 pub use ffb::*;
 pub use picture::*;
 pub use pose::*;
 pub use scenery::*;
-pub use telemetry::*;
 pub use tyre::*;
 pub use tyre_probe::*;
 pub use world::*;
@@ -107,6 +107,14 @@ impl State<'_> {
                 })
             })
             .unwrap_or_else(|| frame_of(&self.consts, scratch))
+    }
+
+    /// The type of `wheel`'s tyre (`TyreDef::tyre_type`).
+    pub fn tyre_type(&self, wheel: u32) -> Option<u32> {
+        let held = self.held?;
+        let tyres = held.car.tyres.borrow();
+        let image = tyres.images[tyres.id_of(wheel + TYRE_SCRATCH)?.0]?;
+        Some(held.defs.tyre(image.def)?.tyre_type)
     }
 
     /// The strut of `wheel`, from the held state.

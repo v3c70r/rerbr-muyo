@@ -3,27 +3,13 @@
 //! ch. 5, 8: `f = sqrt((k_w + k_t) / m_u) / 2 pi` with the body held, a little above it with the body free), and the
 //! car dropped onto the plane or lifted by a step in it must come to rest at its static loads.
 
-mod validation_support;
+use crate::validation_support;
 use validation_support::*;
 
-use rerbr_car_contract::{CarControl, CarPhysics, GroundHit, SurfaceRead, WorldQuery};
+use rerbr_car_contract::worlds::Flat;
+use rerbr_car_contract::{CarControl, CarPhysics};
 use rerbr_car_physics::defaults;
 use rerbr_car_physics::support::{placed_pose, FlatPlane};
-
-/// A plane at height `h`, which a test moves between steps.
-struct Plane {
-    h: f32,
-}
-impl WorldQuery for Plane {
-    fn ground(&self, from: [f32; 3], dir: [f32; 3], len: f32) -> Option<GroundHit> {
-        let shifted = [from[0], from[1], from[2] - self.h];
-        let hit = FlatPlane.ground(shifted, dir, len)?;
-        Some(GroundHit { point: [hit.point[0], hit.point[1], hit.point[2] + self.h], ..hit })
-    }
-    fn surface(&self, tag: u32) -> SurfaceRead {
-        FlatPlane.surface(tag)
-    }
-}
 
 /// The quarter car's damped modes near the hop: roots of `(ms s^2 + S)(mu s^2 + S + T) - S^2` with the wheel's
 /// spring and damper `S = kw + c s` and the tyre `T = kt + ct s`; `(frequency Hz, damping ratio)` of the root with the
@@ -60,6 +46,9 @@ fn hop_theory(ms: f64, mu: f64, kw: f64, c: f64, kt: f64, ct: f64) -> (f64, f64)
 /// decay against the quarter car's, at the game's step and at 2 ms.
 #[test]
 fn w1_wheel_hop_frequency_and_damping() {
+    if no_car() {
+        return;
+    }
     // A twentieth of the stock damping (which is heavy at the wheel: the hop rings out in two cycles).
     let (spec, mut car) = golf_damped(0.05);
     let p = params_of(&mut car, spec.clone());
@@ -75,7 +64,7 @@ fn w1_wheel_hop_frequency_and_damping() {
     eprintln!("W1 theory {f_th:.2} Hz zeta {z_th:.3} (body held {body_fixed:.2} Hz)");
     for dt in [0.002f32, DT] {
         let mut car = golf_damped(0.05).1;
-        let mut plane = Plane { h: 0.0 };
+        let mut plane = Flat::TARMAC;
         // The soft dampers still ring after a drop from the design height.
         // Start at the stock car's equilibrium before applying the 3 mm step.
         let mut stock = golf();
@@ -84,7 +73,7 @@ fn w1_wheel_hop_frequency_and_damping() {
         pose.velocity = [0.0; 3];
         car.place(pose);
         settle_steps(&mut car, dt, 3.0, &mut plane);
-        plane.h = 0.003;
+        plane.height = 0.003;
         let mut load = Vec::new();
         for _ in 0..(0.6 / dt) as usize {
             car.step(dt, &CarControl::default(), &mut plane);
@@ -120,6 +109,9 @@ fn w1_wheel_hop_frequency_and_damping() {
 /// spring, and come to rest at the ride height and loads of a car that was placed on the plane.
 #[test]
 fn w2_drop_lands_and_settles_at_the_static_ride() {
+    if no_car() {
+        return;
+    }
     let mut rest_car = golf();
     rest(&mut rest_car, 3.0);
     let (z_rest, loads_rest) = (rest_car.pose().position[2], rest_car.wheels().map(|w| f64::from(w.load)));
@@ -163,12 +155,15 @@ fn w2_drop_lands_and_settles_at_the_static_ride() {
 /// loads, the wheel loads peaking under the tyre-and-hub's response (never above 6 times static).
 #[test]
 fn w3_step_up_settles_30mm_higher_at_the_same_loads() {
+    if no_car() {
+        return;
+    }
     let mut car = golf();
-    let mut plane = Plane { h: 0.0 };
+    let mut plane = Flat::TARMAC;
     car.place(placed_pose(&car));
     settle_steps(&mut car, DT, 3.0, &mut plane);
     let (z0, l0) = (car.pose().position[2], car.wheels().map(|w| f64::from(w.load)));
-    plane.h = 0.03;
+    plane.height = 0.03;
     let mut peak = 0.0f64;
     for _ in 0..(4.0 / DT) as usize {
         car.step(DT, &CarControl::default(), &mut plane);
@@ -188,6 +183,9 @@ fn w3_step_up_settles_30mm_higher_at_the_same_loads() {
 #[test]
 #[ignore = "a timing, run on demand"]
 fn step_cost() {
+    if no_car() {
+        return;
+    }
     let mut car = golf();
     car.place(placed_pose(&car));
     let control = CarControl { throttle: 1.0, ..Default::default() };
@@ -205,6 +203,9 @@ fn step_cost() {
 /// Average front load difference over the same 7 ms of roll, refining the outer step.
 #[test]
 fn wheel_loads_follow_body_roll_within_a_step() {
+    if no_car() {
+        return;
+    }
     fn load_difference(parts: usize) -> f32 {
         let mut car = golf();
         rest(&mut car, 2.0);

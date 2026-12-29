@@ -43,10 +43,12 @@ fn frame(post: u32, substeps: u32, x: f32) -> Vec<u8> {
 fn playback(frames: &[Vec<u8>]) -> Playback {
     let bytes: Vec<u8> = frames.concat();
     Playback {
+        wheels: crate::dirt::Wheels::of([Vec3::ZERO; WHEELS], 0.3),
         drive: Drive::parse(&bytes).unwrap(),
         parts: Vec::new(),
         offset: Vec3::ZERO,
         wheel_shift: [Vec3::ZERO; WHEELS],
+        wheel_ride: [Vec3::ZERO; WHEELS],
         clock: 0.0,
         paused: false,
         rate: 1.0,
@@ -64,10 +66,11 @@ fn playback(frames: &[Vec<u8>]) -> Playback {
         cockpit: Default::default(),
         game_chase: Follow::new(crate::game_camera::Settings::default()),
         chase_fov: CHASE_FOV_DEGREES.to_radians(),
-        head: crate::head::Head::new(true),
+        head: crate::head::Head::new(crate::head::DEFAULT_LOCK),
         probe: None,
         mirrors: Vec::new(),
         lead: None,
+        staged: None,
     }
 }
 
@@ -96,6 +99,42 @@ fn a_live_frame_of_several_periods_says_so() {
 fn physics_frame_maps_to_stage_by_swapping_y_and_z() {
     let p = physics_to_stage().transform_point3(Vec3::new(1.0, 2.0, 3.0));
     assert_eq!(p, Vec3::new(1.0, 3.0, 2.0));
+}
+
+#[test]
+fn hubs_steer_together_and_lean_in_on_both_sides() {
+    // A left turn, with both tops tilted towards the car. The two outward axles have the same Z.
+    let forward = Vec3::new(0.6, -0.8, 0.0);
+    for (k, side) in [(0, 1.0), (1, -1.0), (2, 1.0), (3, -1.0)] {
+        let axle = Vec3::new(0.8 * side, 0.6 * side, 0.1).normalize();
+        let hub = wheel_to_body(k, axle);
+        assert!(hub.transform_vector3(Vec3::X * side).abs_diff_eq(axle, 1e-6));
+        assert!(hub.transform_vector3(Vec3::NEG_Z).abs_diff_eq(forward, 1e-6));
+        let top = hub.transform_vector3(Vec3::Y);
+        assert!(top.x * side < 0.0 && top.z > 0.99);
+        let rolled = hub * Mat4::from_axis_angle(WHEEL_ROLL_AXIS, std::f32::consts::FRAC_PI_2);
+        assert!(rolled.transform_vector3(Vec3::Y).abs_diff_eq(forward, 1e-6));
+        assert_eq!(wheel_to_body(k, Vec3::X * side), model_to_body());
+        assert_eq!(wheel_to_body(k, Vec3::ZERO), model_to_body());
+    }
+}
+
+#[test]
+fn the_body_rides_at_the_physics_height_and_the_wheels_at_theirs() {
+    // The Fiesta WRC 2014 on gravel: NGP's tyre centres, its model's (tarmac) nodes and its centre of gravity.
+    let centres =
+        [(0.8, -1.242, -0.177), (-0.8, -1.242, -0.177), (0.802, 1.24, -0.166), (-0.802, 1.24, -0.166)].map(Vec3::from);
+    let nodes =
+        [(0.78, 0.196, -2.471), (-0.78, 0.196, -2.471), (0.78, 0.196, 0.016), (-0.78, 0.196, 0.016)].map(Vec3::from);
+    let (offset, places) = rest_places(centres, nodes, Some(Vec3::new(0.0, 1.24, -0.31)));
+    assert_eq!(offset.z, -0.31);
+    for k in 0..WHEELS {
+        assert_eq!((places[k].x, places[k].z), (nodes[k].x, centres[k].z));
+    }
+    // A recording has no root: the wheels' mean puts the body 5 cm lower over them.
+    let (mean, at_mean) = rest_places(centres, nodes, None);
+    assert!((mean.z + 0.3675).abs() < 1e-4 && mean.truncate() == offset.truncate());
+    assert_eq!(at_mean, places);
 }
 
 #[test]
@@ -227,7 +266,7 @@ fn door_angles_hang_and_reset() {
 #[test]
 fn a_tyres_round_box_holds_it_however_it_rolls() {
     let centre = Vec3::new(0.8, 0.3, -1.2);
-    let vertex = |p: Vec3| Vertex { position: (centre + p).to_array(), ..bytemuck::Zeroable::zeroed() };
+    let vertex = |p: Vec3| Vertex { position: (centre + p).to_array(), ..Default::default() };
     let tyre: Vec<Vertex> = (0..64)
         .flat_map(|k| {
             let a = k as f32 / 64.0 * std::f32::consts::TAU;

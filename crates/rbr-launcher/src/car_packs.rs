@@ -239,9 +239,8 @@ pub fn list(cars: &Path) -> Vec<StoredCar> {
 fn read_ini(cars_dir: &Path) -> Vec<StoredCar> {
     let path = cars_dir.join("cars.ini");
     let Ok(text) = fs::read_to_string(&path) else { return Vec::new() };
-    let Ok(sections) = rbr_formats::ini::parse(&text) else { return Vec::new() };
     let mut cars = Vec::new();
-    for section in sections {
+    for section in rbr_formats::ini::sections(&text) {
         match stored_car(&section) {
             Ok(car) => cars.push(car),
             Err(e) => eprintln!("launcher: {} [{}]: {e}", path.display(), section.name),
@@ -625,9 +624,9 @@ impl Adding {
 }
 
 impl Form {
-    /// Whether cars can be added now: not while adding or driving.
+    /// Whether cars can be added now: not while adding (an import may add cars too) or driving.
     pub fn can_add_cars(&self) -> bool {
-        self.adding.job.is_none() && self.child.is_none()
+        self.adding.job.is_none() && !self.content.busy() && self.child.is_none()
     }
 
     /// The running job, for its progress line.
@@ -686,6 +685,7 @@ impl Form {
         let root = self.game_root();
         self.catalog.set_community_cars(&self.paths.data, &root, &self.cars_dir());
         self.catalog.add_vehicles(&self.vehicles_dir(), &self.paths.data);
+        self.catalog.add_pack_cars(&crate::official::Kind::Car.dir(&self.here()), &self.paths.data);
         self.list_cars();
         self.adding =
             Adding { job: self.adding.job.take(), status: self.adding.status.take(), ..Adding::new(&self.cars_dir()) };

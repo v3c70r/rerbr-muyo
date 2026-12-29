@@ -12,10 +12,11 @@
 //! pressure terms ([`crate::pressure`]), [`Type::build`] stays at the reference.
 
 use crate::brush::{self, Calibration};
+use crate::grip;
 use crate::loose::{Levels, Loose};
 use crate::pressure::Factors;
 use crate::tread;
-use crate::wheel::{BrushCompound, Vertical, ROLLING_RESISTANCE, ROLLING_SPEED};
+use crate::wheel::{rolling_pressure, BrushCompound, Vertical, ROLLING_RESISTANCE, ROLLING_SPEED, UNIT_CALIBRATION};
 use serde::Deserialize;
 use std::sync::OnceLock;
 
@@ -58,19 +59,14 @@ pub struct Reference {
 pub struct BrushData {
     /// Cornering stiffness at `fz0` over `fz0`, per rad.
     pub c_alpha: f64,
-    pub mu_ys: f64,
-    pub mu_yk: f64,
-    pub mu_xs: f64,
-    pub mu_xk: f64,
-    pub surface_static: f64,
-    pub surface_kinetic: f64,
+    /// [`Calibration::slide_slip`].
+    pub slide_slip: [f64; 2],
+    /// [`Calibration::thin_film_loss`].
     pub thin_film_loss: f64,
-    pub design_wetness: f64,
-    pub class_friction: [f64; 6],
-    pub class_wet_slope: [f64; 6],
 }
 
-/// The loose tyre's data: NGP-class peak friction over the load as a share of `fz0`.
+/// The loose tyre's data: the peak friction over the reference load's ([`Type::grip`] has that), at each load as a share of
+/// `fz0`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct LooseData {
     pub c_alpha: f64,
@@ -79,17 +75,36 @@ pub struct LooseData {
     pub longitudinal: Vec<f64>,
 }
 
+/// A set of tyres, one of which a car runs whole: today's rally tyres, or the 1970s' and 80s' (`notes/tyre-catalogue.md`
+/// "The Classic set").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Set {
+    #[default]
+    Pro,
+    Classic,
+}
+
 /// One tyre type of the catalogue.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Type {
     pub name: String,
-    /// The game's tyre kinds this type takes.
+    #[serde(default)]
+    pub set: Set,
+    /// The game's tyre kinds this type takes in its set, its own first.
     pub kinds: Vec<u32>,
     pub reference: Reference,
     /// `fz0` at the reference size, N.
     pub reference_load: f64,
     /// Working pressure, kPa.
     pub pressure_kpa: f64,
+    /// [`BrushCompound::rolling_over_free`].
+    pub rolling_over_free: f64,
+    /// Whether the tread carries studs.
+    #[serde(default)]
+    pub studded: bool,
+    /// The grip on every ground.
+    pub grip: grip::Table,
     pub brush: BrushData,
     #[serde(default)]
     pub loose: Option<LooseData>,
@@ -171,18 +186,9 @@ impl Type {
             fz0,
             cy0,
             cx0: CX_OVER_CY * cy0,
-            mu_ys: b.mu_ys,
-            mu_yk: b.mu_yk,
-            mu_xs: b.mu_xs,
-            mu_xk: b.mu_xk,
-            t_cal: 300.0,
-            d_cal: 1.0,
-            pf_cal: 1.0,
-            w_cal: 0.0,
-            surf_s_cal: b.surface_static,
-            surf_k_cal: b.surface_kinetic,
-            temp_grip_cal: 1.0,
+            slide_slip: b.slide_slip,
             thin_film_loss: b.thin_film_loss,
+            ..UNIT_CALIBRATION
         };
         let calibration = Calibration { cy0: cy0 * f.cy, cx0: reference.cx0 * f.cx, ..reference };
         let height = (size.radius - rim).max(0.01);
@@ -196,11 +202,13 @@ impl Type {
             half_length_width: 0.0,
             rolling_resistance: ROLLING_RESISTANCE,
             rolling_speed: ROLLING_SPEED,
+            rolling_pressure: rolling_pressure(self.pressure_kpa, f.pressure_kpa),
+            dpi: f.dpi,
             vertical: Vertical::spring(stiffness),
-            class_friction: b.class_friction,
-            class_wet_slope: b.class_wet_slope,
-            design_wetness: b.design_wetness,
+            grip: self.grip,
+            studded: self.studded,
             camber_mu: crate::camber::CAMBER_MU,
+            rolling_over_free: self.rolling_over_free,
         };
         let loose = self.loose.as_ref().map(|l| {
             let cy0 = l.c_alpha * fz0;
@@ -208,8 +216,6 @@ impl Type {
                 cal: Calibration {
                     cy0,
                     cx0: brush::KX_OVER_KY * cy0,
-                    surf_s_cal: 1.0,
-                    surf_k_cal: 1.0,
                     thin_film_loss: brush::THIN_FILM_LOSS,
                     ..reference
                 },
@@ -218,7 +224,6 @@ impl Type {
                     lateral: l.lateral.clone(),
                     longitudinal: l.longitudinal.clone(),
                 },
-                shear_stiffness: 1.0,
             }
         });
         let thermal = self.thermal.map(|d| tread::Params::new(d, size.radius, rim, tread));
@@ -233,12 +238,17 @@ impl Type {
     }
 }
 
-const FILES: [&str; 5] = [
+const FILES: [&str; 10] = [
     include_str!("../../../data/tyres/rally-tarmac-dry.json"),
+    include_str!("../../../data/tyres/rally-tarmac-soft.json"),
     include_str!("../../../data/tyres/rally-tarmac-wet.json"),
     include_str!("../../../data/tyres/rally-gravel-hard.json"),
     include_str!("../../../data/tyres/rally-gravel-soft.json"),
     include_str!("../../../data/tyres/rally-snow.json"),
+    include_str!("../../../data/tyres/classic-tarmac.json"),
+    include_str!("../../../data/tyres/classic-wet.json"),
+    include_str!("../../../data/tyres/classic-gravel.json"),
+    include_str!("../../../data/tyres/classic-snow.json"),
 ];
 
 /// Every type of the catalogue.
@@ -254,10 +264,22 @@ pub fn by_name(name: &str) -> Option<&'static Type> {
     types().iter().find(|t| t.name == name)
 }
 
-/// The type the game's tyre kind runs (0 and 1 tarmac dry, 2 wet, 3 gravel hard, 4 and 5 gravel soft, 6 snow;
-/// a kind past 6 takes the dry tarmac tyre).
+/// The type the game's tyre kind runs in the Pro set ([`of`]).
 pub fn for_kind(kind: u32) -> &'static Type {
-    types().iter().find(|t| t.kinds.contains(&kind)).unwrap_or(&types()[0])
+    of(Set::Pro, kind)
+}
+
+/// The type `set` runs for the game's tyre kind: Pro 0 tarmac dry, 1 tarmac soft, 2 wet, 3 gravel hard, 4 and 5 gravel
+/// soft, 6 snow; Classic has one compound a surface (0 and 1, 2, 3 to 5, 6). A kind past 6 takes the set's dry tarmac
+/// tyre.
+pub fn of(set: Set, kind: u32) -> &'static Type {
+    let mut own = types().iter().filter(|t| t.set == set);
+    own.clone().find(|t| t.kinds.contains(&kind)).or_else(|| own.next()).expect("every set has a type")
+}
+
+/// The kind of the tyre `set` runs for `kind`: the type's own first ([`of`]), so kinds that run one tyre are one choice.
+pub fn own_kind(set: Set, kind: u32) -> u32 {
+    of(set, kind).kinds[0]
 }
 
 #[cfg(test)]
@@ -266,15 +288,18 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_type_and_the_reference_size_keeps_the_reference_load() {
-        for kind in 0..=6 {
-            let t = for_kind(kind);
-            assert!(t.kinds.contains(&kind), "{kind}");
+        for (set, kind) in [Set::Pro, Set::Classic].into_iter().flat_map(|set| (0..=6).map(move |kind| (set, kind))) {
+            let t = of(set, kind);
+            assert!(t.set == set && t.kinds.contains(&kind), "{kind}");
             let b = t.build(&t.reference_size());
             assert!((b.compound.calibration.fz0 - t.reference_load).abs() < 1e-9);
-            assert_eq!(b.loose.is_some(), t.name.contains("gravel") || t.name.contains("snow"));
+            assert!(b.loose.is_some(), "{}", t.name);
         }
+        assert_eq!(for_kind(1).name, "rally-tarmac-soft");
         assert_eq!(for_kind(3).name, "rally-gravel-hard");
         assert_eq!(for_kind(5).name, "rally-gravel-soft");
+        assert_eq!((0..=7).map(|kind| own_kind(Set::Pro, kind)).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 4, 6, 0]);
+        assert_eq!((0..=7).map(|kind| own_kind(Set::Classic, kind)).collect::<Vec<_>>(), [0, 0, 2, 3, 3, 3, 6, 0]);
     }
 
     #[test]
@@ -294,13 +319,28 @@ mod tests {
     }
 
     #[test]
+    fn a_wet_tarmac_tyre_loses_less_with_speed_on_a_wet_road_than_a_dry_one() {
+        let film = |name: &str, kmh: f64| brush::thin_film(1.0, kmh / 3.6, by_name(name).unwrap().brush.thin_film_loss);
+        // The wet tyre over the dry one, on top of NGP's 1.076: España 2018's full wets over the others 1.10 (1.07-1.12)
+        // at 98 km/h and 1.19 at 138 (5 apexes), nothing below 60 km/h.
+        let gain = |kmh: f64| film("rally-tarmac-wet", kmh) / film("rally-tarmac-dry", kmh);
+        assert_eq!(gain(50.0), 1.0);
+        assert!((1.07..=1.12).contains(&(1.076 * gain(98.0))), "{}", 1.076 * gain(98.0));
+        assert!((1.14..=1.20).contains(&(1.076 * gain(138.0))), "{}", 1.076 * gain(138.0));
+        // The dry tyre's stops (`tarmac-wet-speed-loss`): the mean factor of a stop from 100 km/h over one from 80.
+        let stop = |from: f64| (0..=1000).map(|i| film("rally-tarmac-dry", from * f64::from(i) / 1000.0)).sum::<f64>();
+        assert!(stop(100.0) / stop(80.0) >= 0.97, "{}", stop(100.0) / stop(80.0));
+    }
+
+    #[test]
     fn every_type_but_snow_states_the_makers_window_and_builds_its_thermal_parameters() {
         for t in types() {
             let b = t.build(&t.reference_size());
-            assert_eq!(b.thermal.is_some(), t.name != "rally-snow", "{}", t.name);
+            assert_eq!(b.thermal.is_some(), !t.kinds.contains(&6), "{}", t.name);
         }
         let window = |n: &str| by_name(n).unwrap().thermal.unwrap().window_c;
         assert_eq!(window("rally-tarmac-dry"), [50.0, 90.0]);
+        assert_eq!(window("rally-tarmac-soft"), [20.0, 60.0]);
         assert_eq!(window("rally-gravel-soft"), [20.0, 60.0]);
         assert_eq!(window("rally-gravel-hard"), [50.0, 100.0]);
     }

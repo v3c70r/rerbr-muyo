@@ -58,13 +58,20 @@ pub struct Conditions {
     pub spray: Thrown,
 }
 
-/// A wiper in the chart: its pivot, the blade's reach from it, and its parked direction.
+/// A wiper in the chart: its pivot, and its blade, whose point `r` metres from the pivot lies at the angle
+/// `park + offset / r + bend r` when parked: it passes the pivot by, and a straight blade on a curved glass bends in the
+/// flat chart.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Wiper {
     pub pivot: Vec2,
+    /// The blade's ends' distances from the pivot, metres.
     pub reach: [f32; 2],
-    /// The parked blade's direction from the pivot, radians.
+    /// Radians.
     pub park: f32,
+    /// How far to the left of the pivot, looking out, a straight blade's line passes, metres.
+    pub offset: f32,
+    /// Radians a metre.
+    pub bend: f32,
     /// +1 when the blade sweeps counterclockwise in the chart (up from the park), -1 otherwise.
     pub turn: f32,
     /// The sweep, radians.
@@ -72,6 +79,22 @@ pub struct Wiper {
 }
 
 impl Wiper {
+    /// The angle of the parked blade's point `r` metres from the pivot.
+    fn parked(&self, r: f32) -> f32 {
+        self.park + self.offset / r.max(1e-3) + self.bend * r
+    }
+
+    /// The blade's point `r` metres from the pivot, `angle` radians up from the park.
+    pub fn at(&self, r: f32, angle: f32) -> Vec2 {
+        self.pivot + Vec2::from_angle(self.parked(r) + self.turn * angle) * r
+    }
+
+    /// The way the blade sweeps, across it at that point.
+    pub fn ahead(&self, r: f32, angle: f32) -> Vec2 {
+        let along = Vec2::new(1.0, self.bend * r - self.offset / r.max(1e-3)).normalize();
+        Vec2::from_angle(self.parked(r) + self.turn * angle).rotate(along).perp() * self.turn
+    }
+
     /// Whether a point lies in the area the blade swept between the angles `from` and `to` (from the park), with a
     /// margin of `pad` metres.
     pub fn swept(&self, at: Vec2, from: f32, to: f32, pad: f32) -> bool {
@@ -80,7 +103,7 @@ impl Wiper {
         if r < self.reach[0] - pad || r > self.reach[1] + pad {
             return false;
         }
-        let angle = wrap((d.y.atan2(d.x) - self.park) * self.turn);
+        let angle = wrap((d.to_angle() - self.parked(r)) * self.turn);
         let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
         let slack = pad / r.max(0.05);
         angle >= lo - slack && angle <= hi + slack
@@ -183,19 +206,52 @@ impl Wiping {
         }
     }
 
+    /// Seconds from one sweep's start to the next's; `None` without sweeps.
+    fn period(self) -> Option<f32> {
+        match self {
+            Wiping::Off => None,
+            Wiping::Intermittent => Some(STROKE + PAUSE),
+            Wiping::Continuous => Some(STROKE),
+        }
+    }
+
     /// The blade's angle from the park at `time` seconds, as a fraction of its sweep (0 to 1): out and back at a
     /// constant rate (`E88Wiper::Tick`).
     pub fn phase(self, time: f32) -> f32 {
-        let period = match self {
-            Wiping::Off => return 0.0,
-            Wiping::Intermittent => STROKE + PAUSE,
-            Wiping::Continuous => STROKE,
-        };
+        let Some(period) = self.period() else { return 0.0 };
         let t = time.rem_euclid(period);
         if t >= STROKE {
             return 0.0;
         }
         1.0 - (t / STROKE * 2.0 - 1.0).abs()
+    }
+}
+
+/// The schedule the wipers run and when its current sweep began, seconds: a new one waits for the sweep under way to
+/// end and starts from the park, so the blades never jump.
+#[derive(Debug, Clone, Copy)]
+pub struct Schedule {
+    wiping: Wiping,
+    since: f32,
+}
+
+impl Schedule {
+    /// `wiping`, sweeping from time 0.
+    pub fn new(wiping: Wiping) -> Schedule {
+        Schedule { wiping, since: 0.0 }
+    }
+
+    /// The blades' phase ([`Wiping::phase`]) at `time` seconds, with `wanted` taken up once the sweep has ended. Times
+    /// may skip the instant the blades are at the park: the continuous schedule rests there for no time at all.
+    pub fn phase(&mut self, time: f32, wanted: Wiping) -> f32 {
+        let ran = time - self.since;
+        let parked = self.wiping == Wiping::Off || ran <= 0.0 || ran >= STROKE;
+        if parked && wanted != self.wiping {
+            *self = Schedule { wiping: wanted, since: time };
+        } else if let Some(period) = self.wiping.period() {
+            self.since += (ran / period).floor() * period;
+        }
+        self.wiping.phase(time - self.since)
     }
 }
 
@@ -933,9 +989,7 @@ impl Glass {
     /// water it pushed as drops along it, just ahead of it, outside what it swept.
     fn leave(&mut self, phase: f32, way: f32, inside: &impl Fn(Vec2) -> bool) {
         for (wiper, water) in self.wipers.iter().zip(&mut self.blade_water) {
-            let angle = wiper.park + wiper.turn * wiper.sweep * phase;
-            let along = Vec2::from_angle(angle);
-            let ahead = Vec2::new(-along.y, along.x) * wiper.turn * way;
+            let angle = wiper.sweep * phase;
             let mut left = std::mem::take(water) * BLADE_LEAVES;
             for _ in 0..LEFT_MOST {
                 if left <= TOO_SMALL.powi(3) {
@@ -946,7 +1000,7 @@ impl Glass {
                 left -= radius.powi(3);
                 let reach = wiper.reach[0] + (wiper.reach[1] - wiper.reach[0]) * self.rng.unit();
                 let gap = LEFT_AHEAD[0] + (LEFT_AHEAD[1] - LEFT_AHEAD[0]) * self.rng.unit().powi(2);
-                let at = wiper.pivot + along * reach + ahead * (gap + radius);
+                let at = wiper.at(reach, angle) + wiper.ahead(reach, angle) * way * (gap + radius);
                 let seed = self.rng.unit();
                 if inside(at) {
                     self.drops.push(Drop {
@@ -995,7 +1049,15 @@ mod tests {
     const SLOPE: Vec2 = Vec2::new(0.0, -5.2);
 
     fn wiper() -> Wiper {
-        Wiper { pivot: Vec2::new(-0.6, -0.4), reach: [0.2, 0.6], park: 0.0, turn: 1.0, sweep: 1.6 }
+        Wiper {
+            pivot: Vec2::new(-0.6, -0.4),
+            reach: [0.2, 0.6],
+            park: 0.0,
+            offset: 0.05,
+            bend: 0.0,
+            turn: 1.0,
+            sweep: 1.6,
+        }
     }
 
     #[test]
@@ -1257,18 +1319,26 @@ mod tests {
         let left: f32 = g.drops.iter().map(|d| d.radius.powi(3)).sum();
         assert!(left > 0.0 && left <= swept * BLADE_LEAVES * 1.0001, "{left} of {swept}");
         // Along the blade where it turned, just past the angles it swept.
-        let end = w.park + w.turn * w.sweep;
         for d in &g.drops {
             let r = d.at - w.pivot;
-            let past = r.perp_dot(Vec2::from_angle(end)) * -w.turn;
-            assert!(past > 0.0 && past < LEFT_AHEAD[1] + LEFT_RADIUS[1] + 1e-4, "{d:?}");
+            let past = (w.at(r.length(), w.sweep) - w.pivot).angle_to(r) * r.length() * w.turn;
+            assert!(past > 0.0 && past < (LEFT_AHEAD[1] + LEFT_RADIUS[1]) * 1.05, "{d:?}");
             assert!(r.length() >= w.reach[0] - 1e-4 && r.length() <= w.reach[1] + LEFT_AHEAD[1] + 1e-4);
         }
     }
 
     #[test]
     fn the_wiper_turns_either_way() {
-        let w = Wiper { pivot: Vec2::ZERO, reach: [0.1, 0.5], park: std::f32::consts::PI, turn: -1.0, sweep: 1.6 };
+        let reach = [0.1, 0.5];
+        let w = Wiper {
+            pivot: Vec2::ZERO,
+            reach,
+            park: std::f32::consts::PI,
+            offset: 0.0,
+            bend: 0.0,
+            turn: -1.0,
+            sweep: 1.6,
+        };
         // Parked pointing left, it sweeps up clockwise.
         assert!(w.swept(Vec2::new(-0.2, 0.2), 0.0, 1.0, 0.0));
         assert!(!w.swept(Vec2::new(-0.2, -0.2), 0.0, 1.0, 0.0));
@@ -1390,6 +1460,31 @@ mod tests {
         assert_eq!(Switch::Auto.wiping(0.0, 0.0, MUD_WIPE), Wiping::Intermittent);
         assert_eq!(Switch::Auto.wiping(1.0, 0.0, 0), Wiping::Continuous);
         assert_eq!(Switch::Off.wiping(1.0, 0.0, 999), Wiping::Off);
+    }
+
+    #[test]
+    fn a_new_schedule_waits_for_the_sweep_and_starts_at_the_park() {
+        const ALL: [Wiping; 3] = [Wiping::Off, Wiping::Intermittent, Wiping::Continuous];
+        // 1.02's step and NGP's, with frames of one to twelve steps, switched at different points of the sweep.
+        for (step, stride) in [0.007, 1.0 / 720.0].into_iter().flat_map(|s| (1..=12).map(move |k| (s, k as f32))) {
+            let dt = step * stride;
+            for (from, to) in ALL.into_iter().flat_map(|from| ALL.map(|to| (from, to))) {
+                for pressed in [30.0, 30.3, 30.6, 31.7] {
+                    let mut schedule = Schedule::new(from);
+                    let mut before = schedule.phase(29.0, from);
+                    for k in 1..(6.0 / dt) as u32 {
+                        let time = 29.0 + k as f32 * dt;
+                        let phase = schedule.phase(time, if time < pressed { from } else { to });
+                        let most = dt / (STROKE * 0.5) + 1e-3;
+                        assert!((phase - before).abs() <= most, "{from:?} to {to:?}, {dt} s: {before} to {phase}");
+                        if time > pressed + STROKE + dt {
+                            assert_eq!(schedule.wiping, to, "{from:?} to {to:?}, {dt} s");
+                        }
+                        before = phase;
+                    }
+                }
+            }
+        }
     }
 
     #[test]

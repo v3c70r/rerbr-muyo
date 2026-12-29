@@ -12,7 +12,7 @@ use crate::engine_driveline::layout::{
     self, wheel_at, with_worker, CurveState, DriveDefinition, DriveView, EngineObjects, EngineOwn, EngineState,
     EngineTuning, EngineView,
 };
-use crate::engine_driveline::{axle, diff, drive, drive_curve, engine, mat4, starter};
+use crate::engine_driveline::{axle, diff, drive_curve, engine, mat4, starter};
 use crate::mem::Mem;
 use crate::ngp::layout::address as ngp;
 use crate::store::typed::Typed;
@@ -68,13 +68,6 @@ pub fn drive_car(typed: &Typed, drive: u32) -> u32 {
     typed.car.drive.car()
 }
 
-/// `CDrive::Set4820`'s body (0x504820) on the drive's store: the clutch slip into its lanes.
-pub fn clutch_slip(d: &mut DriveView, slip: f32) {
-    let mut lanes = d.lanes();
-    drive::set_clutch_slip(&mut lanes, slip);
-    d.store_lanes(&lanes);
-}
-
 /// `CEngine::SetScratch08`'s body (0x50eb90) on the engine's store: the pedal's word.
 pub fn engine_pedal(e: &mut EngineView, engine: u32, pedal: u32) {
     let mut this = EngineOwn::load(e, engine);
@@ -106,7 +99,7 @@ pub fn engine_running(typed: &Typed, mem: &mut Mem, engine: u32) -> bool {
     })
 }
 
-/// `0x100456c0`'s work, timed by simulation time (the hold kept at NGP's stamp) or by the wall clock set for the step.
+/// `0x100456c0`'s work, timed by simulation time (the hold kept at NGP's stamp).
 pub fn starter_step(typed: &Typed, mem: &mut Mem, drive: u32, dt: f32) -> f32 {
     ngp::at(0x1017_6718).expect("hooked only with NGP");
     let kept = typed.ngp_engine.borrow().starter_held;
@@ -114,15 +107,8 @@ pub fn starter_step(typed: &Typed, mem: &mut Mem, drive: u32, dt: f32) -> f32 {
     let (v, kept) = on_drive(typed, mem, drive, |d| {
         with_worker(d, |w| {
             let gated = w.own.lane_gate != 0;
-            let (held, kept) = match ngp::wall_clock() {
-                Some(now) if gated => (now.wrapping_sub(kept), kept),
-                Some(now) => (0, now),
-                None => {
-                    let held = starter::sim_held(gated, dt, kept);
-                    (held, held)
-                }
-            };
-            (starter::starter(w, dt, band, held), kept)
+            let held = starter::sim_held(gated, dt, kept);
+            (starter::starter(w, dt, band, held), held)
         })
     });
     typed.ngp_engine.borrow_mut().starter_held = kept;
@@ -210,35 +196,16 @@ pub fn curve_term(typed: &Typed, mem: &mut Mem, drive: u32, args: [u32; 5]) -> R
     Ok(o.torque)
 }
 
-/// Host hooks that `step_drive` delegates back to the runner: accounting, experimental models, aero, walker, events,
+/// Host hooks that `step_drive` delegates back to the runner: accounting, aero, walker, events,
 /// and the two rare host calls (`operator new` for NGP's speed ring, `E01Log` for `FloorS32`).
 pub trait DriveStepEnv {
     fn ran_direct(&mut self);
-    fn engine_model_set(&self) -> bool;
-    fn loss(&self, kind: u32, file: u32) -> u32;
     fn apply_downforce(&mut self, mem: &mut Mem, drive: u32);
     fn apply_atmosphere(&mut self, mem: &mut Mem, car: u32);
     fn transform_point(&mut self, mem: &mut Mem, a: u32, b: u32, out: u32) -> [f32; 4];
     fn alloc_ring_block(&mut self) -> u32;
     fn engine_fire(&mut self);
     fn floor_log(&mut self, value: f32);
-    fn model_torque(&mut self, mem: &Mem, car: u32, input: ModelEngineIn) -> Option<f32>;
-}
-
-/// Inputs to an optional experimental engine model, assembled by [`engine_wrapper`].
-#[derive(Clone, Copy, Debug)]
-pub struct ModelEngineIn {
-    pub dt: f32,
-    pub speed: f32,
-    pub body_speed: f32,
-    pub throttle: f32,
-    pub shift_cut: bool,
-    pub damage: f32,
-    pub pressure: f32,
-    pub temperature: f32,
-    pub friction: f32,
-    pub stalled: bool,
-    pub engine_temperature: f32,
 }
 
 /// `CDrive::Step1E0` on the held drive at `drive`: the drive's step, with its nested calls placed at `esp` (the gear change's payload is a value).
@@ -283,10 +250,6 @@ impl<E: DriveStepEnv> FreeWheelHost for Step1Calls<'_, E> {
 }
 
 impl<E: DriveStepEnv> GearHost for Step1Calls<'_, E> {
-    fn clutch_holds_only_with_capacity(&self) -> bool {
-        self.env.engine_model_set()
-    }
-
     fn car_signal_word(&mut self, car: u32) -> u32 {
         self.env.ran_direct();
         // The car's sort key (`+0x30`): the held car state's, never the retired image copy.
@@ -340,7 +303,7 @@ fn drive_wrapper<E: DriveStepEnv>(typed: &Typed, mem: &mut Mem, env: &mut E, dri
     );
     env.ran_direct();
     env.apply_downforce(mem, drive);
-    let loss = env.loss(kind, settings.loss);
+    let loss = settings.loss;
     let tuning = (4..8).contains(&kind).then(|| {
         let car = drive_car(typed, drive);
         let vcu = typed.defs.vcu(typed.car.vcu.image.def).expect("the VCU's definition is held");
@@ -528,7 +491,7 @@ fn engine_wrapper<E: DriveStepEnv>(
     if !alive || !engine_running(typed, mem, engine) {
         return Ok(ngp_engine::output(r_value));
     }
-    let (throttle, friction_torque, engine_temperature, torque_cut, turbo) = on_engine(typed, mem, engine, |e| {
+    let (throttle, friction_torque, _engine_temperature, torque_cut, turbo) = on_engine(typed, mem, engine, |e| {
         let objects = EngineObjects::at(e, engine);
         let state = EngineState::load(e, objects.state);
         let pedal = EngineOwn::load(e, engine).pedal.value;
@@ -565,28 +528,6 @@ fn engine_wrapper<E: DriveStepEnv>(
             }
         },
     };
-    if env.engine_model_set() {
-        let history = i.modes & ngp_engine::IDLE_MODEL_MODE != 0 && i.has_idle_table;
-        let stalled =
-            history && typed.ngp_engine.borrow_mut().ring.shift(speed, i.stall_speed) && i.stall_speed > speed;
-        let body_speed =
-            typed.car.own.read(car, car_slot::forward_speed).expect("the own car's forward speed slot is typed");
-        let input = ModelEngineIn {
-            dt,
-            speed,
-            body_speed,
-            throttle: i.throttle,
-            shift_cut: i.shift_cooldown > 0.0,
-            damage: ngp_engine::damage_factor(&i.damage),
-            pressure: typed.air.atmosphere().pressure,
-            temperature: typed.air.atmosphere().temperature,
-            friction: i.friction_torque,
-            stalled,
-            engine_temperature,
-        };
-        let v = env.model_torque(mem, car, input).expect("a model is set");
-        return Ok(f64::from(v));
-    }
     let idle = typed.ngp_engine.borrow().idle.clone();
     let v = ngp_engine::torque(
         &i,

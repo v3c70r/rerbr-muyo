@@ -1,125 +1,82 @@
-# ReRBR experimental tyre model
+# Choosing tyres in Physical
 
-Choose **Settings > General > Physics > Experimental (Physical)** to drive ReRBR's car with its own tyre model.
-For comparison, `--physics experimental` runs the [older NGP-based profile](experimental-physics.md#developer-comparison-profile)
-and `--physics ngp-brush` replaces only NGP's tyre.
+[Back to the physics guide](experimental-physics.md) · [Measured grip](#how-much-grip) ·
+[How the tyre works](#what-the-tyre-is-doing)
 
-It is a brush model, the textbook physical tyre (Pacejka, *Tyre and Vehicle Dynamics*): the tread is a row of bristles
-that stick to the road at the front of the contact patch and slide at the rear. It takes the place of NGP's model of the
-contact patch on hard surfaces at every speed, fitted at load to give NGP's peak forces and 1.3 times its cornering
-stiffness, with grip that falls as the tyre slides faster and one friction limit shared by braking and cornering. On
-gravel and snow the same tyre keeps its grip as it slides, and a locked wheel builds a berm of loose material ahead
-of it that brakes it harder than rolling, as measured on gravel. On snow the peak grip is NGP's. On gravel it is
-1.06 of NGP's sideways and 0.9 of it along the wheel, both lower on deep loose gravel, set on the 2017-21 World Rally
-Cars' telemetry and on test drives.
+On **Rally**, check **Tyre set** first, then **Tyres**. **Auto** shows its pick before the start.
+If you're learning a stage, make one run on Auto and one on a different compound with the same
+weather and starting temperature. Try a short braking zone, a long bend and a bumpy exit.
 
-The model, its evidence, its numbers in game and the open questions are in
-[notes/tyre-model.md](../notes/tyre-model.md); the code is in `crates/rbr-tyre`.
+## Picking a compound
 
-## Force curves
+| Pro tyre | When to try it | What to watch |
+| --- | --- | --- |
+| Tarmac soft | A cool road or a cold start | The tread works best at 20–60 °C. Long slides can take it over the window. |
+| Tarmac medium | A hot road, preheated start or long dry loop | It likes 50–90 °C. Allow for less grip in the opening bends if it starts cold. |
+| Tarmac wet | Sustained rain on asphalt | The 20–60 °C window helps in the cold. Dry stretches cost grip and wear. |
+| Gravel soft | Wet gravel or a short mixed stage | It has an advantage on wet gravel and wears faster. |
+| Gravel hard | A long loop on dry stones | On dry gravel the two fresh compounds start with the same grip. Saving tread pays off over distance. |
+| Snow | Packed snow and ice | Studs help on ice. Fresh powder and slush have no separate tyre calibration. |
 
-Each figure shows the steady force of one tyre, NGP 7's on the left (`ngp`) and the brush on the right
-(`experimental-brush`), on the same wheel: a Fiesta Rally2 front wheel with NGP's car data, at 4 kN load and 15 m/s (54
-km/h), dry. A positive slip angle gives a positive side force; a negative slip ratio brakes, -1 is locked. The peaks
-come from NGP's grip level by design (within 1 % at 4 kN), except gravel's (0.9 of it along the wheel, 1.06
-sideways); the shapes are where the two differ. Every number below is a
-row of the tyre scorecard, with its source, in [notes/tyre-model.md](../notes/tyre-model.md#scorecard). In a drive the
-force builds over the tyre's relaxation length; these are the values it settles to. `harness/tyre_curves.py` redraws
-them.
+**Classic** gives you Tarmac, Tarmac wet, Gravel and Snow. There is one dry tarmac compound
+and one gravel compound. The [estimated period grip](experimental-physics.md#pro-and-classic-tyres)
+and gentler breakaway apply even if you fit them to a modern car.
 
-### Tarmac
+Use **Tyre warmers** to set the starting temperature where available. Cold starts at air temperature. The 35 °C
+and 60 °C choices start at least that warm. On dry roads with temperature data, Pro Auto chooses
+soft when the start and road temperatures add up to less than 90 °C. For example, a 33 °C road
+favours soft from a 35 °C start and medium from a 60 °C start on tarmac. Auto doesn't know how
+hard you'll drive or how far you need the tyres to last until service.
 
-![Side force against slip angle on dry tarmac](images/tyre-model/lat-tarmac.svg)
+On loose gravel, soil shear sets the force. Warming the tread alone gives no bonus there.
+Wear still matters, and the same tyre can meet hard ground on a mixed stage. Snow tyres have
+no simulated tread heat or wear. In a championship, check wear between stages before choosing
+what to replace at service.
 
-- Side force builds 1.3 times as fast with slip angle as NGP's: a cornering stiffness of 22.9 per rad of the load
-  against 17.6. A measured semi-slick has 21.9-22.3 and a slick 27.2; no rally tyre's is published, and the estimate
-  for a tarmac rally tyre is 22 to about 30.
-- Side force peaks at a slip angle of 6.5°; measured road and racing tyres peak at 4.5-8.5°, NGP's at 9.5°.
-- Past the peak the brush has lost 3 % by 10.5°, the gentlest of a measured racing tyre's 3-12 % there; NGP has lost
-  0.3 %. No rally tyre has been measured: it is taken as no sharper than the slick.
-- Fully sideways at 30° the brush keeps 0.84 of its peak, the level chosen by driving, and NGP 0.87. Road tyres keep
-  0.73-0.83 and racing tyres 0.80-0.90: the brush sits where the two meet, NGP at the forgiving end.
-- Braking at a slip ratio of 0.25 while cornering at 4°, the brush keeps 0.29 of its side force, above the measured
-  0.23-0.27; NGP keeps 0.46.
-- Braking at half its peak braking force while cornering at 2°, the brush keeps 0.97 of its side force and NGP 0.79;
-  a measured road tyre keeps 0.99. At three quarters they keep 0.91, 0.63 and 0.93. At 5° and 8° the brush stays
-  within 0.03 of that tyre at half, and its hardest braking there is 3-7 % over that tyre's. In a deep slide the
-  brush's force points along the sliding, as that tyre's does; NGP's keeps about 1.4 times as much side force.
+## How much grip?
 
-![Braking and driving force against slip ratio on dry tarmac](images/tyre-model/long-tarmac.svg)
+![Peak cornering grip for eight tyre and surface pairs. The medium leads on dry asphalt, the full wet on saturated asphalt, the gravel hard on dry gravel and the studded tyre on packed snow. The bands show how uncertain the estimates are.](images/tyre-grip.svg)
 
-- Braking and driving force peak at a slip ratio of 0.09 (NGP 0.15); measured 0.08-0.18.
-- Locked, the brush keeps 0.72 of its peak braking force and NGP 0.78; measured car tyres 0.58-0.885.
-- Tarmac has a dry and a wet tyre, the two that rallies run and that the wet measurements are of. NGP's damp tarmac
-  tyre, which only ties its dry tyre on a damp road, is not offered: a drive asking for it runs the dry tyre. On a
-  damp road the dry tyre is the better choice.
-- On a wet road the dry tyre loses 6 % of its grip from 60 to 100 km/h and 11 % to 140, the wet tyre 2 % and 3 %.
-  Road tyres lose about 8 % and 17 % on drums under the game's water. In Rally de España 2018's rain the crews on full
-  wets kept their grip at every speed while the others lost 10 % from 69 to 138 km/h; Rallye Deutschland 2017's wet
-  day puts the loss from 60 to 100 km/h between none and 8 %. On wet tyres the i20 Coupe WRC corners at 0.85 of its
-  dry limit at 60 km/h, 0.83 at 110 and 0.82 at 150 (NGP 0.85, 0.82 and 0.82); on dry tyres at 0.78, 0.73 and 0.70.
+Each dot is the highest sideways force one tyre produced, divided by its vertical load.
+A reading of 1.0 at 4 kN means 4 kN sideways. A tyre on this rig can reach its best angle
+independently. A car has four different loads, and steering, differential action, braking and
+the driver's line all affect how much of that grip it can use.
 
-### Gravel
+The bars show the [plausible ranges](../data/tyre-ranges.csv) we use to check the model.
+They come from other tyres or are inferred from whole cars. We used some of the same evidence
+to choose the levels. Staying in a band tells us the result is plausible. It cannot prove the
+tyre is accurate. [How we chose the ranges](../notes/tyre-realism.md#strongest-evidence)
 
-![Side force against slip angle on dry gravel](images/tyre-model/lat-gravel.svg)
+### What if I leave tarmac tyres on for a gravel section?
 
-- The brush builds side force more slowly the deeper the loose layer under it, and keeps it: 90 % of its maximum at
-  8° on NGP's shallow gravel (9 mm, the figure), 11° on its deep gravel (17.5 mm) and 14° from 25 mm, with no fall
-  to 40°. Measured: a WRC car on a stage road about 12°, a tyre on loose pea stone over asphalt 14.5° (at walking pace,
-  level to 38°), a car on a firm gravel lot 3°. NGP's reaches 90 % at 7.5° on every depth and falls to 0.91 of its peak
-  by 40°.
-- At 10° the brush has 0.95 of its maximum on 9 mm, 0.88 on 17.5 mm and 0.80 from 25 mm (the pea stone tyre 0.80),
-  NGP's 0.98.
-- NGP adds the force of the soil a sliding tyre ploughs sideways, growing with the sideways speed: 0.3 g more at 30°
-  of sideslip at 140 km/h. On gravel the brush holds it from 10 m/s of sideways speed, 27° at 80 km/h. The real cars'
-  whole g in Finland does not rise with sideslip (its top tenth at 60-100 km/h 0.97 from 15°, 1.00 from 30° and 0.90
-  from 40° on their accelerometers), where the game's with NGP's tyre is 1.01-1.02 and 1.07 above 100 km/h; with the
-  force held the brush's is 0.94, 0.92 and 0.89.
+On our dry reference gravel the medium gives about 85% of the gravel hard's peak cornering
+force. On dry tarmac the gravel hard gives about 80% of the medium's. These are warm tyres
+at one speed. A short patch of the wrong surface needn't decide the tyre for the whole stage.
+Look at where you brake, turn and put the power down.
 
-![Braking and driving force against slip ratio on dry gravel](images/tyre-model/long-gravel.svg)
+### When do wets become faster?
 
-- Along the wheel the brush has 0.9 of NGP's grip. With NGP's the game's i20 Coupe WRC brakes 5-25 % harder on
-  gravel than the 2017-21 World Rally Cars at their hardest in Finland, the grippiest of six gravel rallies; at 0.9
-  a driver stays under the real crews. Sideways the level is 1.06 of NGP's: at NGP's the brush's car cornered under
-  NGP's own (0.87 g against 0.91 in a steering ramp at 80 km/h) and felt short of grip in the corners by hand; at 1.06
-  the two corner alike (0.91 g, and 0.92-0.93 g on circles of 65 and 100 m), still under the real cars on their
-  cambered road (their top tenth 1.06 g at 100 m).
-- Deep loose gravel grips less, along the wheel and sideways: the levels above to 15 mm of loose layer, falling to
-  0.96 of them at 30 mm. NGP's loosest gravel is then 10 % under its firmest (6 % in NGP), where the six rallies'
-  hardest braking spreads 5-14 %.
-- Braking force levels off from a slip ratio of about 0.15 (0.25 on deep layers) and holds to 0.8. Past that the wheel
-  pushes a berm of gravel ahead of it, larger the deeper the loose layer: locked it brakes 1.05 times its rolling
-  peak on 9 mm (the figure), 1.18 times on 30 mm and 1.3 times from 5 cm, the depth of the published stops. Measured
-  cars on gravel stop 1.12-1.59 times harder locked than with ABS; the Fiesta Rally2 under the brush 1.28-1.37,
-  under NGP 1.08-1.10.
-- Driving force levels off and does not fall at full spin, where NGP's falls to 0.82 of its peak. No measured curve on
-  gravel reaches full spin, so this part is open.
-- Damp gravel grips as dry gravel, where NGP's loses 7.5 %: the one gravel road measured dry and sprinkled skidded as
-  hard or harder wetted, and no measurement shows a damp loss. Wet gravel keeps NGP's 0.85 of dry, inside the 0.76-0.90
-  measured on gravel roads. From 50 km/h the Fiesta Rally2 brakes locked on damp gravel at 1.02 of dry (NGP 0.93).
+The wet tyre has less cornering grip on dry asphalt and more on saturated asphalt than the
+medium. Between those two, tread temperature, speed and standing water matter. On the current
+reference rig a full wet can even have **less** cornering grip on damp tarmac than on saturated
+tarmac. We lack a controlled rally tyre test for that transition. The chart doesn't predict the
+crossover on a particular bend.
 
-### Snow
+## What the tyre is doing
 
-![Side force against slip angle on snow](images/tyre-model/lat-snow.svg)
+**On hard ground** the brush model treats the tread as many flexible bristles. They enter
+the contact patch, bend while sticking and slide when they run out of grip. As more of the
+patch slides, the steering can lighten before cornering force has fallen much. A spinning
+or heavily braked tyre has less grip left for turning.
 
-![Braking and driving force against slip ratio on snow](images/tyre-model/long-snow.svg)
+**On loose ground** the tyre moves the material underneath it. A deeper layer needs more
+slip to build force. A locked tyre can push up a ridge of gravel and brake harder while
+losing most of its ability to steer. Packed snow has no such braking bonus.
 
-- Side force levels off from about 12° and does not fall; its maximum is at 14.75° (NGP 11°), measured on packed and
-  loose snow 9-18°.
-- The berm on snow is small: locked, the wheel brakes 1.05 times its rolling peak. Studded tyres on compacted snow
-  lock at 1.02-1.10 times their braking at 15-20 % slip; the Fiesta Rally2 under the brush 1.06-1.10.
+**In rain** the road can be wet without water standing above its texture. A tyre hitting
+a puddle at speed has to displace that extra water. A following wheel can meet less of it
+when it runs in the leading wheel's track. The stage doesn't gradually dry as you drive.
 
-## Beyond the curves
-
-- **Temperature.** On hard surfaces the brush runs its own tyre temperatures: half of the sliding power heats a thin
-  surface layer, which loses heat to the air, the road and the tread under it, and the grip follows NGP's rubber curve
-  at those temperatures. The half is an assumption inside the published 0.49-0.68. Cornering steadily at the limit
-  the grip settles within 1 % of NGP's; a long slide heats the surface and makes the car harder to catch. On gravel
-  and snow NGP's heat stays.
-- **Pressure.** More pressure makes the brush build force more slowly at light load, 5.7 % per 0.5 bar at 4 kN, and
-  not at all from 6.3 kN up, as measured tyres do up to about one and a half times their rated load. NGP's builds
-  force faster with pressure at every load. Every car's default is the 2.0 bar both models agree at, so this shows
-  only with a changed setup.
-- **Ice.** NGP's snow tyre is studded. On bare ice the brush gives it the grip it has on the stages' snow (0.85, an
-  assumption: road studs measure 0.21-0.30, rally studs are not published) and leaves every other tyre at NGP's 0.10,
-  where measured road tyres are at 0 °C (0.09-0.12). NGP gives every tyre the 0.10.
+For the numbers, see the [tyre catalogue and sources](../data/tyres/SOURCES.md),
+[rig and vehicle tests](physical-reference.md#reproducing-a-result) and
+[tyre decisions](../notes/physics-decisions.md#tarmac).

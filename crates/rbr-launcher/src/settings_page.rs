@@ -1,5 +1,5 @@
-//! The Settings section's General page: the content sources (`sources::ui`), what the player needs to drive (NGP, the
-//! cars, the wheel), the physics, the telemetry, the advanced paths and the programs.
+//! The Settings section's General page: what the player needs to drive (cars, stages, the wheel), the Richard Burns
+//! Rally installs (`sources::ui`), the physics with NGP's download, the telemetry, the advanced paths and the programs.
 
 use std::path::PathBuf;
 
@@ -7,9 +7,9 @@ use egui::{Align, Layout, RichText};
 
 use crate::get_page::GetMore;
 use crate::kit::{self, Rows};
-use crate::pages::{Page, NGP_WHY};
+use crate::pages::Page;
 use crate::theme::{GOOD, TEXT_2, TEXT_3, WARN};
-use crate::{catalog, controls_page, settings, Form};
+use crate::{controls_page, settings, Form};
 
 /// The width of a status row's label.
 const LABEL: f32 = 84.0;
@@ -38,17 +38,23 @@ pub fn note(rows: &mut Rows, color: egui::Color32, text: &str) {
     });
 }
 
-/// A status row: `label`, ✔ or a warning, `what` beside it, and `actions` right-aligned (added right to left).
+/// A status row: `label`, ✔ or a warning (a dash while it is not known: `ok` none), `what` beside it, and `actions`
+/// right-aligned (added right to left).
 fn status_row(
     rows: &mut Rows,
     label: &str,
-    ok: bool,
+    ok: Option<bool>,
     what: impl FnOnce(&mut egui::Ui),
     actions: impl FnOnce(&mut egui::Ui),
 ) {
     rows.full(|ui| {
         label_cell(ui, LABEL, label);
-        ui.label(RichText::new(if ok { "✔" } else { "⚠" }).color(if ok { GOOD } else { WARN }));
+        let (mark, color) = match ok {
+            Some(true) => ("✔", GOOD),
+            Some(false) => ("⚠", WARN),
+            None => ("—", TEXT_3),
+        };
+        ui.label(RichText::new(mark).color(color));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             actions(ui);
             ui.with_layout(Layout::left_to_right(Align::Center), what);
@@ -57,9 +63,9 @@ fn status_row(
 }
 
 impl Form {
-    /// The sources, then what the player needs to drive, a row each with its next step beside it: NGP, the cars and the
-    /// wheel; beside them the physics, below the UDP telemetry, the advanced fields (NGP's DLL, the paths that
-    /// override the folder's parts) and, pinned, the version and the files' folder.
+    /// What the player needs to drive, a row each with its next step beside it, then the Richard Burns Rally installs, the
+    /// UDP telemetry and the advanced fields (NGP's DLL, the paths that override the folder's parts); beside them the
+    /// physics; pinned, the version and the files' folder.
     pub fn settings_page(&mut self, ui: &mut egui::Ui) {
         kit::footer(ui, "settings footer", |ui| {
             ui.horizontal(|ui| {
@@ -82,85 +88,47 @@ impl Form {
             kit::body(ui, |ui| {
                 ui.columns(2, |columns| {
                     self.game_column(&mut columns[0]);
-                    crate::physics::settings_section(
-                        &mut columns[1],
-                        &mut self.physics,
-                        self.session_physics,
-                        &mut self.ffb,
-                    );
+                    self.physics_column(&mut columns[1]);
                 });
             })
         });
     }
 
-    /// What Start needs, a row each with its next step beside it: NGP (and its download's progress), the cars and the
-    /// wheel. Settings and the first start's last step show it.
+    /// What a drive needs, a row each with its next step beside it: the cars, the stages and the wheel. Settings and the
+    /// first start's last step show it.
     pub fn readiness_panel(&mut self, ui: &mut egui::Ui) {
-        let (mut download, mut get_cars, mut to_controls) = (false, false, false);
-        let has_ngp = self.ngp_revision.is_some();
-        let root = self.game_root();
-        let dll_problem = self.ngp_dll.problem(&self.data, &root);
-        let physical = self.drive_physics() == crate::physics::PhysicsProfile::Physical;
-        let ngp_ok = has_ngp && dll_problem.is_none();
-        let can_download = self.can_download_ngp();
-        let cars = self.catalog.cars.iter().filter(|c| c.unavailable().is_none());
-        let (mut from_rsf, mut added, mut from_ngp) = (0, 0, 0);
-        for car in cars {
-            match &car.physics {
-                catalog::Physics::Pack(_) if car.added => added += 1,
-                catalog::Physics::Pack(_) => from_rsf += 1,
-                catalog::Physics::Spec(_) => added += 1,
-                catalog::Physics::Archive => from_ngp += 1,
-            }
-        }
-        let count = [(from_rsf, "from RallySimFans"), (added, "added"), (from_ngp, "from NGP")]
-            .into_iter()
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, from)| format!("{n} {from}"))
-            .collect::<Vec<_>>();
-        let has_cars = !count.is_empty();
+        let (mut get, mut to_controls) = (None, false);
+        let cars = self.catalog.cars.iter().filter(|c| c.unavailable().is_none()).count();
+        let stages = self.catalog.maps.len();
         let pads = self.controls.has_pads();
         let set_up = !controls_page::unbound(&self.bindings);
         let names = self.controls.pad_names().join(", ");
-
         kit::panel(ui, |rows| {
-            status_row(
-                rows,
-                "NGP",
-                physical || ngp_ok,
-                |ui| {
-                    ui.add(
-                        egui::Label::new(match (has_ngp, &dll_problem) {
-                            _ if physical && !ngp_ok => "Optional",
-                            (true, None) => self.ngp_label.as_str(),
-                            (true, Some(problem)) => problem.as_str(),
-                            (false, _) => "Missing",
-                        })
-                        .wrap(),
-                    );
-                },
-                |ui| download = can_download && ui.button("Download NGP 7.4.778…").clicked(),
-            );
-            if !physical && !ngp_ok {
-                rows.hint(NGP_WHY);
+            for (label, n, one, what) in
+                [("Cars", cars, "car", GetMore::Cars), ("Stages", stages, "stage", GetMore::Stages)]
+            {
+                let text = match n {
+                    0 => "None yet".to_owned(),
+                    1 => format!("1 {one}"),
+                    n => format!("{n} {one}s"),
+                };
+                status_row(
+                    rows,
+                    label,
+                    // A download or an import may be bringing them.
+                    (n > 0 || !self.content.busy()).then_some(n > 0),
+                    |ui| _ = ui.label(text),
+                    |ui| {
+                        if ui.button(format!("Get {}…", label.to_lowercase())).clicked() {
+                            get = Some(what);
+                        }
+                    },
+                );
             }
             status_row(
                 rows,
-                "Cars",
-                has_cars,
-                |ui| {
-                    let text = if has_cars { count.join(", ") } else { "None yet".to_owned() };
-                    ui.add(egui::Label::new(text).wrap());
-                },
-                |ui| {
-                    get_cars =
-                        ui.button("Get cars…").on_hover_text("gvrc.de's NGP car packs, on Library > Cars").clicked()
-                },
-            );
-            status_row(
-                rows,
                 "Wheel",
-                !pads || set_up,
+                Some(!pads || set_up),
                 |ui| {
                     ui.add(
                         egui::Label::new(match (pads, set_up) {
@@ -177,58 +145,89 @@ impl Form {
                 },
             );
         });
-        if download {
-            self.ask_download_ngp();
-        }
-        if get_cars {
-            self.open_get_more(GetMore::Cars);
+        if let Some(what) = get {
+            self.open_get_more(what);
         }
         if to_controls {
             self.page = Page::Controls;
         }
-        self.ngp_download_ui(ui);
     }
 
-    /// The left column: the sources, the readiness rows, the telemetry and the advanced fields.
+    /// The right column: the physics, with NGP's download, and the force feedback's experiments.
+    fn physics_column(&mut self, ui: &mut egui::Ui) {
+        let (problem, offered) = (self.ngp_problem.clone(), self.can_download_ngp());
+        let physics = &mut self.physics;
+        if crate::physics::settings_section(ui, physics, self.session_physics, problem.as_deref(), offered) {
+            self.ask_download_ngp();
+        }
+        self.ngp_download_ui(ui);
+        if !self.drive_physics().is_physical() {
+            ui.add_space(12.0);
+            crate::physics::ffb_section(ui, &mut self.ffb);
+        }
+    }
+
+    /// The left column: the readiness rows, the game installs, the telemetry and the advanced fields.
     fn game_column(&mut self, ui: &mut egui::Ui) {
         let running = self.child.is_some();
-        kit::group_label(ui, "Sources", None);
-        self.sources_section(ui);
-        ui.add_space(14.0);
-        // What Start needs, a row each: its heading says whether something still blocks it.
+        // The heading says whether something still blocks a drive.
         kit::group_label(ui, if self.readiness().is_none() { "Ready to drive" } else { "Before you can drive" }, None);
-
         self.readiness_panel(ui);
+        ui.add_space(14.0);
+        kit::group_label(ui, "Richard Burns Rally", None);
+        self.sources_section(ui);
         let root = self.game_root();
+        let logs = self.logs_dir().display().to_string();
 
-        // NGP's UDP telemetry, for dashboards and motion rigs.
+        // NGP's UDP telemetry and SimHub's, for dashboards and motion rigs.
         ui.add_space(14.0);
         kit::group_label(ui, "Telemetry", None);
+        let simhub_was_off = self.telemetry.simhub.is_empty();
         kit::panel(ui, |rows| {
-            let mut on = !self.telemetry_udp.trim().is_empty();
-            let sending = rows.switch_row("Send NGP telemetry", Some("UDP, for dashboards and motion rigs"), &mut on);
-            if sending.changed() {
-                self.telemetry_udp = if on { "127.0.0.1:6776".to_owned() } else { String::new() };
-            }
-            if on {
+            let ngp =
+                ("Send NGP telemetry", "UDP, for dashboards and motion rigs", "127.0.0.1:6776", "NGP's telemetry");
+            let simhub = (
+                "Send to SimHub",
+                "Dashboards, LEDs and bass shakers; restart SimHub once after turning it on",
+                "127.0.0.1:6778",
+                "SimHub's",
+            );
+            for (field, (label, help, default, whose)) in
+                [(&mut self.telemetry.udp, ngp), (&mut self.telemetry.simhub, simhub)]
+            {
+                let mut on = !field.trim().is_empty();
+                if rows.switch_row(label, Some(help), &mut on).changed() {
+                    *field = if on { default.to_owned() } else { String::new() };
+                }
+                if !on {
+                    continue;
+                }
                 rows.row("Address", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.telemetry_udp)
-                            .font(crate::theme::mono(12.0))
-                            .desired_width(180.0),
-                    );
+                    ui.add(egui::TextEdit::singleline(field).font(crate::theme::mono(12.0)).desired_width(180.0));
                 });
-                match settings::udp_address(&self.telemetry_udp) {
-                    Some(to) => rows.hint(&format!("Each drive sends NGP's telemetry packet to {to}")),
+                match settings::udp_address(field) {
+                    Some(to) => rows.hint(&format!("Each drive sends {whose} packet to {to}")),
                     None => note(rows, WARN, "Not sent: give an address and a port, ADDR:PORT"),
                 }
             }
         });
+        // Now, not at the next drive, so SimHub lists ReRBR before it.
+        if simhub_was_off && !self.telemetry.simhub.is_empty() {
+            self.register_simhub();
+        }
 
         ui.add_space(14.0);
         egui::CollapsingHeader::new(RichText::new("Advanced").size(12.0).family(crate::theme::medium()).color(TEXT_2))
             .show(ui, |ui| {
                 kit::panel(ui, |rows| {
+                    let tip =
+                "Writes how long each frame, each stage on the CPU and each pass on the GPU takes, once a second \
+                       (a .log to paste in a bug report) and the last 600 frames at the end (a .trace.json for \
+                       ui.perfetto.dev). Costs well under 0.2 ms a frame";
+                    let hint = self.perf_log.then(|| format!("In {logs}"));
+                    rows.switch_row("Performance log for each drive", hint.as_deref(), &mut self.perf_log)
+                        .on_hover_text(tip);
+
                     self.ngp_dll.ui(rows, &self.data, &root, !running);
                     let hint = |path: &Option<PathBuf>, none: &str| {
                         path.as_ref().map_or(none.to_owned(), |p| p.display().to_string())

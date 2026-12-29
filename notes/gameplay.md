@@ -80,7 +80,13 @@ Mechanics in `markers.rs` and `timing.rs` (keys, `CTimeKeeper`, `Record`, f32 cl
 ## Race clock and start
 
 Mechanics in `race_clock.rs` (countdown, go, jump start, penalties, outside assistance, HELPCALL). Check:
-`tests/race_clock_peek.rs` (three peeked assist drives, bit for bit).
+`tests/race_clock_peek.rs` (three peeked assist drives, bit for bit on the time as an f32).
+
+- Ours (user decision, 2026-12-24): the clock sums in `f64`. The game's f32 gains or loses with the step and the size
+  of the time: at 1/720 s steps +0.4 s at 5 min, +3.6 s at 10, +6.9 s at 15 and -18 s at 30
+  (`the_clock_keeps_time_over_a_long_stage`). Times from before are not converted: they read that much long or short.
+  The start board's clock had the same fault and stood still at noon (steps of 1/720 s are lost at 43200 s).
+- Ours (same decision): the jump start is judged on every stage. The game skips it on stage numbers ending in 8 and 9.
 
 ## Race end
 
@@ -97,6 +103,13 @@ byte again).
   it after 945 s). NGP replaces both calls (0x47f4c3, 0x47f4ce) with a growing buffer. Unreached by any recording:
   unverified.
 - Ours: a race left early (`RaceFlow::end_now`) ends with cause `Left`.
+- Ours (user decision, 2026-12-24): the stage record and personal best are written at the finish line
+  (`Live::finish_line`), so a restart or a closed window in the 20 s before the race's end keeps them
+  (`the_records_are_written_at_the_finish_line`); a race that ends without that line still offers them at its end.
+- Ours: past the finish line the drive is a finish whatever ends it (`EndCause::Finish`); the pause menu's Retire reads
+  Finish stage there.
+- Ours: a physics error ends the live process with an error, and the viewer with it (`live/realtime.rs`
+  `still_stepping`), so the launcher shows the drive's log.
 - Ours (user decision, 2026-11-04): no time limit. The game retires the race at 1800 s (`0x746828`), which cut off
   long community stages; a ghost records to 4.5 h (its 24-bit stamps), not the game's 0x4b000-byte buffer (about
   1024 s). A retired race still offers 1800 s (`record::RETIRED_TIME`).
@@ -105,7 +118,8 @@ byte again).
 ## Scripted events
 
 Gameplay effects in `stage.rs`/`game.rs` (HELPCALL path, `CSigCarProblem`, stuck test) and
-`rbr_render::characters::scripted` (flip spectators, bird hit, marshals) and `rbr_render::rescue` (our helicopter); randomness in the race clock
+`rbr_render::characters::scripted` (the call for help, bird hit), `rbr_render::recovery` (our scene of it) and
+`rbr_render::rescue` (our helicopter); randomness in the race clock
 path (`--seed` is the viewer's). Evidence drives: `drive-rcv-help-corolla-34`, `-stuck-206-64`,
 `-retire-impreza00-45` (checks in `rbr-gameplay/tests/race_clock_peek.rs`,
 `rbr-render/tests/scripted_data.rs`).
@@ -117,9 +131,9 @@ path (`--seed` is the viewer's). Evidence drives: `drive-rcv-help-corolla-34`, `
   25 m/s, `rbr_gameplay::fall`; no jump lands that far below the road) gets the call for help's assist once per fall,
   without the motion probe (`PhysicsStep::assist`, `Playback::assist`): the same respawn and outside-assistance
   penalty. Checks: `a_car_falling_off_the_world_is_assisted_once`, `the_fall_rescue_s_assist_puts_a_moving_car_back`.
-- The flip spectators are five `load_car_flipN.lua`, cosmetic; `run_car_flip.lua` never runs. The viewer starts them
-  from the frame's car block (the countdown +0x15e4, flag +0x9f0, override +0x1670 `Assist8DF0` writes), so a physics
-  that does not fill those words (the physical car's `frame_bytes` does, from its rescue) raises none.
+- The original's flip spectators are five `load_car_flipN.lua`, cosmetic; `run_car_flip.lua` never runs. The viewer
+  plays our own scene instead ([renderer.md](renderer.md), "Recovery"), started from the car's state (`car::Assist`: the countdown, flag and held control `Assist8DF0` writes), so a physics
+  that does not fill it (the physical car does, from its rescue) raises none.
 - Script characters' boxes (the original's rule, `scripted-events.md` 3.1 in rbr-recomp): a `(2, 14)` item whose load
   script's `CreateCollisionMesh()` returns nonzero (146 of the 217 retail scripts that define it: marshals, media,
   mechanics, spectators, deer) gets a `CSigStuff` body at its point when the stage loads (`E02FireStuff`, 0x440a20): the
@@ -209,7 +223,8 @@ yet: the oracle run is open.
   lessons 4 and 16 leave the damage out.
 - Awards (case 8): a fail keeps the results; a pass gives every earlier lesson without a result the same grade and
   raises the lesson's own (profile +0x424, `Profile::school`); the ride (lesson 5) gives 4. A school drive writes
-  no stage records (inferred).
+  no stage records (inferred). Each physics keeps its own results, in its records' folder (`Saves::school`), and the
+  School page shows the chosen physics' (ours, 2026-12-24; before, Physical's were not written).
 - Demonstration and ride (`rse%d.arp`, `ghosts.rbz`) play viewer-side (`rbr_render::school_demo`): a timed
   lesson's demonstration draws the player's car at the replay's pose from the chase camera until the replay ends or
   Enter skips it, then the brief; lesson 5's ride plays from the in-car camera and sends the brief's confirm at its
@@ -269,15 +284,18 @@ The viewer compares against `misc/times.ini` without `--saves` (`rbr_render::hud
 
 - Times log (ours, `rbr-launcher/src/times/`): `<player folder>/times.tsv`, `# ReRBR times 1` then one tab-separated line per finished
   stage run (recorded, stage, stage name, car key, car name, class, road, physics id `profile@version`, time and penalties in s,
-  splits, replay file); laps and school drives are left out. Appended when a live drive exits, under the physics it stepped; first
+  splits, replay file); laps and school drives are left out. Appended when a live drive exits, under the physics it stepped, each of its finished runs (`replay::of_drive`); first
   built from `replays/` (physics `unversioned` for ReRBR profiles, `ngp@7.4.778` for NGP). The game's saves are untouched.
 - The physical car (`--physics physical`, `physical@<version>`) keeps what experimental keeps, under its own line (`physical@0.1.0` for
-  every 0.1 release): the stage record and personal best (`--saves`, `physics/physical@0.1.0/`), the times log, ghosts
+  every 0.1 release; on the Classic tyres `physical-classic@0.1.0`): the stage record and personal best (`--saves`, `physics/physical@0.1.0/`), the times log, ghosts
   (`ghosts/physical@0.1.0/`) and replays. A replay (`--replay-out`) keeps beside it `.rrp.physics` (the exact version, which the
-  replay requires) and `.rrp.setup` (a byte copy of the drive's `--setup` file, of whatever kind; the replay builds its car from
+  replay requires), `.rrp.fingerprint` (its stage's and car's files), `.rrp.damage` (its `--damage-in`) and `.rrp.setup` (a byte copy of the drive's `--setup` file, of whatever kind; the replay builds its car from
   this copy, not from the launcher's current setup). A replay runs the drive's frames on a fresh boot and compares each frame's
   digest (the physical car's own, `Physical::digest`: its car and wheel blocks, engine speed and gear), so a changed car, spec file,
   setup, build or install stops it at the first frame that differs. Circuit sessions, school lessons and championship stages run on it (live, since 2026-12-18; `physical-car.md`, "Circuit and
   school", "Championship"): they read the physical car's sample, never NGP's parked car, and the lesson drives the player's pack car with
   its own setup.
+- Ours (user decision, 2026-12-24): a stage nobody has a record on has none (`record::NO_TIMES`): its first finish is the
+  record and its splits show no difference. The game's row for such a stage is 5:00, 10:00 and 20:00, which every
+  community stage was compared with, its own record too.
 - The submit rule is not checked against the original.

@@ -24,9 +24,8 @@ use crate::foliage;
 use crate::gpu_util;
 use crate::parallel::in_parallel;
 use crate::post::{Post, SCENE_FORMAT};
-use crate::puddles;
 use crate::skylight::SkyLight;
-use crate::stage::{Draw, Image, Layer, Mesh, Stage, Weather};
+use crate::stage::{Draw, Image, Layer, Mesh, Stage};
 use crate::start_board::{self, StartBoard, StartLamp};
 use crate::sun::{self, SunShadow};
 use crate::terrain_detail;
@@ -35,6 +34,17 @@ use glam::{Mat4, Vec3};
 use rbr_formats::dds::{self};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+
+/// What a draw is beside its state, for its pipelines ([`PipelineKey`]) and its passes ([`GpuDraw`]).
+#[derive(Default)]
+struct DrawTraits {
+    casts_shadow: bool,
+    mirror: bool,
+    cabin_set: Option<bool>,
+    wet_road: bool,
+    made: bool,
+    placed: bool,
+}
 
 impl Renderer {
     /// Uploads `stage` and builds the pipelines and bind groups its draws use, for colour targets of
@@ -104,6 +114,7 @@ impl Renderer {
         let placed_storage = placed_gpu::Storage::new(&device, &stage.placed);
         // The road surfaces' relief tiles ([`crate::relief`]).
         let relief = crate::relief::texture(&device, &queue);
+        let water_map = super::water_map::buffer(&device, stage.water.as_deref());
         let frames = [(); 3].map(|_| {
             let buffer = gpu_util::uniform_buffer(&device, "frame", size_of::<FrameUniform>());
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -162,6 +173,7 @@ impl Renderer {
                         binding: 25,
                         resource: wgpu::BindingResource::TextureView(&cabin_lights_view),
                     },
+                    wgpu::BindGroupEntry { binding: 26, resource: water_map.as_entire_binding() },
                 ],
             });
             FrameBinding { buffer, bind_group }
@@ -174,18 +186,9 @@ impl Renderer {
         let mut dial_targets = BTreeMap::new();
         let mut dial_bases: Vec<(&str, &[u8], wgpu::TextureView)> = Vec::new();
         let mut glows = BTreeMap::new();
-        // `RERBR_NO_TERRAIN_DETAIL` leaves the terrain detail out (A/B timing; `terrain_detail`). Its windows over the
-        // machine's threads: one after another they took 0.5 s of the load on 580.
+        // `RERBR_NO_TERRAIN_DETAIL` leaves the terrain detail out (A/B timing; `terrain_detail`).
         let detail = if std::env::var_os("RERBR_NO_TERRAIN_DETAIL").is_none() {
-            let dds: Vec<_> = (stage.textures.iter())
-                .filter_map(|(&key, texture)| match texture.image.as_ref()? {
-                    Image::Dds(bytes) => Some((key, bytes)),
-                    _ => None,
-                })
-                .collect();
-            let windows =
-                in_parallel(&dds, |&(key, bytes)| Some((key, terrain_detail::window(&dds::parse(bytes).ok()?)?)));
-            windows.into_iter().flatten().collect()
+            terrain_detail::windows(stage)
         } else {
             BTreeMap::new()
         };
@@ -298,18 +301,18 @@ impl Renderer {
             reflection::cube_shift(surroundings_side),
         );
         let mask_layout = SunMask::layout(&device);
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stage"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&texture_layout), Some(&mask_layout)],
-            immediate_size: 0,
-        });
+        let layout = gpu_util::pipeline_layout(
+            &device,
+            "stage",
+            &[Some(&frame_layout), Some(&texture_layout), Some(&mask_layout)],
+        );
         // The grass made on the GPU reads its cards after the stage's groups (`crate::grass::made`).
         let grass_cards = crate::grass::made::cards_layout(&device);
-        let made_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("grass made"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&texture_layout), Some(&mask_layout), Some(&grass_cards)],
-            immediate_size: 0,
-        });
+        let made_layout = gpu_util::pipeline_layout(
+            &device,
+            "grass made",
+            &[Some(&frame_layout), Some(&texture_layout), Some(&mask_layout), Some(&grass_cards)],
+        );
         let context = Arc::new(Context {
             device: device.clone(),
             format,
@@ -325,22 +328,14 @@ impl Renderer {
         });
         let mut pipelines = Pool::new(context.clone());
         // A draw of a mesh whose indices start at `first_index` in the shared buffer, with its pipelines and bind group.
-        let mut gpu_draw = |draw: &Draw,
-                            first_index: u32,
-                            casts_shadow: bool,
-                            mirror: bool,
-                            layer: Layer,
-                            cabin_set,
-                            wet_road: bool,
-                            made: bool,
-                            placed: bool| {
+        let mut gpu_draw = |draw: &Draw, first_index: u32, layer: Layer, traits: DrawTraits| {
             let bind = bind_key(&draw.state, &views);
-            let pipeline = PipelineKey::of(&draw.state, mirror, layer == Layer::Sky)
+            let pipeline = PipelineKey::of(&draw.state, traits.mirror, layer == Layer::Sky)
                 .drawing(bind.features())
-                .in_cabin(cabin_set)
+                .in_cabin(traits.cabin_set)
                 .framed(frame_index(layer))
-                .made(made)
-                .placed(placed);
+                .made(traits.made)
+                .placed(traits.placed);
             let viewed = pipeline.takes_views().then(|| {
                 [false, true].map(|inside| {
                     let key = pipeline.viewed(inside);
@@ -382,9 +377,9 @@ impl Renderer {
                 lamps,
                 views: viewed,
                 group,
-                casts_shadow,
+                casts_shadow: traits.casts_shadow,
                 bind,
-                wet_road,
+                wet_road: traits.wet_road,
                 lod: draw.lod,
                 indices: first_index + draw.indices.start as u32..first_index + draw.indices.end as u32,
             }
@@ -394,9 +389,6 @@ impl Renderer {
         let cut_out = foliage::cut_out(stage, cutout);
         let plant = |draw: &Draw| cut_out.get(&draw.state.textures[0]?).filter(|_| cutout(&draw.state));
         let ground = stage.atmosphere.relight.map(|_| crate::relight::Ground::of(stage));
-        // The puddles show in wet weather only (`wet_plus`).
-        let heights = (enhance.wet && matches!(stage.selection.weather, Weather::Wet))
-            .then(|| puddles::Heights::of(stage.meshes.iter().map(|mesh| (mesh, &mesh.vertices[..]))));
         // The interactive props go after the solid meshes and before the blended ones: the car's glass, which writes
         // no depth, is drawn over them as over the rest of the stage. Drawn after it, a sign behind the car showed
         // through its windows untinted, as if in the cabin.
@@ -414,9 +406,6 @@ impl Renderer {
                     vertices = ground.on_foliage(vertices, mesh);
                 }
                 vertices = foliage::with_plants(vertices, mesh, plant);
-                if let Some(heights) = &heights {
-                    vertices = puddles::with_lowness(vertices, mesh, heights);
-                }
             }
             vertices
         };
@@ -433,7 +422,7 @@ impl Renderer {
                 let draw = Draw { indices: 0..m.indices.len(), state: group.state, lod: group.lod };
                 let models = models.as_ref().expect("models for groups");
                 let first = models.first_index(group.model);
-                let draw = gpu_draw(&draw, first, false, false, group.layer, None, false, false, true);
+                let draw = gpu_draw(&draw, first, group.layer, DrawTraits { placed: true, ..Default::default() });
                 models.mesh(group, vec![draw])
             })
             .collect();
@@ -458,34 +447,18 @@ impl Renderer {
                     let draws: Vec<GpuDraw> = mesh
                         .draws
                         .iter()
-                        .map(|draw| gpu_draw(draw, first_index, false, false, Layer::Solid, None, false, false, false))
+                        .map(|draw| gpu_draw(draw, first_index, Layer::Solid, DrawTraits::default()))
                         .collect();
                     interactive_slots.insert(instance.handle, meshes.len());
-                    let (shade, close, far) = meshes::mesh_flags(&draws);
                     meshes.push(GpuMesh {
                         bounds: bounds.map(|b| (b.center, b.half_extent)),
                         cell: instance.cell.map(|b| (b.center, b.half_extent)),
-                        visible: true,
-                        outside: None,
-                        layer: Layer::Solid,
-                        slot,
-                        draws,
                         interactive: Some(InteractiveGpu {
                             placement: instance.placement,
                             local_mesh: Arc::clone(&instance.mesh),
                             current_pose: None,
                         }),
-                        in_car: None,
-                        part: 0,
-                        car: false,
-                        sky_dome: false,
-                        backdrop_bounds: None,
-                        cull_bounds: None,
-                        sun_cascades: true,
-                        instances: None,
-                        shade,
-                        close,
-                        far,
+                        ..GpuMesh::new(Layer::Solid, slot, draws)
                     });
                 }
                 meshes.append(&mut placed_solid);
@@ -530,34 +503,25 @@ impl Renderer {
                 .draws
                 .iter()
                 .map(|draw| {
-                    let casts_shadow = draw.state.shade.is_some() && draw.state.depth_write;
-                    let (cabin, wet) = (cabin_set(draw), wet_road(draw));
-                    gpu_draw(draw, first_index, casts_shadow, mirror(draw), mesh.layer, cabin, wet, made, false)
+                    let traits = DrawTraits {
+                        casts_shadow: draw.state.shade.is_some() && draw.state.depth_write,
+                        mirror: mirror(draw),
+                        cabin_set: cabin_set(draw),
+                        wet_road: wet_road(draw),
+                        made,
+                        placed: false,
+                    };
+                    gpu_draw(draw, first_index, mesh.layer, traits)
                 })
                 .collect();
-            let (shade, close, far) = meshes::mesh_flags(&draws);
             meshes.push(GpuMesh {
                 bounds: mesh.bounds.map(|b| (b.center, b.half_extent)),
                 cell: mesh.cell.map(|b| (b.center, b.half_extent)),
-                visible: true,
-                outside: None,
-                layer: mesh.layer,
-                slot,
-                draws,
-                interactive: None,
-                in_car: None,
-                part: 0,
-                car: false,
-                sky_dome,
                 backdrop_bounds: mesh_bounds(&mesh.vertices)
                     .filter(|_| backdrop && mesh.bounds.is_none())
                     .map(|b| (b.center, b.half_extent)),
-                cull_bounds: None,
                 sun_cascades: mesh.sun_cascades,
-                instances: None,
-                shade,
-                close,
-                far,
+                ..GpuMesh::new(mesh.layer, slot, draws)
             });
         }
         meshes.extend(placed_blended);
@@ -584,16 +548,12 @@ impl Renderer {
         let depth_view = depth_view(&device, depth_size);
         let cloud_volume =
             cloud_volume::CloudVolume::new(&context, &queue, &frame_layout, &frames[0].buffer, cloud_shadow_view);
-        let sky = context.sky_pipeline(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sky"),
-            bind_group_layouts: &[Some(&frame_layout), Some(cloud_volume.sky_layout())],
-            immediate_size: 0,
-        }));
-        let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("car shadow"),
-            bind_group_layouts: &[Some(&shadow_layout)],
-            immediate_size: 0,
-        });
+        let sky = context.sky_pipeline(&gpu_util::pipeline_layout(
+            &device,
+            "sky",
+            &[Some(&frame_layout), Some(cloud_volume.sky_layout())],
+        ));
+        let shadow_pipeline_layout = gpu_util::pipeline_layout(&device, "car shadow", &[Some(&shadow_layout)]);
         let shadow_pipelines =
             ["vs_shadow", "vs_ground"].map(|entry| context.shadow_pipeline(&shadow_pipeline_layout, entry));
         let sun_mask = SunMask::new(
@@ -712,6 +672,7 @@ impl Renderer {
             ground_light,
             wetness,
             car_dirt: Default::default(),
+            car_wheels: None,
             cabin_sun: None,
             car_body: None,
             parts: Default::default(),
@@ -719,6 +680,8 @@ impl Renderer {
             cabin_mask: None,
             // A stage drawn without a car is seen from outside one (the car's draw sets it by its view).
             outside_view: true,
+            ortho: None,
+            meter_mount: None,
             screen_reflection,
             skid_marks: None,
             stage_lamps: Vec::new(),

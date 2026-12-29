@@ -24,7 +24,10 @@ pub use crate::puddles::Roads;
 mod btb;
 mod mesh;
 pub mod placed;
+#[cfg(test)]
+pub(crate) mod testing;
 mod textures;
+mod water;
 
 use mesh::{block_mesh, cell_bounds, face_mesh, interactive_mesh, object_mesh, start_pose, water_mesh};
 use textures::{texture_name, texture_names};
@@ -34,10 +37,6 @@ pub use mesh::{
     Sheen, StageTexture, Surface, Vertex, CLOSE_DISTANCE, LOD_BAND, LOD_DISTANCE, MIP_MAP_BIAS,
 };
 pub use placed::Placed;
-
-/// Flat RGBA fill for water while its retail texture keys remain unresolved. This is a viewer stand-in,
-/// not the game's water texture.
-pub const WATER_STAND_IN: [u8; 4] = [64, 150, 184, 112];
 
 /// The stage `viewer` opens when none is named.
 pub const DEFAULT_STAGE: &str = "track-10_O";
@@ -117,6 +116,15 @@ impl Wear {
         }
     }
 
+    /// The wear folders an RSF stage's own ground textures are read from, in order: this one, then the fresher ones.
+    pub fn fallbacks(self) -> &'static [Wear] {
+        match self {
+            Wear::New => &[Wear::New],
+            Wear::Normal => &[Wear::Normal, Wear::New],
+            Wear::Worn => &[Wear::Worn, Wear::Normal, Wear::New],
+        }
+    }
+
     /// Parses `new`, `normal` or `worn` (any case).
     pub fn parse(text: &str) -> Option<Wear> {
         Wear::ALL.into_iter().find(|w| w.as_str().eq_ignore_ascii_case(text))
@@ -171,7 +179,7 @@ impl Sky {
 pub enum TextureSet {
     Stage,
     Car,
-    /// The renderer's flat water fill; not a retail texture.
+    /// The renderer's ripple map in place of the retail water textures.
     WaterStandIn,
     /// A stage specular map (`SpecularTexture<N>`), for slots 6 and 8.
     Specular,
@@ -203,8 +211,8 @@ impl TextureRef {
 }
 
 /// A loaded stage: its meshes, the texture names it uses, and (after [`Stage::load_textures`]) the
-/// texture files for one selection.
-#[derive(Debug, Clone, PartialEq)]
+/// texture files for one selection. The default is an empty one.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Stage {
     pub name: String,
     /// Weather and wear: picks the global sky and the texture folders.
@@ -227,7 +235,8 @@ pub struct Stage {
     /// `Textures\start_clock_digits.dds` when a draw shows the start board's clock face ([`crate::start_board`]),
     /// from [`Stage::load_textures`].
     pub start_digits: Option<Vec<u8>>,
-    /// The off-road ground is snow's ([`crate::puddles::mark_ground`]); the grass field leaves it bare.
+    /// The off-road ground is snow's ([`crate::puddles::snow_ground`]), from [`Stage::mark_surfaces`] or
+    /// [`Stage::find_snow`]; the grass field leaves it bare.
     pub snow_ground: bool,
     /// Each road texture's relief strength ([`crate::puddles::relief_grains`]; `Enhance::relief`), from
     /// [`Stage::mark_surfaces`]; empty before.
@@ -252,6 +261,10 @@ pub struct Stage {
     /// The people a BTB stage's author stood along it as scenery, gathered into groups (`rbr_btb::people`, stage
     /// space); empty on any other stage. Ours: the sound's crowd hears them ([`crate::people`]).
     pub people: Vec<rbr_btb::people::Group>,
+    /// The water map in the damp and the wet (`rerbr_water`, ours, `notes/water.md`): the map the physics reads, built
+    /// from the same `.col` and `.mat`; the wet road's puddles and its film's patches lie by it
+    /// (`renderer::water_map`), the spray and the sound splash by it. `None` when dry, or without road.
+    pub water: Option<Arc<rerbr_water::Field>>,
     pub report: LoadReport,
 }
 
@@ -320,10 +333,23 @@ impl Cover {
     /// Whether grass grows at stage `xz` or a texel off it (the four ways): the map's edge falls anywhere in its
     /// texel, so at half a metre a texel the nearest alone leaves up to that bare beside a road.
     pub fn reaches(&self, xz: Vec2) -> bool {
+        self.class(xz) != 0
+    }
+
+    /// The class the grass takes at stage `xz`: its texel's, or on an empty texel the grass it reaches from
+    /// ([`Self::reaches`]) the most of its four neighbours' (an empty texel's 0 read as all tall pieces, so every cover
+    /// map's edge beside a road was a band of tall tufts whatever its grass).
+    pub fn class(&self, xz: Vec2) -> u8 {
         let [x0, z0, x1, z1] = self.rect;
         let texel = Vec2::new((x1 - x0) / self.size[0] as f32, (z1 - z0) / self.size[1] as f32);
-        self.at(xz) != 0
-            || [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y].into_iter().any(|d| self.at(xz + d * texel) != 0)
+        match self.at(xz) {
+            0 => [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y]
+                .into_iter()
+                .map(|d| self.at(xz + d * texel))
+                .max()
+                .unwrap_or(0),
+            own => own,
+        }
     }
 }
 
@@ -362,15 +388,6 @@ pub struct InteractiveInstance {
     pub mesh: Arc<Mesh>,
     /// The visibility cell its position lies in ([`Mesh::cell`]).
     pub cell: Option<Bounds>,
-}
-
-/// One pose from the awake physics list. The live channel serializes these as three position and four
-/// quaternion floats after the `handle`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InteractivePose {
-    pub handle: u32,
-    pub position: [f32; 3],
-    pub orientation: [f32; 4],
 }
 
 /// The original assigns each `.lbs` visibility record a runtime handle in file order.
@@ -453,11 +470,6 @@ pub enum Error {
         source: std::io::Error,
     },
     Lbs(lbs::Error),
-    Ini {
-        path: PathBuf,
-        line: usize,
-        message: &'static str,
-    },
     /// A BTB track folder that does not load ([`btb`]).
     Btb(String),
     FilenameMap(stage_textures::Error),
@@ -469,7 +481,6 @@ impl Display for Error {
         match self {
             Error::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Error::Lbs(e) => write!(f, "lbs: {e}"),
-            Error::Ini { path, line, message } => write!(f, "{}:{line}: {message}", path.display()),
             Error::Btb(e) => write!(f, "btb: {e}"),
             Error::FilenameMap(e) => write!(f, "TextureFilenameMap.dat: {e}"),
             Error::NoGeometry => write!(f, "no geometry chunk"),
@@ -515,9 +526,28 @@ mod interactive_tests {
 /// ground textures. No texture file is read yet
 /// ([`Stage::load_textures`]).
 pub fn load(maps: &Path, name: &str, selection: Selection) -> Result<Stage, Error> {
-    if btb::is_btb(name) {
-        return btb::load(maps, name, selection);
-    }
+    // The water map builds beside the stage (up to 2 s on the largest).
+    std::thread::scope(|s| {
+        let water = s.spawn(|| water_map(maps, name, selection));
+        let mut stage =
+            if btb::is_btb(name) { btb::load(maps, name, selection) } else { load_stage(maps, name, selection) }?;
+        water::currents(&mut stage.meshes);
+        Ok(Stage { water: water.join().ok().flatten(), ..stage })
+    })
+}
+
+/// Stage `name`'s water map for `selection` ([`Stage::water`]).
+fn water_map(maps: &Path, name: &str, selection: Selection) -> Option<Arc<rerbr_water::Field>> {
+    let setting = rerbr_water::Setting::of_mat_words(selection.wear.as_str(), selection.weather.as_str())?;
+    let col = rbr_formats::col::parse(&std::fs::read(stage_files::file_in(maps, name, "col")).ok()?).ok()?;
+    let mat = rbr_formats::mat::parse(&std::fs::read(stage_files::file_in(maps, name, "mat")).ok()?).ok()?;
+    let trk = rbr_formats::trk::parse(&std::fs::read(stage_files::file_in(maps, name, "trk")).ok()?).ok()?;
+    let field = rerbr_water::build(&col, &mat, Some(&trk), setting);
+    (!field.tiles().is_empty()).then(|| Arc::new(field))
+}
+
+/// [`load`] of a stage that is not BTB, without its water map.
+fn load_stage(maps: &Path, name: &str, selection: Selection) -> Result<Stage, Error> {
     let lbs_bytes = read(&stage_files::file_in(maps, name, "lbs"))?;
     // Some RSF stages (299, 300) keep their geometry, object lanes and visibility entries in a `.lb2` beside the
     // `.lbs`, framed as `.lbs` chunks; RSF's plugin loads them from there (its `lbsloading.log`).
@@ -650,22 +680,14 @@ pub fn load(maps: &Path, name: &str, selection: Selection) -> Result<Stage, Erro
         name: name.to_owned(),
         selection,
         meshes,
-        placed: Placed::default(),
         interactive: interactive_instances,
         texture_names,
-        textures: BTreeMap::new(),
-        backlight: None,
-        start_digits: None,
-        snow_ground: false,
-        relief_grains: Default::default(),
-        grass_fx: None,
         collision,
         start,
         atmosphere,
         driveline: driveline(maps, name),
-        roads: None,
-        people: Vec::new(),
         report,
+        ..Default::default()
     })
 }
 
@@ -730,13 +752,25 @@ impl Stage {
         let Some(marking) = marking(self.collision.as_ref(), maps, &self.name, self.selection) else { return };
         let triangles = crate::puddles::ground_triangles(&self.meshes, &marking, self.roads.as_ref());
         self.relief_grains = crate::puddles::relief_grains(&triangles);
+        self.snow_ground = crate::puddles::snow_ground(&triangles);
         if self.selection.weather == Weather::Dry {
             crate::puddles::mark_roads(&mut self.meshes, &triangles, self.roads.is_none());
             mark_sheen(&mut self.meshes, self.roads.as_ref());
         }
         if grass {
-            self.snow_ground = crate::puddles::mark_ground(&mut self.meshes, &triangles);
+            crate::puddles::mark_ground(&mut self.meshes, &triangles);
         }
+    }
+
+    /// Decides [`Stage::snow_ground`] alone, marking nothing: for a stage whose surfaces nothing else needs marked and
+    /// whose folder does not say it is snow.
+    pub fn find_snow(&mut self, maps: &Path) {
+        if self.collision.is_none() {
+            self.collision = collision(maps, &self.name, self.selection);
+        }
+        let Some(marking) = marking(self.collision.as_ref(), maps, &self.name, self.selection) else { return };
+        let triangles = crate::puddles::ground_triangles(&self.meshes, &marking, self.roads.as_ref());
+        self.snow_ground = crate::puddles::snow_ground(&triangles);
     }
 
     /// Whether a draw has a BTB road sheen ([`Surface::sheen`]), which needs the roads marked ([`Stage::mark_surfaces`]).
@@ -759,12 +793,7 @@ fn driveline(maps: &Path, name: &str) -> Vec<Vec3> {
 }
 
 fn ini_sections(path: &Path) -> Result<Vec<ini::Section>, Error> {
-    let bytes = read(path)?;
-    ini::parse(&String::from_utf8_lossy(&bytes)).map_err(|e| Error::Ini {
-        path: path.to_owned(),
-        line: e.line,
-        message: e.message,
-    })
+    Ok(ini::sections(&String::from_utf8_lossy(&read(path)?)))
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, Error> {
@@ -830,6 +859,18 @@ mod tests {
         let at = |x: f32, z: f32| cover.at(Vec2::new(x, z));
         assert_eq!([at(11.0, -3.0), at(13.0, -3.0), at(11.0, -1.0), at(13.0, -1.0)], [1, 0, 3, 2]);
         assert_eq!([at(9.9, -3.0), at(14.0, -3.0), at(11.0, -4.1), at(11.0, 0.0)], [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn an_empty_texel_takes_the_class_of_the_grass_beside_it() {
+        // 3 x 1 texels over x 0..3: empty, fine, empty; and one empty texel alone.
+        let cover = Cover { rect: [0.0, 0.0, 3.0, 1.0], size: [3, 1], texels: vec![0, 254, 0], tint: None };
+        let class = |x: f32| cover.class(Vec2::new(x, 0.5));
+        assert_eq!([class(0.5), class(1.5), class(2.5)], [254, 254, 254]);
+        assert!(cover.reaches(Vec2::new(0.5, 0.5)));
+        let bare = Cover { rect: [0.0, 0.0, 1.0, 1.0], size: [1, 1], texels: vec![0], tint: None };
+        assert_eq!(bare.class(Vec2::new(0.5, 0.5)), 0);
+        assert!(!bare.reaches(Vec2::new(0.5, 0.5)));
     }
 
     #[test]

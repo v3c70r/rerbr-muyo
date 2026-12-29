@@ -1,5 +1,6 @@
 [package]
 name = "rbr-gameplay"
+autotests = false
 version = "0.1.0"
 edition = "2021"
 description = "The Richard Burns Rally 1.02 gameplay loop: input to car control, tick, stage events and timing"
@@ -10,9 +11,13 @@ name = "rbr_gameplay"
 path = "src/lib.rs"
 
 [dependencies]
+libm = "0.2.16"
 rbr-formats = { path = "../rbr-formats" }
 rbr-math = { path = "../rbr-math" }
 rerbr-car-contract = { path = "../rerbr-car-contract" }
 
 [dev-dependencies]
 rbr-recording = { path = "../rbr-recording" }
+
+[[test]]
+name = "all"

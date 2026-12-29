@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 pub const GAUGES: &str = "Plugins/RBRHUD/gauges";
 /// The per-car variant choices (`Plugins/RBRHUD/gauge_selections.ini`).
 pub const SELECTIONS: &str = "Plugins/RBRHUD/gauge_selections.ini";
+/// Ours: a model's own gauges, a folder in its `Cars/<car folder>/` laid out as one variant (`docs/cars.md`).
+pub const OWN: &str = "gauges";
 /// The variant a car without a choice gets.
 pub const DEFAULT_VARIANT: &str = "default";
 /// The rects copied from a car's own texture into its remapped copy (`Plugins/RBRHUD/texture_migrations.ini`).
@@ -192,7 +194,7 @@ impl Font {
 
 impl Atlas {
     pub fn parse(text: &str) -> Atlas {
-        let sections = ini::parse(text).unwrap_or_default();
+        let sections = ini::sections(text);
         let mut atlas = Atlas::default();
         for section in &sections {
             if section.name.eq_ignore_ascii_case("MAIN") {
@@ -252,8 +254,8 @@ fn numbers<T: std::str::FromStr>(value: &str) -> Option<[T; 4]> {
 
 impl Config {
     pub fn parse(text: &str) -> Option<Config> {
-        let sections = ini::parse(text).ok()?;
-        let main = sections.iter().find(|s| s.name.eq_ignore_ascii_case("main"))?;
+        let sections = ini::sections(text);
+        let main = ini::section(&sections, "main")?;
         let mut config = Config {
             texture: main.get("texture")?.to_owned(),
             remapped: main.get("remapped").filter(|s| !s.is_empty()).map(str::to_owned),
@@ -390,8 +392,8 @@ fn pairs(section: &Section, prefix: &str, a: &str, b: &str) -> Vec<(f32, f32)> {
 /// y1` as fractions of the texture, ordered. The plugin copies them from the car folder's texture into the remapped
 /// one, so that a custom skin's colours show on the old cars whose dash shares a texture with the body.
 pub fn migrations(text: &str, texture: &str) -> Vec<[f32; 4]> {
-    let sections = ini::parse(text).unwrap_or_default();
-    let Some(section) = sections.iter().find(|s| s.name.trim().eq_ignore_ascii_case(texture)) else {
+    let sections = ini::sections(text);
+    let Some(section) = ini::section(&sections, texture) else {
         return Vec::new();
     };
     let rects = section.get("migrations").unwrap_or_default().split(';');
@@ -406,19 +408,24 @@ pub fn migrations(text: &str, texture: &str) -> Vec<[f32; 4]> {
 }
 
 /// A car's chosen gauge variant under the install `root`: its folder and its configs (in `config<N>` order), or
-/// `None` when the car has no gauge or its choice is not installed.
+/// `None` when the car has no gauge or its choice is not installed. A car with none there has its model's own ([`OWN`]).
 pub fn variant(root: &Path, car_folder: &str) -> Option<(PathBuf, Vec<Config>)> {
+    let Some(car) = crate::cars::resolve(&root.join(GAUGES), car_folder) else {
+        let own = crate::cars::resolve(root, &format!("Cars/{car_folder}/{OWN}"))?;
+        let configs = configs(&own)?;
+        return Some((own, configs));
+    };
     let chosen = std::fs::read_to_string(root.join(SELECTIONS))
         .ok()
-        .and_then(|text| ini::parse(&text).ok())
-        .and_then(|sections| {
-            let section = sections.into_iter().find(|s| s.name.eq_ignore_ascii_case(car_folder))?;
-            section.get("gauge").map(str::to_owned)
-        })
+        .and_then(|text| ini::section(&ini::sections(&text), car_folder)?.get("gauge").map(str::to_owned))
         .unwrap_or_else(|| DEFAULT_VARIANT.to_owned());
-    let car = crate::cars::resolve(&root.join(GAUGES), car_folder)?;
-    let folder = crate::cars::resolve(&car, &chosen)?;
-    let mut names: Vec<PathBuf> = std::fs::read_dir(&folder)
+    let configs = configs(&crate::cars::resolve(&car, &chosen)?)?;
+    Some((car, configs))
+}
+
+/// The configs in `folder`, in `config<N>` order; `None` without one.
+fn configs(folder: &Path) -> Option<Vec<Config>> {
+    let mut names: Vec<PathBuf> = std::fs::read_dir(folder)
         .ok()?
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -430,7 +437,7 @@ pub fn variant(root: &Path, car_folder: &str) -> Option<(PathBuf, Vec<Config>)> 
     names.sort();
     let configs: Vec<Config> =
         names.iter().filter_map(|p| Config::parse(&String::from_utf8_lossy(&std::fs::read(p).ok()?))).collect();
-    (!configs.is_empty()).then_some((car, configs))
+    (!configs.is_empty()).then_some(configs)
 }
 
 #[cfg(test)]
@@ -530,6 +537,12 @@ mod tests {
         assert_eq!(modes(&variant(&root, "fiesta").unwrap().1), [4]);
         std::fs::write(root.join(SELECTIONS), "[fiesta]\r\ngauge = gone\r\n").unwrap();
         assert!(variant(&root, "fiesta").is_none() && variant(&root, "i20").is_none());
+        // A model brings its own.
+        let own = root.join("Cars/saxo").join(OWN);
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("config1.ini"), &page1).unwrap();
+        let (folder, pages) = variant(&root, "saxo").unwrap();
+        assert_eq!((folder, modes(&pages)), (own, vec![0, 1]));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

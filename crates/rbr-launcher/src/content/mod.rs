@@ -3,13 +3,14 @@
 //! whether it is in it, and the result is a notice on every page ([`ui`]) saying whether it worked and where to find
 //! it, or why it did not.
 //!
-//! Where each kind goes (user decision 2026-11-16): BTB stages to `tracks/`; co-drivers and pace notes through
-//! `codriver_packs::import`; NGP car pieces (physics zip, model and sound-bank archives dropped together) as one
+//! Where each kind goes (user decision 2026-11-16): ReRBR's own packs to `official/` (`kind::pack`); BTB stages to
+//! `tracks/`; co-drivers and pace notes through `codriver_packs::import`;
+//! NGP car pieces (physics zip, model and sound-bank archives dropped together) as one
 //! `car_packs::Download`; NGP's package to the kept `NGP 7.4.778/` folder, as the Settings download does; a disc image
 //! is offered for import on the Sources list (`sources::import`); an Assetto Corsa track is converted by `rbr_ac_tracks` into a
-//! stage for each layout in `tracks/` (`kind::ac`), an Assetto Corsa car by `rbr_ac_cars::add` as a spec car in
-//! `vehicles/<id>/` (`kind::ac_car`); classic-format stages (loose, RSF-shaped or from an NSIS
-//! installer) to `tracks/` too, renumbered when their number is taken; a car skin to the car it fits (`car_skins`).
+//! stage for each layout in `tracks/` (`kind::ac`); classic-format stages (loose, RSF-shaped or from an NSIS
+//! installer) to `tracks/` too, renumbered when their number is taken; a car skin to the car it fits (`car_skins`); a
+//! sound bank on its own to `sounds/<car key>/`, for the car it names or the player picks (`car_sounds`).
 //! DiRT Rally stages are the exception: they come from the player's own install, chosen in the picker (`dirt_page`), and
 //! `dirt` runs them as an Add run.
 //! Installers (other than RBR Czech's), encrypted stages and anything unknown are refused with the reason. A new kind
@@ -35,11 +36,11 @@ pub use ui::{Add, Toast};
 /// The kinds, in priority order: the ones that are all of a source first, the refusals last (asked only when nothing
 /// else was found).
 const KINDS: &[&dyn Kind] = &[
+    &kind::pack::Pack,
     &kind::disc::Disc,
     &kind::ngp::Ngp,
     &kind::btb::Btb,
     &kind::ac::Ac,
-    &kind::ac_car::AcCar,
     &kind::codriver::Codriver,
     &kind::car::Car,
     &kind::classic::Classic,
@@ -49,13 +50,14 @@ const KINDS: &[&dyn Kind] = &[
 
 /// What the Import page says the Add takes, a row for each kind: its name and what it takes. Keep it with [`KINDS`].
 pub const SUPPORTED: &[(&str, &str)] = &[
+    ("ReRBR packs", "ReRBR's own cars and stages, as a .zip or folder: a newer version replaces the one you have"),
     ("Stages", "BTB stages, RallySimFans and classic stages, RBR Czech .exe installers (read, never run)"),
     ("Assetto Corsa tracks", "A track's folder, .zip, .7z or .rar: converted to a stage for each layout"),
-    (
-        "Assetto Corsa cars",
-        "A car's folder, .zip, .7z or .rar: converted to a spec car (own physics from its data, its model and skin, its sound bank)",
-    ),
     ("Cars", "NGP car packs: the physics .zip with its model and sound-bank .7z, added together"),
+    (
+        "Car sounds",
+        "An FMOD bank (.bank with its .strings.bank), as a folder or archive: for the car it names or you pick",
+    ),
     ("Skins", "A folder or archive with a textures folder of .dds files"),
     ("Co-drivers, pace notes", "Voice packs and pace-note packs, as a folder or archive"),
     ("NGP, the game disc", "NGP's package (.7z or folder); the retail disc as an .iso or a folder"),
@@ -70,7 +72,7 @@ pub const REFUSED: &str = "Can't be added: other installers (.msi, or an .exe th
 /// A source's name without its archive end.
 pub fn stem(name: &str) -> &str {
     let lower = name.to_ascii_lowercase();
-    [".zip", ".7z"].iter().find(|e| lower.ends_with(*e)).map_or(name, |e| &name[..name.len() - e.len()])
+    [".zip", ".7z", ".rar"].iter().find(|e| lower.ends_with(*e)).map_or(name, |e| &name[..name.len() - e.len()])
 }
 
 /// What each kind finds in `src`, by the kind's place in [`KINDS`].
@@ -100,6 +102,8 @@ pub enum Goto {
     Cars,
     /// Library > Cars on the car with this key, wearing the skin named.
     Skin { car: String, skin: String },
+    /// The dialog that asks which car this sound is for.
+    Sound(crate::car_sounds::SoundFile),
     /// Library > Co-drivers.
     Codrivers,
     /// Settings > General.
@@ -113,6 +117,7 @@ impl Goto {
     pub fn page(&self) -> Option<(Page, &'static str)> {
         match self {
             Goto::Cars | Goto::Skin { .. } => Some((Page::Cars, "Open Cars")),
+            Goto::Sound(_) => Some((Page::Import, "Choose car…")),
             Goto::Codrivers => Some((Page::Codrivers, "Open Co-drivers")),
             Goto::Settings => Some((Page::Settings, "Open Settings")),
             Goto::Disc(_) => Some((Page::Settings, "Open Sources")),
@@ -130,6 +135,8 @@ pub enum Refresh {
     Cars,
     Codriver,
     Ngp,
+    /// `official/`: the form is loaded again.
+    Packs,
 }
 
 /// What happened to one item (or one thing in it).
@@ -364,7 +371,7 @@ mod tests {
         let done = run_all(&dir.join("home"), &[model]);
         assert_eq!(
             lines(&done),
-            ["no Couldn't add Ford Fiesta - Model.7z: this is a car model/sound; add it together with its NGP Physics zip"]
+            ["no Couldn't add Ford Fiesta - Model.7z: this is a car model; add it together with its NGP Physics zip"]
         );
         fs::remove_dir_all(&dir).unwrap();
     }

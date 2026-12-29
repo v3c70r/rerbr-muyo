@@ -34,9 +34,10 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
 use rbr_formats::data::Data;
-use rbr_formats::{col, ini, mat, stage_files};
+use rbr_formats::{col, mat, stage_files};
 use rbr_recording::clock::StepClock;
-use rbr_recording::particles::{self as records, CarDamage, Event, TyreParticles};
+use rbr_recording::live::{Records, SCN1};
+use rbr_recording::particles::{CarDamage, Event, Events, TyreParticles, TyrePayloads};
 
 use crate::dirt::{self, Spray, Thrown};
 use crate::live::Live;
@@ -104,13 +105,18 @@ pub struct Precipitation {
 }
 
 impl Precipitation {
-    /// How hard the rain reads on the glass and in the air (ours): light rain falls as drizzle, sparser and
-    /// fainter than linear (the square of the amount), heavy rain as it is. Snow is unchanged.
+    /// Light rain puts a quarter as much water in the air and on the glass as the
+    /// usual squared rate. The wiper switch still reads the raw intensity.
     pub fn shower(self) -> f32 {
         if self.snow {
             self.intensity
         } else {
-            self.intensity * self.intensity
+            let rate = self.intensity * self.intensity;
+            if self.intensity <= crate::atmosphere::Rain::Light.intensity() {
+                rate * 0.25
+            } else {
+                rate
+            }
         }
     }
 
@@ -137,6 +143,18 @@ impl Precipitation {
 
 /// One step's tyre payloads and particle events (`rbr_recording::particles`).
 pub type Step = (Vec<TyreParticles>, Vec<Event>);
+
+/// A wheel that fell on the ground (a recovery's car, ours): the playback frame, the wheel and the point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fall {
+    pub frame: usize,
+    pub wheel: usize,
+    pub at: Vec3,
+}
+
+/// A fallen wheel throws its spray for this many frames, as with this mass flow (a spinning tyre's, [`SLIP_MASS`]).
+const FALL_FRAMES: usize = 14;
+const FALL_MASS: f32 = 60.0;
 
 /// A stage's particles for a car.
 pub struct Particles {
@@ -168,6 +186,8 @@ pub struct Particles {
     /// The pools whose life the helicopter's `Activate` cut, and its dust to throw: frame, pool, point, velocity.
     rescue_pools: std::collections::HashSet<usize>,
     smoke: VecDeque<(usize, usize, Vec3, Vec3)>,
+    /// The last wheels that fell ([`Particles::fall`]).
+    falls: Vec<Fall>,
     /// The stage's track emitters (`.dls` table 4).
     track: TrackEmitters,
     /// The wheel spray's dust colour, which also tints the car's dirt ([`Drawn::load`] measures it).
@@ -220,7 +240,7 @@ impl Particles {
             .unwrap_or_default();
         let car_effects = CarEffects::new(&mut sim);
         let damping = Damping::new(&sim);
-        let wheel_spray = WheelSpray::new(&mut sim, wheel_spray::NEUTRAL_DUST, false, false);
+        let wheel_spray = WheelSpray::new(&mut sim, wheel_spray::NEUTRAL_DUST, None, false);
         eprintln!(
             "particles: {} emitters ({} slots), {:?}, ground {}",
             sim.pools.len(),
@@ -247,6 +267,7 @@ impl Particles {
             eye: Vec3::ZERO,
             rescue_pools: Default::default(),
             smoke: VecDeque::new(),
+            falls: Vec::new(),
             track,
             dust: wheel_spray::NEUTRAL_DUST,
             wheel_spray,
@@ -287,10 +308,10 @@ impl Particles {
         self.last = None;
     }
 
-    /// Rebuilds the wheel spray in the measured dust ([`Particles::dust`]); `puddles` when the renderer draws them,
-    /// `film` its wet tarmac. Nothing was emitted yet.
-    pub fn use_wheel_spray(&mut self, puddles: bool, film: bool) {
-        self.wheel_spray = WheelSpray::new(&mut self.sim, self.dust, puddles, film);
+    /// Rebuilds the wheel spray in the measured dust ([`Particles::dust`]); `map` the water map whose puddles the
+    /// renderer draws, `film` its wet tarmac. Nothing was emitted yet.
+    pub fn use_wheel_spray(&mut self, map: Option<std::sync::Arc<rerbr_water::Field>>, film: bool) {
+        self.wheel_spray = WheelSpray::new(&mut self.sim, self.dust, map, film);
     }
 
     /// Queues the live process's tyre payloads and events, one step per frame it sent
@@ -347,7 +368,11 @@ impl Particles {
             let previous = i.checked_sub(1).map(|p| &samples[p]);
             self.throw_smoke(i);
             let dt = STEP * playback.periods(i) as f32;
-            let model = playback.model_to_physics(&samples[i]);
+            // A recovery's car is not where the physics' is, whose wheels and knocks throw nothing up then.
+            let (step, model) = match playback.staged() {
+                Some(car) => (Some((self.fallen(i), Vec::new())), playback.model_to_physics(&car)),
+                None => (step, playback.model_to_physics(&samples[i].car)),
+            };
             let spray = self.frame(&samples[i], previous, step, rims, model, eye_now, dt);
             self.spray.record(i, samples[i].step, spray);
         }
@@ -437,6 +462,31 @@ impl Particles {
             look.colors[1][3] = smoke.mid_alpha;
         }
         self.smoke.extend(particles.into_iter().map(|(frame, at, velocity)| (frame, pool, at, velocity)));
+    }
+
+    /// Takes the `falls` of a recovery's car, whose dust [`Particles::follow`] throws.
+    pub fn fall(&mut self, falls: Vec<Fall>) {
+        if !falls.is_empty() {
+            self.falls = falls;
+        }
+    }
+
+    /// The payloads of the wheels that fell just before playback frame `frame`.
+    fn fallen(&self, frame: usize) -> Vec<TyreParticles> {
+        let now = self.falls.iter().filter(|fall| (fall.frame..fall.frame + FALL_FRAMES).contains(&frame));
+        now.map(|fall| {
+            let surface = self.ground.as_ref().and_then(|g| g.below((fall.at + Vec3::Z * 0.3).to_array()));
+            let surface = surface.map_or(0, |hit| hit.surface);
+            TyreParticles {
+                wheel: fall.wheel as u32,
+                edges: [-1.0, 1.0].map(|way| (fall.at + Vec3::X * TYRE_HALF_WIDTH * way).to_array()),
+                mass: FALL_MASS,
+                surfaces: [surface, surface],
+                contact: true,
+                ..TyreParticles::default()
+            }
+        })
+        .collect()
     }
 
     /// The helicopter's dust of playback frame `frame` (the older is dropped).
@@ -540,6 +590,8 @@ impl Particles {
 pub struct Drawn {
     pub particles: Particles,
     pub sprites: gpu::Sprites,
+    /// The same surface lookup as the stage markings, including the dry fallback for missing weather entries.
+    pub snow_ground: Option<Arc<Ground>>,
 }
 
 impl Drawn {
@@ -552,15 +604,22 @@ impl Drawn {
         // The dust by the kind of surface, which a weather without its own `.mat` entry takes from the dry one.
         let maps = data.install().join("Maps");
         let ground = crate::stage::marking(particles.ground.as_ref(), &maps, &stage.name, stage.selection);
-        if let Some(ground) = ground {
-            particles.dust = wheel_spray::dust::of_stage(stage, &ground);
+        if let Some(ground) = &ground {
+            particles.dust = wheel_spray::dust::of_stage(stage, ground);
         }
-        particles.use_wheel_spray(puddles, puddles && matches!(stage.selection.weather, crate::stage::Weather::Wet));
+        // Assume loose powder on snow stages unless rain has wetted it. The paths check the actual surface.
+        let snow_ground = ground.filter(|_| {
+            (stage.snow_ground || crate::skylight::snowy(&stage.atmosphere))
+                && particles.precipitation().is_none_or(|p| p.snow || p.intensity == 0.0)
+        });
+        let map = stage.water.clone().filter(|_| puddles);
+        particles.use_wheel_spray(map, puddles && matches!(stage.selection.weather, crate::stage::Weather::Wet));
+        particles.wheel_spray.rivers = wheel_spray::rivers::surface(&stage.meshes);
         let mut sprites = gpu::Sprites::default();
         for (id, rgba) in wheel_spray::sprites::all() {
             sprites.insert(id, rgba);
         }
-        Drawn { particles, sprites }
+        Drawn { particles, sprites, snow_ground }
     }
 
     /// Follows the drive to its current frame (with the live process's tyre payloads) and gives `renderer` the work
@@ -578,6 +637,7 @@ impl Drawn {
         let started = std::time::Instant::now();
         let from = self.particles.last.map_or(0, |(last, _)| last);
         self.particles.follow(playback, crate::camera::eye(view_projection));
+        renderer.set_throws(&self.particles.wheel_spray);
         renderer.set_tyre_marks(&self.particles.tyre_marks.quads());
         let followed = started.elapsed();
         let work = self.particles.sim.take(|id| self.sprites.layer(id));
@@ -639,20 +699,13 @@ fn load_events(path: &Path) -> Result<HashMap<u32, Step>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut out = HashMap::new();
     let mut at = 0;
-    let word = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let word = |at: usize| rbr_formats::le::u32_at(&bytes, at);
     while let (Some(step), Some(length)) = (word(at), word(at + 4)) {
         let body = bytes.get(at + 8..at + 8 + length as usize).ok_or("a truncated step")?;
-        let records = rbr_recording::live::read_records(&mut [body, &rbr_recording::live::SCN1].concat().as_slice())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut step_data: Step = (Vec::new(), Vec::new());
-        for (tag, payload) in records {
-            match tag {
-                records::PTC1 => step_data.0 = records::read_body(&payload).map_err(|e| e.to_string())?,
-                records::PEV1 => step_data.1 = records::read_events(&payload).map_err(|e| e.to_string())?,
-                _ => {}
-            }
-        }
-        out.insert(step, step_data);
+        let records =
+            Records::read(&mut &[body, &SCN1].concat()[..]).map_err(|e| format!("{}: {e}", path.display()))?;
+        let tyres = records.get::<TyrePayloads>()?.unwrap_or_default().tyres();
+        out.insert(step, (tyres, records.get::<Events>()?.unwrap_or_default().known()));
         at += 8 + length as usize;
     }
     Ok(out)
@@ -666,10 +719,7 @@ fn car_point(data: &Data, car: &str, name: &str) -> Option<Vec3> {
         if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ini")) {
             return None;
         }
-        let sections = ini::parse(&String::from_utf8_lossy(&std::fs::read(&path).ok()?)).ok()?;
-        let pos = sections.iter().find(|s| s.name.eq_ignore_ascii_case(name))?.get("Pos")?;
-        let v: Vec<f32> = pos.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-        (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
+        rbr_formats::cars::point(&String::from_utf8_lossy(&std::fs::read(&path).ok()?), name).map(Vec3::from)
     })
 }
 
@@ -677,6 +727,13 @@ fn car_point(data: &Data, car: &str, name: &str) -> Option<Vec3> {
 mod tests {
     use super::*;
     use crate::stage::Weather;
+
+    #[test]
+    fn drizzle_is_sparse_without_changing_snow_or_heavier_rain() {
+        let shower = |intensity| Precipitation { snow: false, intensity }.shower();
+        assert_eq!([0.0, 0.5, 0.75, 1.0].map(shower), [0.0, 0.0625, 0.5625, 1.0]);
+        assert_eq!(Precipitation { snow: true, intensity: 0.5 }.shower(), 0.5);
+    }
 
     #[test]
     fn precipitation_by_preset() {

@@ -8,14 +8,14 @@
 
 use std::collections::HashMap;
 
-use glam::{Mat3, Quat, Vec3, Vec4};
+use glam::{DQuat, Mat3, Vec3};
 use rerbr_car_contract::WorldQuery;
 
 use crate::find::{faces, ground_contact, ground_frictions, Contact, Source, SHALLOW};
 use crate::manifold::manifold;
 use crate::scenery::{cell, Hull, Placement, Scenery};
-use crate::solve::{solve_pairs, Body, Pair, Push};
-use crate::MARGIN;
+use crate::solve::{solve_pairs, Body, Pair, Push, Solved};
+use crate::{matrix, rotation, MARGIN};
 
 /// Gravity, m/s² (standard).
 const GRAVITY: f32 = 9.80665;
@@ -56,9 +56,9 @@ struct Prop {
     inv_mass: f32,
     inv_inertia: Vec3,
     sleep: [f32; 3],
-    boot: (Vec3, Quat),
+    boot: (Vec3, DQuat),
     position: Vec3,
-    orientation: Quat,
+    orientation: DQuat,
     v: Vec3,
     w: Vec3,
     /// Its hull in the world now, and its vertices at the last step (for the crossings).
@@ -97,6 +97,26 @@ pub struct Props {
     ground: Vec<[[f32; 3]; 3]>,
 }
 
+/// What a step's solve made of the car's contacts.
+#[derive(Clone, Debug, Default)]
+pub struct CarSolve {
+    /// The contact's index, its point (world) and the impulse the car takes there, N s.
+    pub impulses: Vec<(usize, Vec3, Vec3)>,
+    /// The impulses a body that does not give would take (the contact's index and its impulse, N s).
+    pub rigid: Vec<(usize, Vec3)>,
+    /// Each contact's: the speed it was met at where the body gives to it still, m/s.
+    pub giving: Vec<Option<f32>>,
+    /// The push that works the depth off.
+    pub push: Push,
+}
+
+impl CarSolve {
+    /// The impulses with their contacts alone.
+    pub fn rows(&self) -> Vec<(usize, Vec3)> {
+        self.impulses.iter().map(|&(k, _, j)| (k, j)).collect()
+    }
+}
+
 impl Props {
     /// `objects` asleep at their poses (one whose points span no volume or plane is left out).
     pub fn of<'a>(objects: impl IntoIterator<Item = PropObject<'a>>) -> Props {
@@ -126,8 +146,8 @@ impl Props {
                 let s = size * size;
                 Vec3::new(s.y + s.z, s.x + s.z, s.x + s.y).map(|i| 12.0 / (m * i.max(1e-4)))
             };
-            let at = (Vec3::from_array(p.position), Quat::from_array(p.orientation).normalize());
-            let hull = local.moved(at.1, at.0);
+            let at = (Vec3::from_array(p.position), rotation(p.orientation));
+            let hull = local.moved(&matrix(at.1), at.0);
             let k = props.props.len() as u32;
             props.props.push(Prop {
                 handle: o.handle,
@@ -170,7 +190,7 @@ impl Props {
         for k in 0..self.props.len() {
             let p = &mut self.props[k];
             (p.position, p.orientation) = p.boot;
-            p.hull = self.shapes[p.shape].moved(p.orientation, p.position);
+            p.hull = self.shapes[p.shape].moved(&matrix(p.orientation), p.position);
             p.prev = p.hull.vertices.clone();
             (p.v, p.w, p.timer) = (Vec3::ZERO, Vec3::ZERO, 0.0);
             (p.awake, p.lost, p.moved) = (false, false, false);
@@ -195,7 +215,7 @@ impl Props {
             }
             let p = &mut self.props[k as usize];
             (p.position, p.orientation) = p.boot;
-            p.hull = self.shapes[p.shape].moved(p.orientation, p.position);
+            p.hull = self.shapes[p.shape].moved(&matrix(p.orientation), p.position);
             p.prev = p.hull.vertices.clone();
             (p.v, p.w, p.timer) = (Vec3::ZERO, Vec3::ZERO, 0.0);
             (p.awake, p.lost, p.moved) = (false, false, false);
@@ -209,7 +229,7 @@ impl Props {
         self.props.iter().filter(|p| p.moved).map(|p| PropPose {
             handle: p.handle,
             position: p.position.to_array(),
-            orientation: p.orientation.to_array(),
+            orientation: p.orientation.to_array().map(|x| x as f32),
         })
     }
 
@@ -218,6 +238,12 @@ impl Props {
         let mut ids = self.near_ids(low, high);
         ids.retain(|&k| !self.props[k as usize].lost);
         ids.into_iter().map(|k| (k, &self.props[k as usize].hull)).collect()
+    }
+
+    /// Prop `k`'s hull in the world and its inverse mass ([`Source::Prop`]).
+    pub fn hull(&self, k: u32) -> (&Hull, f32) {
+        let p = &self.props[k as usize];
+        (&p.hull, p.inv_mass)
     }
 
     fn near_ids(&self, low: Vec3, high: Vec3) -> Vec<u32> {
@@ -273,7 +299,7 @@ impl Props {
 
     fn body(&self, k: usize) -> Body {
         let p = &self.props[k];
-        let r = Mat3::from_quat(p.orientation);
+        let r = matrix(p.orientation);
         Body {
             v: p.v,
             w: p.w,
@@ -286,7 +312,8 @@ impl Props {
     /// One step after the car's: the props the car's `car_contacts` touch wake; every awake prop takes gravity and
     /// its contacts with the ground (`world`'s faces), the `scenery` and the other props (waking those it touches);
     /// all of them and the car's contacts are solved together; the awake props move and may fall asleep. The car
-    /// (`car`, none: no car) is left with its velocities after the solve; the impulses on it (point, impulse; world)
+    /// (`car`, none: no car) is left with its velocities after the solve; the impulses on it (its contact's
+    /// index, point, impulse; world)
     /// and its [`Push`] (the depth worked off on its pose, not in its velocity) are returned for the car to take. The
     /// props take theirs here.
     pub fn step(
@@ -295,7 +322,7 @@ impl Props {
         car: Option<(&mut Body, &[Contact])>,
         world: &dyn WorldQuery,
         scenery: &Scenery,
-    ) -> (Vec<(Vec3, Vec3)>, Push) {
+    ) -> CarSolve {
         let (car, car_contacts) = match car {
             Some((body, contacts)) => (Some(body), contacts),
             None => (None, &[][..]),
@@ -351,7 +378,8 @@ impl Props {
             pairs.push(Pair { a: 0, b, c });
         }
         // The car's rows last: with no prop awake, the car's solve is the one it had alone.
-        let (impulses, push) = solve_pairs(&mut bodies, &pairs);
+        let start = bodies.clone();
+        let Solved { impulses, giving, push } = solve_pairs(&mut bodies, &pairs, false);
         let mut car_out = Vec::new();
         let mut car_impulse = Vec3::ZERO;
         for (row, at, j) in impulses {
@@ -359,7 +387,7 @@ impl Props {
                 if pairs[row].b.is_some() {
                     car_impulse += j;
                 }
-                car_out.push((at, j));
+                car_out.push((row - first_prop_pair, at, j));
             }
         }
         if let Some(car) = car {
@@ -371,7 +399,15 @@ impl Props {
             car_impulse: car_impulse.length(),
         };
         self.integrate(dt, &bodies, &push, &pairs);
-        (car_out, push[0])
+        let giving = giving[first_prop_pair..].to_vec();
+        // The hit as a rigid body takes it, for what wears and sounds: the same where the body does not give.
+        let rigid = if giving.iter().any(Option::is_some) {
+            let whole = solve_pairs(&mut start.clone(), &pairs, true).impulses;
+            whole.into_iter().filter(|r| r.0 >= first_prop_pair).map(|(k, _, j)| (k - first_prop_pair, j)).collect()
+        } else {
+            car_out.iter().map(|&(k, _, j)| (k, j)).collect()
+        };
+        CarSolve { impulses: car_out, rigid, giving, push: push[0] }
     }
 
     /// The contacts of the awake prop `k`: its vertices against the ground faces and the fixed hulls, and both ways
@@ -424,10 +460,10 @@ impl Props {
             // The push moves the pose for this step only; the velocities carry none of it.
             let push = push[p.slot];
             p.position += (p.v + push.v) * dt;
-            let spin = Quat::from_vec4(((p.w + push.w) * (0.5 * dt)).extend(0.0)) * p.orientation;
-            p.orientation = Quat::from_vec4(Vec4::from(p.orientation) + Vec4::from(spin)).normalize();
+            let spin = DQuat::from_vec4(((p.w + push.w) * (0.5 * dt)).as_dvec3().extend(0.0)) * p.orientation;
+            p.orientation = (p.orientation + spin).normalize();
             p.prev = std::mem::take(&mut p.hull.vertices);
-            p.hull = self.shapes[p.shape].moved(p.orientation, p.position);
+            p.hull = self.shapes[p.shape].moved(&matrix(p.orientation), p.position);
             p.moved = true;
             let [delay, linear, angular] = p.sleep;
             if p.v.length() >= linear || p.w.length() >= angular {
@@ -455,6 +491,8 @@ impl Props {
 mod tests {
     use super::*;
     use crate::BodyShape;
+    use glam::Quat;
+    use rerbr_car_contract::worlds::Flat;
     use rerbr_car_contract::{GroundHit, SurfaceRead};
 
     /// Flat tarmac at z = `0`, as faces and rays.
@@ -462,19 +500,11 @@ mod tests {
 
     impl WorldQuery for Plane {
         fn ground(&self, from: [f32; 3], dir: [f32; 3], len: f32) -> Option<GroundHit> {
-            let t = -from[2] / dir[2];
-            (dir[2] < 0.0 && (0.0..=len).contains(&t)).then(|| GroundHit {
-                point: (Vec3::from_array(from) + Vec3::from_array(dir) * t).to_array(),
-                normal: [0.0, 0.0, 1.0],
-                surface_tags: [2, 2],
-                surface_blend: 0.0,
-                wetness: 0.0,
-                soil_depth: 0.0,
-            })
+            Flat::TARMAC.ground(from, dir, len)
         }
 
         fn surface(&self, tag: u32) -> SurfaceRead {
-            SurfaceRead { class: tag, friction_static: 1.0, friction_kinetic: 1.0, wetness: 0.0 }
+            SurfaceRead::dry(tag, [1.0; 2])
         }
 
         fn ground_triangles(&self, _: [f32; 3], _: [f32; 3], out: &mut Vec<[[f32; 3]; 3]>) {
@@ -513,7 +543,7 @@ mod tests {
             .iter()
             .map(|p| {
                 let i = Vec3::ONE / p.inv_inertia;
-                let wl = p.orientation.inverse() * p.w;
+                let wl = matrix(p.orientation).transpose() * p.w;
                 0.5 * p.v.length_squared() / p.inv_mass
                     + 0.5 * (i * wl * wl).element_sum()
                     + GRAVITY * p.position.z / p.inv_mass
@@ -594,7 +624,7 @@ mod tests {
                 }
                 let [low, high] = [0, 1].map(|k| &props.props[k]);
                 let slid = (high.position - Vec3::new(3.0, 0.0, high.position.z)).length();
-                let tilt = (high.orientation * Vec3::Z).dot(Vec3::Z).clamp(-1.0, 1.0).acos().to_degrees();
+                let tilt = (matrix(high.orientation) * Vec3::Z).dot(Vec3::Z).clamp(-1.0, 1.0).acos().to_degrees();
                 let ok = props.awake.is_empty()
                     && slid < 0.01
                     && (high.position.z - 0.9).abs() < 0.03
@@ -646,7 +676,7 @@ mod tests {
             props.wake(k as u32);
             let p = &mut props.props[k];
             p.position = to;
-            p.hull = props.shapes[p.shape].moved(p.orientation, to);
+            p.hull = props.shapes[p.shape].moved(&matrix(p.orientation), to);
             p.moved = true;
         }
         assert_eq!(props.clear(Vec3::new(-3.0, -3.0, -1.0), Vec3::new(3.0, 3.0, 2.0)), 1, "only the moved one in it");
@@ -691,10 +721,10 @@ mod tests {
                     + 0.5 * props.props[0].v.length_squared() / props.props[0].inv_mass
             };
             let ke0 = ke(&car, &props);
-            let (impulses, _) = props.step(dt, Some((&mut car, &contacts)), &Plane, &Scenery::default());
+            let impulses = props.step(dt, Some((&mut car, &contacts)), &Plane, &Scenery::default()).impulses;
             if !contacts.is_empty() {
                 touched += 1;
-                let total: Vec3 = impulses.iter().map(|(_, j)| *j).sum();
+                let total: Vec3 = impulses.iter().map(|(_, _, j)| *j).sum();
                 assert!(((car.v * car_mass - before.0) - total).length() < 1e-2 * total.length().max(1.0));
                 // The prop's change: the opposite impulse and one step's gravity.
                 let prop = props.props[0].v / props.props[0].inv_mass;

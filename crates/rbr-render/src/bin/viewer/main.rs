@@ -4,7 +4,7 @@
 //! RBR_DATA=<install> viewer [STAGE] [--car <name>] [--screenshot <png>] [--weather W] [--wear W]
 //! RBR_DATA=<install> viewer --car <name> [--screenshot <png>]
 //! RBR_DATA=<install> viewer <stage> --car <name> --drive <recording> [--at <step>] [--screenshot <png>]
-//! RBR_DATA=<install> viewer <stage> --car <name> [--bindings <ini>] [--no-sound] [--volume V] [--rain R] [--no-codriver] [--codriver-mod DIR] [--no-hud] [--mph] [--fps] --live <command> [<argument>...]
+//! RBR_DATA=<install> viewer <stage> --car <name> [--bindings <ini>] [--no-sound] [--volumes O,C,E,G,R,K,S] [--rain R] [--no-codriver] [--codriver-mod DIR] [--no-hud] [--mph] [--fps] --live <command> [<argument>...]
 //! ```
 //!
 //! `--textures <dir>` replaces the stage and car textures a pack built by `texture-pack` holds (local upscaled
@@ -90,19 +90,21 @@
 //! first step; no clutch key, no direct gear (an H-shifter's reverse, neutral and gears 1 to 6) and no gamepad inputs. `--bindings <ini>` (before `--live`) reads other keys and gamepad
 //! inputs from the file's `[controls]` section (`rbr_input::bindings`; the launcher passes its
 //! `launcher-settings.ini`), and the wheel's force feedback from its `[ffb]` section (`rbr_input::ffb`; on unless
-//! `enabled = 0`, through the first SDL haptic device with a constant force). With `h-shifter = advanced` in that
-//! section the direct gears need the clutch or matched revs (`rbr_input::shifter`): `--car-gearbox
-//! synchro|dog|sequential` is the car's gearbox (synchro without it), a sequential one leaving it off and the direct
-//! gears unused, so the gear up and down actions shift (the launcher's per-car choice), and `--grind-sound WAV` the
-//! grind it plays (RBRControls' `Shifter_Error.wav`; silent without).
+//! `enabled = 0`, through the first SDL haptic device with a constant force). With `shifting = realistic` in
+//! the `[controls]` section the car is shifted as its gearbox is (`rbr_input::shifter`): `--car-gearbox
+//! synchro|dog|sequential` (synchro without it), an H-pattern by the direct gears, with the clutch or matched revs, a
+//! sequential one by the gear up and down actions. The grind is built in.
 //! With `--screenshot`, the first frame (the image's step) is drawn, or with `--at N` the frame N payloads later (no keys
 //! pressed). From the stage start (`rbr-standalone --live --boot`), the game's start orbit replaces the view until the
 //! go (`rbr_render::views::start_orbit`). The live drive plays the car's sound
-//! (`rbr_sound`, from the live process's SND1 records; `rbr-standalone` writes them) on the default audio output, with
+//! (`rbr_sound`, from the live process's answers) on the default audio output, with
 //! the in-car sound in the bonnet and cockpit views and the car's voices placed from the camera; `--no-sound` turns
 //! it off, `--no-roadside` keeps the engine's reflections at 1.02's fixed delays instead of the roadside's
-//! (`rbr_render::roadside`), `--volume V` (0 to 4, default 1) scales it, `--volumes E,C,F,T` (each 0 to 2, default 1) the engine,
-//! co-driver, effects and tyre groups (`rbr_sound::mixer::Volumes`), `--rain none|light|heavy` sets the rain (the season row's
+//! (`rbr_render::roadside`), `--volumes O,C,E,G,R,K,S` (default 1 each) sets the player's volumes: overall, the co-driver, the engine,
+//! the gears, the road, the knocks and the surroundings (`rbr_sound::volumes`; the pause menu's Sound page sets them while
+//! driving and writes them to the bindings file's `[launcher]` keys), `--spatial speakers|headphones` (speakers without;
+//! the Sound page's too) is what the player listens on, for the car's sounds each from its place on it (`rbr_sound::mixer::Listening`), `--intercom on` (off without) gives the co-driver the
+//! helmets' intercom, `--rain none|light|heavy` sets the rain (the season row's
 //! weather; the launcher passes it) and `--no-codriver` turns the pace notes off. `--codriver-mod DIR` (a Pacenote
 //! plugin folder, with `--codriver-voice`, `--codriver-style`, `--codriver-ranges` and `--pacenotes FILE`) calls them
 //! with that co-driver, else the built-in pack does (`rbr_sound::custom_codriver`), and the HUD shows its fired calls
@@ -114,11 +116,11 @@
 //! with the recorded controls equals the recording (`rbr-standalone`'s `a_paced_live_boot_with_the_recorded_controls`).
 //! In live mode Escape (or the pause binding, `[controls] pause`, the gamepad's Start by default) opens the pause menu
 //! (`rbr_render::hud::pause`, `rbr_gameplay::pause_menu`): the game's items for the mode (Resume, Call for help when
-//! the game offers it, Restart outside a championship, Retire, Exit To Main Menu outside a championship; Continue
-//! after a championship stage's end) and its confirm boxes, chosen with the arrows and Enter or the d-pad and South,
-//! Escape or East going back; and ours after Resume, Camera: a panel at the bottom over the paused view, whose rows
-//! (Up and Down) the arrows, A and D or the d-pad's Left and Right change, a held key or button repeating, each
-//! change shown and written to `--cameras` at once. While it is open the drive is paused: the stepping process's clock stops (its game,
+//! the game offers it, Restart outside a championship, Retire, Exit to launcher outside a championship; Continue
+//! after a championship stage's end) and its questions, chosen with the arrows and Enter, the d-pad and South or the
+//! mouse, Escape or East going back; and ours, a page each for the camera, the HUD, the sound and the force feedback,
+//! whose rows (Up and Down) Left and Right change, a held key or button repeating, each change shown and written to its
+//! file at once. While it is open the drive is paused: the stepping process's clock stops (its game,
 //! race clock and car stand still), the sound stops where it is and the wheel's force is 0; the drive goes on from
 //! there with no catch-up. Exit closes the window (the game's exit leaves no
 //! result); Retire ends the race retired. `--pause-menu MOVES` (with `--screenshot` and `--live`) draws the menu,
@@ -142,6 +144,8 @@
 //! `--no-dials` leaves its painted dials. The gauge mode key (End by default, `[controls] gauge mode`) turns the pages
 //! of its digital dash, and `--gauge-mode N` starts on page N. `--hide-wheel` leaves the steering wheel out of the
 //! cockpit (the interior parts the crew's steering turns, by the car's `i_steeringwheel`).
+//! `--light-pod auto|on|off` (default auto) is when the car wears its lamp pod and extra lamps: on a stage the lamps light
+//! (sun below 6 degrees), always or never. By day the headlight key lights them as at night.
 //!
 //! The tyre spray dirties the car's paint (`rbr_render::dirt`) and spatters mud on the windscreen; the wipers, inside
 //! and out, follow `--wipers off|intermittent|continuous|auto` (default auto: by the weather and the mud) and the wiper
@@ -173,7 +177,9 @@
 
 mod args;
 mod draw;
+mod edit;
 mod latency;
+mod line;
 mod loading;
 mod muyo;
 mod pacer;
@@ -181,13 +187,14 @@ mod perf;
 mod replay;
 mod scene;
 mod screenshot;
+mod serve;
 mod shown;
 mod triple;
 mod video;
 mod window;
 
 use rbr_formats::data::Data;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// Counts the allocations for `--frames`' per-frame line.
@@ -220,6 +227,22 @@ fn run() -> Result<(), String> {
         None => given,
     };
     let mut args = args::parse_args(given.into_iter())?;
+    if args.live.as_ref().is_some_and(|command| !rbr_recording::replay::has(command, "--laps"))
+        && args.stage.as_deref().is_some_and(rbr_btb::stage::free_roam)
+    {
+        use rbr_render::hud::Part;
+        args.codriver = false;
+        args.codriver_mod = None;
+        args.hud.stack = 0;
+        for part in [Part::Clock, Part::Progress, Part::Pace, Part::Splits] {
+            args.hud.parts.0[part as usize] = false;
+        }
+    }
+    // No overlay on what goes to no screen: with `MANGOHUD=1` set for every program, about one in 60 shots ended in
+    // `free(): invalid size`, the layer's own thread still running in its library's exit handlers.
+    if args.screenshot.is_some() || args.video.is_some() || args.headless {
+        std::env::set_var("DISABLE_MANGOHUD", "1");
+    }
     if let Some(dir) = &args.cache {
         rbr_render::foliage::use_cache(dir.clone());
     }
@@ -246,23 +269,20 @@ fn run() -> Result<(), String> {
         let pad = rbr_btb::pad::prepare(material, &data).map_err(|e| format!("pad: {e}"))?;
         args.stage = Some(pad.stage);
     }
-    let mut fmod_bank = None;
     if let Some(key) = &args.rsf_car {
         let root = std::env::var_os("RBR_RSF").map(PathBuf::from);
         let selected = rbr_formats::rsf::select(data, key, root.as_deref())?;
         eprintln!("viewer: {}", selected.describe());
         args.car.get_or_insert_with(|| selected.folder().to_owned());
-        fmod_bank = selected.audio_bank;
+        rbr_sound::default_bank::select_rsf(&mut args.pack_car, &selected);
         args.car_year = selected.car.year;
         args.pack_car.key.get_or_insert_with(|| format!("rsf-{}", selected.car.id));
-        args.pack_car.model = Some(rbr_formats::car_pack::file_under(&selected.root, &selected.model.entry.file_name));
         data = selected.data;
     } else if args.pack_car.pack.is_some() {
         let resolved = args.pack_car.resolve(data)?;
         let key = args.pack_car.key.as_deref().unwrap_or("pack car");
         eprintln!("viewer: {}", resolved.describe(key, None));
         args.car.get_or_insert_with(|| resolved.folder().to_owned());
-        fmod_bank = resolved.bank;
         data = resolved.data;
     } else if args.pack_car.spec.is_some() {
         // A spec car: no pack to open; its model loads as a pack car's would (`with_model`) and the stepping
@@ -271,7 +291,6 @@ fn run() -> Result<(), String> {
         let spec = args.pack_car.spec.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
         eprintln!("viewer: spec car {spec} (model {})", model.entry.file_name);
         args.car.get_or_insert_with(|| model.folder().to_owned());
-        fmod_bank = args.pack_car.bank.clone();
         data = with;
         // Its lamps, where the description states them; the stepping process reports a spec it cannot read.
         let lights = args.pack_car.spec.as_deref().and_then(|p| rbr_car_spec::car::Car::read(p).ok()?.lights);
@@ -280,67 +299,41 @@ fn run() -> Result<(), String> {
         // A retail car's skin (a pack car's went in with `resolve`).
         data = data.with_skin(car, dir.clone());
     }
-    // A pack car without an FMOD bank plays the generated default bank from its own data, install or not
-    // (`--default-bank` forces it on a bank car too, for A/B renders).
-    let mut default_fmod = None;
-    if fmod_bank.is_none() || args.default_bank {
-        // A pack car's params come from its pack, a spec car's from its core.
-        let params = match (&args.pack_car.pack, &args.pack_car.model, &args.pack_car.spec) {
-            (Some(pack), Some(model), _) => {
-                Some((model, rbr_sound::default_bank::EngineParams::for_pack_model(pack, model)))
-            }
-            (None, Some(model), Some(spec)) => {
-                Some((model, rbr_sound::default_bank::EngineParams::for_spec_file(spec)))
-            }
-            _ => None,
-        };
-        if let Some((model, params)) = params {
-            match params {
-                Ok(params) => match rbr_sound::fmod::FmodCar::new(&rbr_sound::default_bank::bank(&params)) {
-                    Ok(car) => {
-                        eprintln!("viewer: sound: default engine bank ({} {params:?})", model.display());
-                        default_fmod = Some(car);
-                    }
-                    Err(e) => eprintln!("viewer: sound: no default engine bank: {e}"),
-                },
-                Err(e) => eprintln!("viewer: sound: no default engine bank: {e}"),
-            }
-        }
+    if args.default_bank {
+        args.pack_car.bank = None;
     }
-    // The default bank plays instead of the car's own FMOD bank when forced.
-    let fmod_bank = if default_fmod.is_some() { None } else { fmod_bank };
     args.ffb.rotation = args.ffb.rotation_for(args.car_lock);
     if let Some(dir) = &args.perf_log {
         if let Err(e) = rbr_render::perf_log::start(dir) {
             eprintln!("viewer: performance log in {}: {e}", dir.display());
         }
     }
+    if args.headless {
+        return serve::run_headless(args, data);
+    }
+    let edit = edit::Editor::open(&args, &data)?;
     let result = match (&args.video, &args.screenshot) {
         // `--backend muyo`: the experimental GPU-driven backend draws the stage through its own Vulkan device
         // (`muyo/native`, loaded as `rerbr_muyo.dll`); the wgpu path below stays the default and shipping one.
         _ if args.backend == args::Backend::Muyo => muyo::run(&args, &data).map_err(|error| format!("muyo: {error}")),
         (Some(path), _) => {
             let mut scene = scene::load(&args, &data, &mut |_| {})?;
-            video::render(&mut scene, &args, &data, fmod_bank.as_deref(), default_fmod, path).map_err(|e| e.to_string())
+            video::render(&mut scene, &args, &data, path).map_err(|e| e.to_string())
         }
         (None, Some(path)) => {
             let mut scene = scene::load(&args, &data, &mut |_| {})?;
             screenshot::screenshot(&mut scene, &args, path).map_err(|e| e.to_string())
         }
-        (None, None) => window::run_window(args, data, fmod_bank, default_fmod),
+        (None, None) => window::run_window(args, data, edit),
     };
     rbr_render::perf_log::finish();
     result
 }
 
-/// The live drive's sound (`--no-sound` turns it off): the car's FMOD bank when the community car has one, and the
-/// `--grind-sound`; the rain or snow the scene's (`Scene::precipitation`). With `offline`'s sample rate no device
-/// plays it (`--video`).
+/// The live drive's sound with the scene's precipitation. Offline video renders use the same mix.
 fn start_sound(
     args: &args::Args,
     data: &Data,
-    fmod_bank: Option<&Path>,
-    default_bank: Option<rbr_sound::fmod::FmodCar>,
     precipitation: Option<rbr_render::particles::Precipitation>,
     offline: Option<u32>,
 ) -> Option<rbr_render::sound::Player> {
@@ -351,25 +344,20 @@ fn start_sound(
             let rain = if precipitation.is_some_and(|p| p.snow) { 0.0 } else { amount };
             let sky = rbr_render::sound::Sky { rain, precipitation: amount, ..Default::default() };
             let mut player =
-                rbr_render::sound::start(data, car, args.volume, sky, args.codriver, args.volumes, offline);
+                rbr_render::sound::start(data, car, &args.pack_car, sky, args.codriver, args.volumes, offline);
+            if let Some(player) = &mut player {
+                player.listen(args.spatial);
+                player.set_intercom(args.intercom);
+            }
             if let (Some(player), Some(choice), Some(stage), Some(live)) =
                 (&mut player, &args.codriver_mod, &args.stage, &args.live)
             {
                 // The distance the standalone's markers call at (the launcher's setting).
                 rbr_render::sound::use_codriver(player, data, stage, choice, args::callout_time(live));
             }
-            let volumes = args.pack_car.volumes.unwrap_or_default();
-            if let (Some(player), Some(mut car)) = (&mut player, default_bank) {
-                car.set_volumes(volumes);
-                player.use_fmod(car);
-            } else if let (Some(player), Some(path)) = (&mut player, fmod_bank) {
-                rbr_render::sound::use_fmod(player, path, volumes);
-            }
-            if let (Some(player), Some(path)) = (&mut player, &args.grind_sound) {
-                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| rbr_render::sound::Wave::decode(&b)) {
-                    Ok(wave) => player.set_grind(wave),
-                    Err(e) => eprintln!("viewer: {}: {e}", path.display()),
-                }
+            if let (Some(player), Some(spec)) = (&mut player, &args.pack_car.spec) {
+                player.set_synchro(rbr_sound::car::synchro(spec));
+                player.set_engine(rbr_sound::default_bank::EngineParams::for_spec_file(spec).ok());
             }
             player
         }

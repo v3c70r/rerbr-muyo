@@ -1,46 +1,14 @@
 use super::*;
 use crate::camera::FreeFly;
-use crate::stage::{Address, DrawState, FaceRole, Layer, Lod, Shade, Vertex};
-use bytemuck::Zeroable;
+use crate::stage::{testing, DrawState, FaceRole, Shade};
 
 /// The cockpit's eye in the tests' model space (the car looks along `-z`).
 const EYE: Vec3 = Vec3::new(0.3, 1.0, -0.8);
 
 /// One opaque draw of `triangles`, each vertex with `normal`, of the glass class when `glass`.
 fn mesh(triangles: &[[Vec3; 3]], normal: Vec3, glass: bool) -> Mesh {
-    let vertices: Vec<Vertex> = triangles
-        .iter()
-        .flatten()
-        .map(|&p| Vertex { position: p.into(), normal: normal.into(), ..Vertex::zeroed() })
-        .collect();
-    Mesh {
-        layer: Layer::Solid,
-        bounds: None,
-        cell: None,
-        indices: (0..vertices.len() as u32).collect(),
-        draws: vec![Draw {
-            indices: 0..vertices.len(),
-            state: DrawState {
-                textures: [None, None],
-                address: [Address::Wrap; 2],
-                second_texture: false,
-                alpha_ref: None,
-                mip_bias: false,
-                ground: false,
-                grass: None,
-                cull_back: false,
-                blend: false,
-                depth_test: true,
-                depth_write: true,
-                shade: glass.then(|| Shade { role: FaceRole::Glass, ..Shade::default() }),
-                specular: None,
-                surface: None,
-            },
-            lod: Lod::Always,
-        }],
-        vertices,
-        sun_cascades: true,
-    }
+    let shade = glass.then(|| Shade { role: FaceRole::Glass, ..Shade::default() });
+    testing::flat(triangles, normal, DrawState { shade, ..Default::default() })
 }
 
 /// The two triangles of the rectangle about `centre` spanning `u` and `v` (half sizes).
@@ -60,13 +28,14 @@ fn named(mirror: Option<Mirror>) -> MeshDamage {
 
 #[test]
 fn rates_parse_name_and_take_turns() {
+    let read = |text: &str| crate::options::named(&Rate::ALL, Rate::name, text);
     for rate in Rate::ALL {
-        assert_eq!(Rate::parse(&rate.name()), Some(rate));
+        assert_eq!(read(&rate.name()), Some(rate));
     }
-    assert_eq!(Rate::parse("4"), None);
-    assert!(Rate::parse("off").is_some_and(Rate::off));
+    assert_eq!(read("4"), None);
+    assert!(read("off").is_some_and(Rate::off));
     assert_eq!(Rate::default().every(), 3);
-    let every = |n: u32| Rate::parse(&n.to_string()).unwrap();
+    let every = |n: u32| read(&n.to_string()).unwrap();
     assert!((0..6).all(|frame| every(1).due(1, frame)));
     // Every 2nd frame: two mirrors in turn, one a frame.
     let two: Vec<[bool; 2]> = (0..4).map(|f| [0, 1].map(|k| every(2).due(k, f))).collect();
@@ -112,9 +81,14 @@ fn mirrors_are_set_for_the_driver() {
     // The door mirror shows what lies behind, a little outward (the flank at its inner edge) and below the horizon.
     let out = shown(door, EYE);
     assert!(out.z > 0.995 && (0.0..0.08).contains(&out.x) && (-0.03..0.0).contains(&out.y), "{out}");
-    // The centre one straight back, down through the rear window.
+    // The centre one straight back, down through the rear window, the horizon half way up its upper half; a tall glass
+    // no further down than [`CENTRE_DOWN`].
     let out = shown(centre, EYE);
-    assert!(out.x.abs() < 1e-5 && (out.y + CENTRE_DOWN.sin()).abs() < 1e-5 && out.z > 0.99, "{out}");
+    let half = (0.03 / centre.centre.distance(EYE)).atan();
+    assert!(out.x.abs() < 1e-5 && (out.y + (0.5 * half).sin()).abs() < 5e-4 && out.z > 0.99, "{out} {half}");
+    let mut tall = Glass { half: Vec2::new(0.1, 0.06), ..centre.clone() };
+    tall.aim(EYE);
+    assert!((shown(&tall, EYE).y + CENTRE_DOWN.sin()).abs() < 1e-5);
     // A seat moved sets them anew; the glass on the car's right looks out to the right.
     let mut right = Glass { centre: door.centre * Vec3::new(-1.0, 1.0, 1.0), ..door.clone() };
     right.aim(EYE + Vec3::new(0.1, 0.05, 0.1));

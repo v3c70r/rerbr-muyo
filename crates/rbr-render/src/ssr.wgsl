@@ -128,9 +128,7 @@ fn painted(v: VertexOut) -> Reflector {
     let alpha = textureSampleLevel(texture0, texture_sampler, v.uv0, 0.0).a;
     var clean = 1.0;
     if (mode.fresnel.w != 0.0) {
-        let mud = textureSampleLevel(specular_texture, texture_sampler, v.uv0, 0.0);
-        let mask = sqrt(mud.a);
-        clean = 1.0 - clamp(mask * frame.wetness.y, 0.0, 1.0) * (1.0 - frame.car_dirt.w);
+        clean = 1.0 - body_dirt(v, true) * (1.0 - frame.car_dirt.w);
     }
     let film = select(0.0, WET_FILM, frame.wind.z > 0.0);
     let roughness = COAT_ROUGHNESS * (1.0 - film * (1.0 - WET_ROUGHNESS));
@@ -160,7 +158,7 @@ fn cone_of(kind: f32) -> vec3<f32> {
     return select(wet, PAINT_CONE, kind == KIND_PAINT);
 }
 
-// The reflection at `r` and its weight, the mean of `SSR_RAYS` rays (the paint's one), `pixel` the traced target's
+// The reflection at `r` and its weight, the mean of up to `SSR_RAYS` rays, `pixel` the traced target's
 // pixel (its noise). Each is a sample of the GGX lobe of `alpha` (`SSR_ALPHA` of the surface's cone, `GLOSS`,
 // `ROUGHNESS` and `STRETCH`, or a puddle's or tarmac film's): at a grazing view the lobe stretches toward the eye by
 // itself.
@@ -195,8 +193,11 @@ fn reflect_ray(r: Reflector, pixel: vec2<f32>) -> vec4<f32> {
     // The paint's lobe is a few tenths of a degree (`PAINT_CONE`): one ray, the next of the sequence each frame under
     // the temporal anti-aliasing (`frame.enhance.w`, the dither's phase), which gathers them (bonnet at 3440x1440 4.3
     // to 1.6 ms; a still sample left a stipple, the mirrored ray alone a sharper, blotchy image).
-    let rays = select(SSR_RAYS, 1, paint);
-    let first = select(0.0, frame.enhance.w, paint);
+    // The ripple map already spreads the river's rays. Under TAA alternate the high preset's four
+    // samples in pairs so even a river filling the view needs only two marches per pixel.
+    let pairs = water && SSR_RAYS == 4 && frame.enhance.w > 0.0;
+    let rays = select(select(SSR_RAYS, 2, pairs), 1, paint);
+    let first = select(select(0.0, 2.0 * (frame.enhance.w % 2.0), pairs), frame.enhance.w, paint);
     var sum = vec4<f32>(0.0);
     var reached = vec2<f32>(0.0);
     for (var k = 0; k < rays; k++) {
@@ -218,7 +219,7 @@ fn reflect_ray(r: Reflector, pixel: vec2<f32>) -> vec4<f32> {
         // rays' trust), the frame here plus the hits less the cube takes the cube's share out and the hits' in. At most
         // what the frame holds is taken out (the fog, not known here, takes some of the cube's share).
         let under = textureSampleLevel(scene_colour, reflection_sampler, on_screen(r.world).xy, 0.0).rgb;
-        let cube = graded(coat_mirrored(mirrored, COAT_ROUGHNESS));
+        let cube = to_linear(coat_mirrored(mirrored, COAT_ROUGHNESS));
         let held = under / max(cube * sum.a, vec3<f32>(1e-6));
         let seen = min(min(held.r, min(held.g, held.b)), 1.0);
         return vec4<f32>(under + (reflection - cube) * seen, sum.a);
@@ -385,9 +386,8 @@ fn fs_resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> 
         if (own.a > 0.0 && theirs.a > 0.0) {
             // The brightness alone, within the texels' own range: a rebuilt hit on something they did not see (a dark
             // gap, a lamp) otherwise showed as a lone dark or coloured pixel.
-            let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
-            let was = dot(reflection, luma);
-            let now = clamp(was + dot(own.rgb - theirs.rgb, luma), max(dot(low, luma), was * DARKEST), dot(high, luma));
+            let was = luminance(reflection);
+            let now = clamp(was + luminance(own.rgb - theirs.rgb), max(luminance(low), was * DARKEST), luminance(high));
             reflection *= now / max(was, 1e-4);
         }
     }

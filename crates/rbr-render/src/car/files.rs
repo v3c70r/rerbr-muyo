@@ -37,11 +37,7 @@ impl<'a> Textures<'a> {
                 let bytes = dds::with_mips(&bytes).unwrap_or(bytes);
                 // And the block-compressed ones (the 131 Grp4's 4096x4096 livery).
                 let bytes = crate::upscale::with_block_mips(&bytes).unwrap_or(bytes);
-                if dds::parse(&bytes).is_ok() {
-                    Some(bytes)
-                } else {
-                    alpha_only(&bytes)
-                }
+                dds::parse(&bytes).is_ok().then_some(bytes)
             })
             .map(Image::Dds);
         let glow = image.as_ref().and_then(|_| glow_mask(self.data, dos_path));
@@ -57,6 +53,23 @@ impl<'a> Textures<'a> {
         let key = TextureRef { set: TextureSet::Car, index: self.keys.len() as u32 };
         self.keys.insert(name.to_owned(), key);
         self.loaded.insert(key, StageTexture { request: name.to_owned(), image: Some(Image::Dds(make())), glow: None });
+        key
+    }
+
+    /// Whether the texture at `key` has a glow mask.
+    pub(super) fn glows(&self, key: TextureRef) -> bool {
+        self.loaded.get(&key).is_some_and(|texture| texture.glow.is_some())
+    }
+
+    /// The texture at `key` lit from behind all over (once per texture): a copy whose glow mask is white.
+    pub(super) fn backlit(&mut self, key: TextureRef) -> TextureRef {
+        let Some(texture) = self.loaded.get(&key) else { return key };
+        let name = format!("{} (lit)", texture.request);
+        let mask = dds::rgba8_file(4, 4, &[255, 255, 255, 0].repeat(16));
+        let lit = StageTexture { request: name.clone(), glow: Some(mask), ..texture.clone() };
+        let next = TextureRef { set: TextureSet::Car, index: self.keys.len() as u32 };
+        let key = *self.keys.entry(name).or_insert(next);
+        self.loaded.entry(key).or_insert(lit);
         key
     }
 
@@ -108,29 +121,6 @@ fn glow_mask(data: &Data, dos_path: &str) -> Option<Vec<u8>> {
     dds::parse(&bytes).is_ok().then_some(bytes)
 }
 
-/// An uncompressed alpha-only `.dds` (`DDPF_ALPHA`, 8 bits: ACCENT's and IMPREZA03's `Dirt` and `TireDirt` maps) as
-/// a white `DXT3` with that alpha in 4 bits (the renderer reads the block formats only). A map that is not square
-/// (the `TireDirt` maps are 512x256) is stretched to its larger side.
-fn alpha_only(bytes: &[u8]) -> Option<Vec<u8>> {
-    let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
-    let (height, width, flags, bits) = (word(12)? as usize, word(16)? as usize, word(80)?, word(88)?);
-    let size = width.max(height);
-    if bytes.get(..4)? != b"DDS "
-        || flags != 2
-        || bits != 8
-        || !width.is_power_of_two()
-        || !height.is_power_of_two()
-        || width.min(height) < 4
-    {
-        return None;
-    }
-    let texels = bytes.get(128..128 + width * height)?;
-    let alpha = (0..size * size)
-        .map(|i| f32::from(texels[i / size * height / size * width + i % size * width / size]) / 255.0)
-        .collect();
-    Some(crate::crack_decal::white_dxt3(size, alpha, false))
-}
-
 /// The folder of a model path such as `Cars\xsara\xsara.sgc` (`xsara`).
 pub(super) fn folder(dos_path: &str) -> Option<&str> {
     dos_path.split(['\\', '/']).filter(|c| !c.is_empty()).nth(1)
@@ -145,7 +135,5 @@ pub(super) fn read_bytes(path: &Path) -> Result<Vec<u8>, Error> {
 }
 
 pub(super) fn read_ini(data: &Data, dos_path: &str) -> Result<Vec<Section>, Error> {
-    let path = resolve(data, dos_path)?;
-    let text = String::from_utf8_lossy(&read_bytes(&path)?).into_owned();
-    ini::parse(&text).map_err(|e| Error::Ini { path, line: e.line, message: e.message })
+    Ok(ini::sections(&String::from_utf8_lossy(&read_bytes(&resolve(data, dos_path)?)?)))
 }

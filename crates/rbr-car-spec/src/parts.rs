@@ -1,12 +1,57 @@
-//! The suspension geometry, the differentials and the setup parameters of a version 2 car (`notes/car-model.md`).
+//! The suspension geometry, the differentials and the setup parameters of a car (`notes/car-model.md`).
 //!
-//! Positions and directions are in the frame of [`crate::car::Car::cg`] (ISO 8855 axes, the source's origin: see [`Reference`]), metres and
-//! radians. What a source holds as a plain number is a field here; what it holds as a fit or an encoding is a derived
+//! Positions and directions are in the frame of [`crate::car`] (ISO 8855 axes, the source's origin: see [`Reference`]),
+//! metres and radians. What a source holds as a plain number is a field here; what it holds as a fit or an encoding is a derived
 //! view (`Source::Derived` in the car's provenance) that models can read: [`InitPose`], [`Diff::kind`].
 use crate::car::Curve;
-use crate::{Hardpoints, Point};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// A point `[x, y, z]`, m.
+pub type Point = [f64; 3];
+
+/// The two fixed points of a track rod (the steering arm).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackRod {
+    /// The end on the body (the rack), m.
+    pub inner: Point,
+    /// The end on the hub, m.
+    pub outer: Point,
+}
+
+/// An upper wishbone.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpperArm {
+    /// Body pivots: `[front, rear]`, m.
+    pub pivots: [Point; 2],
+    /// The ball joint on the hub, m.
+    pub ball_joint: Point,
+}
+
+/// A strut: the damper and spring unit fixed to the hub.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Strut {
+    /// The top mount on the body, m.
+    pub top: Point,
+    /// The bottom end on the hub, m.
+    pub bottom: Point,
+}
+
+/// An axle's hardpoints at rest (static ride height, wheels straight), for the left wheel (`y > 0`; the right is the
+/// mirror). Their origin is on the ground under the rear axle, on the centre plane:
+/// [`AxleGeometry::hardpoints_origin`] places it in the car's frame.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Hardpoints {
+    /// The lower arm's body pivots: `[front, rear]`, m.
+    pub lower_pivots: [Point; 2],
+    /// The lower arm's ball joint on the hub, m.
+    pub lower_ball_joint: Point,
+    /// The upper wishbone of a double-wishbone axle.
+    pub upper: Option<UpperArm>,
+    /// The strut of a strut axle.
+    pub strut: Option<Strut>,
+    pub track_rod: TrackRod,
+}
 
 /// How a wheel is located.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,12 +61,21 @@ pub enum SuspensionKind {
     Strut,
     /// Two arms per wheel.
     DoubleWishbone,
-    /// A rigid axle across both wheels.
+    /// A rigid axle across both wheels, held by its links (`AxleGeometry::axle_links`) and sprung at two seats on it
+    /// (`AxleGeometry::spring_base`). The final drive is in it, where the axle is driven.
     LiveAxle,
     /// Trailing arms joined by a torsion beam (a twist-beam axle): each arm turns about its pivot axis
     /// (`Suspension::lower_arm_pivot` and `lower_arm_axis`), the beam between them twists in roll
     /// (`AxleGeometry::beam_torsional_stiffness`, `beam_shear_centre`).
     TwistBeam,
+    /// A swing axle: each wheel is fixed square to its own half axle, which turns about the line through its joint at the
+    /// final drive and the radius arm's mount on the body (`Suspension::lower_arm_pivot` and `lower_arm_axis`). The camber
+    /// is the half axle's lean, so the ride height sets it (`at_init`), not `Axle::static_camber_deg`.
+    SwingAxle,
+    /// A semi-trailing arm: each wheel is fixed to one arm, which turns about the line through its two bushes on the body
+    /// (`Suspension::lower_arm_pivot` and `lower_arm_axis`), askew to the car. The hub sits on it at `Axle::static_camber_deg`
+    /// and `static_toe_deg`; both change with travel as the line's direction has it.
+    SemiTrailingArm,
     /// Anything else (multi-link, a source's own rigid-body linkage).
     Other,
 }
@@ -39,6 +93,10 @@ pub struct AxleGeometry {
     pub track: Option<f64>,
     /// The left wheel's hardpoints at rest (`None` for a kind whose linkage is not recorded).
     pub hardpoints: Option<Hardpoints>,
+    /// Where the hardpoints' origin (on the ground under the rear axle, the car at rest) is in the car's frame, the one
+    /// [`Suspension`]'s points are in: a hardpoint plus this is the car's (mirrored in `y` for the right wheel).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardpoints_origin: Option<Point>,
     /// A twist-beam axle: the beam's torsional stiffness (the torque per radian of the two arms' angle difference),
     /// N m/rad. The beam alone, a separate bar's rate is `axles[].anti_roll_bar`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,9 +106,19 @@ pub struct AxleGeometry {
     /// the roll steer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub beam_shear_centre: Option<Point>,
-    /// The steering axis at rest, wheels straight (`derive::steering_axis` over the hardpoints; caster 2-6.5°, KPI
-    /// 9-15° on road and rally fronts, `notes/vehicle-dynamics-evidence.md`, front axle geometry row). Caster, rad,
-    /// positive with the axis's top behind its foot.
+    /// A live axle: every link that holds it, both sides', at rest, from the origin the hardpoints have
+    /// (`hardpoints_origin`; not mirrored). Four hold it: two lower and two angled upper ones, or three along the car
+    /// and a Panhard rod across it. More are taken as on soft bushes. A leaf spring is a rod from its front eye to its
+    /// seat, with one across the car for its stiffness sideways; a Watt's linkage a very long Panhard rod.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub axle_links: Vec<AxleLink>,
+    /// A live axle: the distance between its two springs' seats, m (the track where the springs stood at the wheels). The
+    /// springs, dampers and stops of `corners` work there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spring_base: Option<f64>,
+    /// The steering axis at rest, wheels straight: the line from the lower ball joint to the upper one, or to the strut's
+    /// top mount (caster 2-6.5°, KPI 9-15° on road and rally fronts, `notes/vehicle-dynamics-evidence.md`, front axle
+    /// geometry row). Caster, rad, positive with the axis's top behind its foot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caster: Option<f64>,
     /// Kingpin inclination, rad, positive with the axis's top inboard.
@@ -60,6 +128,22 @@ pub struct AxleGeometry {
     /// car, positive with the axis meeting the ground inboard of the patch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scrub_radius: Option<f64>,
+}
+
+impl AxleGeometry {
+    /// The double wishbone a model can build the axle from: its hardpoints, the upper arm among them, and their origin in
+    /// the car's frame. `None` for another kind, or one that does not state them all.
+    pub fn wishbone(&self) -> Option<(&Hardpoints, &UpperArm, Point)> {
+        let points = self.hardpoints.as_ref().filter(|_| self.kind == Some(SuspensionKind::DoubleWishbone))?;
+        Some((points, points.upper.as_ref()?, self.hardpoints_origin?))
+    }
+}
+
+/// One of a live axle's links: a rod between two joints, m.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AxleLink {
+    pub body: Point,
+    pub axle: Point,
 }
 
 /// One wheel's suspension geometry.
@@ -157,10 +241,15 @@ pub struct Diff {
     /// locking torque it can pass. Its own field, not the preload read differently by kind.
     #[serde(default)]
     pub scale_torque: Option<f64>,
-    /// Its lock under power, 0 to 1, as the setup has it.
+    /// Its lock under power, 0 to 1, as the setup has it. A torque-biasing diff's: the most its outputs' torques
+    /// can differ, as a share of their sum, `(bias ratio - 1) / (bias ratio + 1)`.
     pub lock_power: Option<f64>,
-    /// Its lock under braking (coast), 0 to 1, as the setup has it.
+    /// Its lock under braking (coast), 0 to 1, as [`Diff::lock_power`].
     pub lock_coast: Option<f64>,
+    /// A viscous coupling's torque at 100 rpm between the shafts it joins, N·m, as couplings are rated. A centre coupling's
+    /// shafts drive the axles' final drives. Absent: from `lock_power` and the engine's peak torque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viscous_torque: Option<f64>,
     /// For a mapped diff: its lock fraction (0 to 1) against the throttle pedal position (0 to 1), as the
     /// base setup has it (a surface's own map is a setup patch over it).
     #[serde(default)]

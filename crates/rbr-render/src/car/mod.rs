@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 pub mod cabin;
 mod files;
 pub mod finish;
+mod lamp_parts;
 mod meshes;
 mod parts;
 mod shading;
@@ -49,18 +50,18 @@ pub mod tyre;
 mod wheels;
 
 use files::{folder, read_bytes, read_ini, resolve, Textures};
+pub use lamp_parts::{LampParts, LightPod};
 use meshes::{build_meshes, crack_overlays, in_draw_order};
 pub(crate) use parts::wheel_of;
 use parts::{brake_disc_of, detach_part, ghost_part_for, hinge_side, interior_part_for, part_for};
-use shading::{
-    class_finish, dirt_texture, list_for, pass_for, role, scrape_texture, shade_for, FaceStyle, List, Order, Pass,
-};
+use shading::{class_finish, list_for, pass_for, role, scrape_texture, shade_for, FaceStyle, List, Order, Pass};
 pub use wheels::{wheel_at_rest, wheel_places, WheelPlaces};
 
 /// Vertex colour of every car vertex: white, as the model has none, so the texture is drawn as it is. The alpha is the
 /// scrape amount ([`crate::damage`]), 0 until the car is damaged.
 const UNDAMAGED: [u8; 4] = [255, 255, 255, 0];
-/// Name prefix of the ghost parts, which only the ghost car uses ([`Set::Ghost`]).
+/// Name prefix of the ghost parts, which only the ghost car uses ([`Set::Ghost`]; its body without one,
+/// [`share_parts`]).
 const GHOST_PREFIX: &str = "ghost_";
 /// Name prefix of the overlay layers (dirt and scrape maps, milestone 5).
 const OVERLAY_PREFIX: &str = "texture_";
@@ -154,11 +155,6 @@ pub enum Error {
     UnknownCar(String),
     /// A file the car's entries name is not in the install or the patch.
     Missing(String),
-    Ini {
-        path: PathBuf,
-        line: usize,
-        message: &'static str,
-    },
     Sgc(sgc::Error),
 }
 
@@ -169,7 +165,6 @@ impl Display for Error {
             Error::Cars(e) => write!(f, "{e}"),
             Error::UnknownCar(name) => write!(f, "no car named {name} in Cars.ini"),
             Error::Missing(path) => write!(f, "{path}: not in the install or the patch"),
-            Error::Ini { path, line, message } => write!(f, "{}:{line}: {message}", path.display()),
             Error::Sgc(e) => write!(f, "model: {e}"),
         }
     }
@@ -223,37 +218,18 @@ pub struct Car {
 }
 
 impl Car {
-    /// Gives the car the headlamp type of its `year` (ours, [`lights::Headlamp`]): its retail-coloured
-    /// headlights and the lit headlamp parts' glow. A car of no year or a halogen one is unchanged.
-    pub fn set_headlamp_year(&mut self, year: Option<u32>) {
-        let Some(headlamp) = lights::Headlamp::of_year(year) else {
-            return;
-        };
-        if !lights::apply_headlamp(&mut self.lamp_points, headlamp) {
-            return;
-        }
-        let fronts =
-            self.damage.iter().map(|d| d.lamp.is_some_and(|s| s.kind == lights::Kind::Front && s.lit && !s.glass));
-        for (mesh, _) in self.meshes.iter_mut().zip(fronts).filter(|(_, front)| *front) {
-            for shade in mesh.draws.iter_mut().filter_map(|draw| draw.state.shade.as_mut()) {
-                shade.glow = shade.glow.filter(|glow| glow[3] < 0.0).map(|glow| lights::headlamp_glow(glow, headlamp));
-            }
-        }
-    }
-
-    /// Gives the car the lamps its description states (ours, [`lights::Stated`]): each kind's records and its lit
-    /// parts' glow. A headlamp it does not state is its `year`'s ([`Car::set_headlamp_year`]).
-    pub fn set_lights(&mut self, stated: &[lights::Stated; 4], year: Option<u32>) {
-        if stated[lights::Kind::Front as usize] == lights::Stated::default() {
-            self.set_headlamp_year(year);
-        }
-        lights::apply_stated(&mut self.lamp_points, stated);
+    /// Gives the car's lamps the colours and intensities its description states (ours, [`lights::CarLights`]), its
+    /// headlights of no stated ones those of its `year`: the records and the lit parts' glow.
+    pub fn set_lights(&mut self, stated: &lights::CarLights, year: Option<u32>) {
+        stated.apply(&mut self.lamp_points, year);
         for (mesh, damage) in self.meshes.iter_mut().zip(&self.damage) {
             for shade in mesh.draws.iter_mut().filter_map(|draw| draw.state.shade.as_mut()) {
                 // A lens glows as the lamp it is the lens of (`light_lenses`), any other part as its own lamp.
                 let lens = lights::Kind::from_number(u32::from(shade.glow_kind & !lights::LENS));
-                if let (Some(glow), Some(kind)) = (shade.glow, lens.or(damage.lamp.map(|s| s.kind))) {
-                    shade.glow = Some(lights::stated_glow(glow, kind, stated[kind as usize]));
+                if let (Some(glow), Some(lamp)) = (shade.glow, damage.lamp) {
+                    let own = damage.extra.map_or((lamp.kind, lamp.lamp), |extra| (lights::Kind::Front, extra));
+                    let lamp = (lens.unwrap_or(own.0), own.1);
+                    shade.glow = Some(stated.glow(glow, lamp, &self.lamp_points, year));
                 }
             }
         }
@@ -286,11 +262,11 @@ pub enum Set {
 /// (the install, with the 1.02 patch over it when set), the meshes of `set`, with its model-space positions mapped by
 /// `placement`.
 ///
-/// With `lit` the car-parts light options are on (headlights, extra lights and pods), the way RSF's picker takes them
-/// over the model, in memory: for a stage the lamps light (dusk and night). A vetoed car, or one with no night option,
-/// loads as unlit. The ghost set ignores `lit`.
-pub fn load(data: &Data, name: &str, placement: Mat4, set: Set, lit: bool) -> Result<Car, Error> {
-    load_fitted(data, name, placement, set, lit, None)
+/// `lamps` are the car-parts light options mounted (headlights, extra lights and pods), the way RSF's picker takes them
+/// over the model, in memory; `true` is all of them, for a stage the lamps light (dusk and night). A vetoed car, or one
+/// with no night option, loads as installed. The ghost set ignores `lamps`.
+pub fn load(data: &Data, name: &str, placement: Mat4, set: Set, lamps: impl Into<LampParts>) -> Result<Car, Error> {
+    load_fitted(data, name, placement, set, lamps, None)
 }
 
 /// [`load`] with the tyres `fitted` (ours, [`tyre`]): the exterior set draws the model's wheels of the tyre's class
@@ -302,13 +278,14 @@ pub fn load_fitted(
     name: &str,
     placement: Mat4,
     set: Set,
-    lit: bool,
+    lamps: impl Into<LampParts>,
     fitted: Option<tyre::Fitted>,
 ) -> Result<Car, Error> {
+    let lamps = lamps.into();
     match set {
-        Set::Exterior => load_set(data, name, placement, part_for, true, lit, fitted),
-        Set::Interior => load_set(data, name, placement, interior_part_for, false, lit, None),
-        Set::Ghost => load_set(data, name, placement, ghost_part_for, false, false, None),
+        Set::Exterior => load_set(data, name, placement, part_for, set, lamps, fitted),
+        Set::Interior => load_set(data, name, placement, interior_part_for, set, lamps, None),
+        Set::Ghost => load_set(data, name, placement, ghost_part_for, set, LampParts::Installed, None),
     }
 }
 
@@ -316,7 +293,7 @@ pub fn load_fitted(
 /// when it ships one.
 fn option_ini(option: &Path, dos_path: &str) -> Option<Vec<Section>> {
     let path = cars::resolve(option, dos_path.rsplit(['\\', '/']).next()?)?;
-    rbr_formats::ini::parse(&String::from_utf8_lossy(&std::fs::read(path).ok()?)).ok()
+    rbr_formats::ini::read(&path).ok()
 }
 
 /// The model's files with its night options over them.
@@ -329,10 +306,13 @@ struct NightApplied {
 }
 
 /// The model's car-parts night options over its `.ini` and `_settings.ini` (see [`rsf::night_options`]),
-/// in memory: the headlights' option, then each extra. Option-less models, and unreadable or disagreeing
+/// in memory: the headlights' option, then with `extras` each extra. Option-less models, and unreadable or disagreeing
 /// options, keep the installed files.
-fn night_overlays(model: &Path, parts: Vec<Section>, settings: Vec<Section>) -> NightApplied {
-    let pick = rsf::night_options(model);
+fn night_overlays(model: &Path, parts: Vec<Section>, settings: Vec<Section>, extras: bool) -> NightApplied {
+    let mut pick = rsf::night_options(model);
+    if !extras {
+        pick.extras.clear();
+    }
     if !pick.options().is_empty() {
         let files = |dirs: &[PathBuf]| -> Result<Vec<rsf::OptionFiles>, String> {
             dirs.iter().map(|dir| rsf::read_option_files(dir)).collect()
@@ -364,7 +344,7 @@ fn option_name(dir: &Path) -> String {
 struct Source {
     model: Vec<sgc::Element>,
     needles: Vec<rbr_formats::car_gauges::Needle>,
-    /// The part sections, with the night options over them when lit.
+    /// The part sections, with the light options mounted over them.
     parts: Vec<Section>,
     /// The material sections (`<car>_shaders.ini`).
     shaders: Vec<Section>,
@@ -374,31 +354,61 @@ struct Source {
     classes: BTreeSet<String>,
     /// The lamps' records and points (the exterior set only).
     lamp_points: Vec<LampPoint>,
-    /// What the night options did, when lit: the options applied, the groups skipped and the veto.
+    /// What the light options did, when any are mounted: the options applied, the groups skipped and the veto.
     night: Option<(Vec<String>, Vec<String>, Option<String>)>,
 }
 
-/// Reads car `name`'s model and the files its meshes are built from.
-fn read_source(data: &Data, name: &str, exterior: bool, lit: bool) -> Result<Source, Error> {
+/// Ours: gives `set` the part a model leaves out because another of its parts holds the same faces (`docs/cars.md` "The
+/// model"), by renaming that part's meshes and sections: the interior set's body is the exterior's, the exterior's
+/// cabin the interior's, the ghost the exterior's body. A set draws no part of another's prefix, so it loses nothing.
+/// A model with the part of its own keeps it.
+fn share_parts(set: Set, model: &mut [sgc::Element], sections: &mut [Section]) {
+    let (own, from, to) = match set {
+        Set::Exterior => ("e_internal", "i_internal", "e_internal"),
+        Set::Interior => ("i_body", "e_body", "i_body"),
+        Set::Ghost => (GHOST_PREFIX, "e_body", "ghost_external"),
+    };
+    let mut names: Vec<&mut String> = model
+        .iter_mut()
+        .filter_map(|element| match element {
+            sgc::Element::Mesh(mesh) => Some(&mut mesh.node.name),
+            _ => None,
+        })
+        .collect();
+    if names.iter().any(|name| name.starts_with(own)) {
+        return;
+    }
+    names.extend(sections.iter_mut().map(|section| &mut section.name));
+    for name in names {
+        if let Some(rest) = name.strip_prefix(from) {
+            *name = format!("{to}{rest}");
+        }
+    }
+}
+
+/// Reads car `name`'s model and the files the meshes of `set` are built from.
+fn read_source(data: &Data, name: &str, set: Set, lamps: LampParts) -> Result<Source, Error> {
     let entry = entry(data, name)?;
+    let exterior = set == Set::Exterior;
 
     let model_path = resolve(data, &entry.file_name)?;
-    let model = sgc::parse(&read_bytes(&model_path)?).map_err(Error::Sgc)?;
+    let mut model = sgc::parse(&read_bytes(&model_path)?).map_err(Error::Sgc)?;
     let needles = crate::needles::of_model(&model_path);
     let parts = read_ini(data, &entry.ini_file)?;
     let settings_file = entry.ini_file.replace(".ini", "_settings.ini");
-    // When lit the options' files stand in for the model's, in memory (the exterior and the interior
+    // The mounted options' files stand in for the model's, in memory (the exterior and the interior
     // sets alike), before any mesh is built: visibility, lamp switches and points all use the merged
-    // files. By day only the headlights' colour and points come from the "lights on" option.
-    let (parts, lit_settings, night) = match (lit, model_path.parent()) {
-        (true, Some(model)) => {
+    // files. With none only the headlights' colour and points come from the "lights on" option.
+    let (mut parts, lit_settings, night) = match model_path.parent().filter(|_| lamps != LampParts::Installed) {
+        Some(model) => {
             let settings = if exterior { read_ini(data, &settings_file)? } else { Vec::new() };
-            let applied = night_overlays(model, parts, settings);
+            let applied = night_overlays(model, parts, settings, lamps == LampParts::All);
             let report = (applied.applied, applied.skipped, applied.veto);
             (applied.parts, Some(applied.settings), Some(report))
         }
-        _ => (parts, None, None),
+        None => (parts, None, None),
     };
+    share_parts(set, &mut model, &mut parts);
     let shaders = read_ini(data, &entry.shader_file)?;
     let settings = read_ini(data, &format!("{}_clear.ini", entry.shader_settings))?;
     let classes: BTreeSet<String> = settings.iter().map(|s| s.name.clone()).collect();
@@ -425,12 +435,12 @@ fn load_set(
     name: &str,
     placement: Mat4,
     part: for<'a> fn(&str, &'a [Section], &str) -> Result<&'a Section, Skip>,
-    exterior: bool,
-    lit: bool,
+    set: Set,
+    lamps: LampParts,
     fitted: Option<tyre::Fitted>,
 ) -> Result<Car, Error> {
     let Source { model, needles, parts, shaders, settings, classes, lamp_points, night } =
-        read_source(data, name, exterior, lit)?;
+        read_source(data, name, set, lamps)?;
 
     let chained = sgc::chained_worlds(&model);
     // The fitted tyre's wheels, where the model has the four with their parts; else its tarmac ones.
@@ -488,7 +498,7 @@ fn load_set(
     // place (`tyre::shell`).
     let mut cuts: HashMap<i32, Vec<bool>> = HashMap::new();
     let mut fits: [Option<(tyre::shell::Fit, &str)>; 4] = [None; 4];
-    if fitted.is_some_and(|fitted| fitted.ours) && exterior {
+    if fitted.is_some_and(|fitted| fitted.ours) && set == Set::Exterior {
         for (k, fit) in fits.iter_mut().enumerate() {
             let wheel: Vec<(&sgc::Mesh, Mat4, &Section)> = model
                 .iter()
@@ -557,7 +567,16 @@ fn load_set(
                 continue;
             }
         };
-        let (transform, swung, wheel) = placed(mesh);
+        let (mut transform, swung, wheel) = placed(mesh);
+        let hub = brake_disc_of(&mesh.node.name);
+        // The disc may be modelled at another tyre class's height (Fiesta WRC 2014, #26).
+        // Centre its geometry on the wheel's roll axis, keeping its depth inside the rim.
+        if let (Some(k), Some(places)) = (hub, places) {
+            if let Some(centre) = model_centre(mesh, transform) {
+                let shift = places.rest[k] - centre;
+                transform = Mat4::from_translation(Vec3::new(0.0, shift.y, shift.z)) * transform;
+            }
+        }
         let cut = cuts.get(&mesh.node.id).map(|cut| tyre::shell::without(mesh, cut));
         let mesh = cut.as_ref().unwrap_or(mesh);
         let faces = car_parts::face_blocks(part);
@@ -577,14 +596,16 @@ fn load_set(
             .or_else(|| lights::Switch::of_drawn(part, model_centre(mesh, transform)?, &lamp_points));
         let tags = MeshDamage {
             lamp,
+            extra: lamp.and_then(|lamp| lamp.extra(part, model_centre(mesh, transform)?, &lamp_points)),
             detach: detach_part(&mesh.node.name),
             hinge: swung,
             wheel,
-            hub: brake_disc_of(&mesh.node.name),
+            hub,
             mirror: cabin::Mirror::of_part(&mesh.node.name),
             window: damage::window_slot(&mesh.node.name),
             steering: mesh.node.name.eq_ignore_ascii_case("i_steeringwheel"),
             needle: needles.iter().position(|n| n.node.eq_ignore_ascii_case(&mesh.node.name)),
+            wiper: crate::glass::WIPERS.iter().any(|w| w.eq_ignore_ascii_case(&mesh.node.name)),
             ..MeshDamage::default()
         };
         groups.extend(tag_meshes(built.meshes, &tags, &mesh.node.name, &faces, &ranks, placement));
@@ -601,6 +622,7 @@ fn load_set(
         }
     }
     light_lenses(&mut groups, &ranks, &lamp_points, placement);
+    light_needles(&mut groups, &mut textures);
     if let Some(fitted) = fitted {
         for (k, (fit, lit_as)) in fits.iter().enumerate().filter_map(|(k, fit)| Some((k, fit.as_ref()?))) {
             let shade = tyre::shade(&settings, lit_as);
@@ -642,13 +664,6 @@ fn face_styles(
                     ranks.len() - 1
                 }
             };
-            // `CarPaint` blends its dirt map in by the dirt level (`CarPaint1.pso`, `crate::dirt`); `CarTexture`
-            // and `CarTire` bind theirs as their second texture (`Dirt`, `TireDirt`: `<car>_external_dynamic_mud`,
-            // `lerp(t0, c3.xyz, t1.a)`). Ours: those two also by the dirt level and in the paint's dirt colour
-            // (the game's mask is not scaled and its `c3.xyz` is never written, `notes/formats.md` "Shaders and vertex layouts").
-            let dirt = dirt_texture(shader)
-                .and_then(|name| car_parts::friendly_path(&shaders, name))
-                .map(|dos_path| textures.key(dos_path));
             FaceStyle {
                 texture,
                 scrape,
@@ -658,10 +673,9 @@ fn face_styles(
                         shader,
                         opacity,
                         crate::dirt::spatter(&mesh.node.name),
-                        dirt.is_some(),
                         shade.fresnel_max * shade.kf > 0.0,
                     ),
-                    dirt,
+                    dirt: crate::dirt::body(&mesh.node.name, shader),
                     grime: crate::dirt::grime(&mesh.node.name, shader),
                     finish: car_parts::finish(&shaders, material).or_else(|| class_finish(shader)),
                     ..shade
@@ -683,7 +697,8 @@ fn tag_meshes(
     ranks: &[(String, String)],
     placement: Mat4,
 ) -> Vec<(Order, Mesh, MeshDamage)> {
-    let MeshDamage { lamp, detach, hinge: swung, wheel, hub, mirror, window, steering, needle, .. } = *tags;
+    let MeshDamage { lamp, extra, detach, hinge: swung, wheel, hub, mirror, window, steering, needle, wiper, .. } =
+        *tags;
     // A lit lamp's part's area along the car (its lamp's axis), over all its meshes.
     let along = placement.transform_vector3(Vec3::Z).normalize_or(Vec3::Z);
     let lit_area: f32 = built
@@ -704,21 +719,41 @@ fn tag_meshes(
             let glows = !(lamp_faces && body_faces) || lights::lamp_class(&ranks[order.1].0);
             if let Some(switch) = lamp.filter(|switch| switch.lit && !switch.glass && glows && !disc) {
                 for shade in placed.draws.iter_mut().filter_map(|draw| draw.state.shade.as_mut()) {
-                    shade.glow = Some(switch.glow(lit_area));
+                    let kind = extra.map_or(switch.kind, |_| lights::Kind::Front);
+                    shade.glow = Some(lights::Switch { kind, ..switch }.glow(lit_area));
                     shade.glow_kind = if switch.steady { switch.kind.number() as u8 } else { 0 };
                 }
             }
+            // A window part's blended faces are its pane, whatever their class: the Clio Rally3's `i_window_*` are
+            // `CarTextureNoDirt` (ours, 2026-12-22: lit as the cabin they darkened the view through them by a third).
             if window.is_some() {
-                for shade in placed.draws.iter_mut().filter_map(|draw| draw.state.shade.as_mut()) {
-                    if shade.role == FaceRole::Glass {
-                        shade.role = FaceRole::Window;
+                for draw in &mut placed.draws {
+                    let blend = draw.state.blend;
+                    if let Some(shade) = draw.state.shade.as_mut() {
+                        let pane = blend && matches!(shade.role, FaceRole::Body | FaceRole::Lens);
+                        if shade.role == FaceRole::Glass || pane {
+                            shade.role = FaceRole::Window;
+                        }
                     }
                 }
             }
             (
                 order,
                 placed,
-                MeshDamage { lamp, detach, hinge: swung, wheel, hub, mirror, window, steering, needle, ..effect },
+                MeshDamage {
+                    lamp,
+                    extra,
+                    detach,
+                    hinge: swung,
+                    wheel,
+                    hub,
+                    mirror,
+                    window,
+                    steering,
+                    needle,
+                    wiper,
+                    ..effect
+                },
             )
         })
         .collect()
@@ -776,6 +811,26 @@ fn light_lenses(
             shade.glow_kind = switch.kind.number() as u8 | lights::LENS;
         }
         damage.lamp.get_or_insert(switch);
+    }
+}
+
+/// Ours: a needle ([`MeshDamage::needle`]) in a car whose dials are lit from behind (a mesh of its set wears a texture
+/// with a glow mask) is lit as they are: on a texture with no mask of its own, wholly. A model's needles often share a
+/// plain colour with unlit parts, and stood black before their lit faces.
+fn light_needles(groups: &mut [(Order, Mesh, MeshDamage)], textures: &mut Textures) {
+    let worn = |mesh: &Mesh| mesh.draws.iter().filter_map(|draw| draw.state.textures[0]).collect::<Vec<_>>();
+    let lit = |(_, mesh, damage): &(Order, Mesh, MeshDamage)| {
+        damage.needle.is_none() && worn(mesh).into_iter().any(|key| textures.glows(key))
+    };
+    if !groups.iter().any(lit) {
+        return;
+    }
+    for (_, mesh, _) in groups.iter_mut().filter(|(_, _, damage)| damage.needle.is_some()) {
+        for key in mesh.draws.iter_mut().filter_map(|draw| draw.state.textures[0].as_mut()) {
+            if !textures.glows(*key) {
+                *key = textures.backlit(*key);
+            }
+        }
     }
 }
 
@@ -854,27 +909,8 @@ impl Car {
     /// The car as a stage of its own, with `selection`, no start location and no track names, and its
     /// report.
     pub fn into_stage(self, selection: Selection) -> (Stage, CarReport) {
-        let stage = Stage {
-            name: self.name,
-            selection,
-            meshes: self.meshes,
-            placed: Default::default(),
-            interactive: Vec::new(),
-            texture_names: BTreeMap::new(),
-            textures: self.textures,
-            backlight: None,
-            start_digits: None,
-            snow_ground: false,
-            relief_grains: Default::default(),
-            grass_fx: None,
-            collision: None,
-            start: None,
-            atmosphere: Default::default(),
-            driveline: Vec::new(),
-            roads: None,
-            people: Vec::new(),
-            report: Default::default(),
-        };
+        let stage =
+            Stage { name: self.name, selection, meshes: self.meshes, textures: self.textures, ..Default::default() };
         (stage, self.report)
     }
 

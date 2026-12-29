@@ -15,7 +15,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::collections::BTreeMap;
 
-pub(crate) const SHADER: &str = include_str!("../skinning.wgsl");
+const SHADER: &str = concat!(include_str!("../skinning.wgsl"), include_str!("../vertex_words.wgsl"));
+#[cfg(test)]
+crate::shader_check::wgsl_builds!(the_skinning_shader_builds, SHADER);
 
 /// A vertex skinned on the GPU: its rest position and normal, its bones in the palette (a byte each, [`NO_BONE`] for
 /// none) and their weights; `keep` 1 to leave it where it is (no skin data).
@@ -83,12 +85,7 @@ pub(super) struct Skinning {
 impl Skinning {
     pub(super) fn new(device: &wgpu::Device) -> Skinning {
         let shader = gpu_util::shader(device, "skinning", SHADER);
-        let none = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("skinning: no previous positions"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
+        let none = gpu_util::buffer(device, "skinning: no previous positions", 16, wgpu::BufferUsages::STORAGE);
         Skinning {
             pipeline: gpu_util::compute_pipeline(device, "skinning", &shader, "skin"),
             none,
@@ -193,12 +190,12 @@ impl Renderer {
             return;
         };
         let storage = |label: &str, size: usize| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: size.max(16) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+            gpu_util::buffer(
+                &self.device,
+                label,
+                size.max(16) as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
         };
         let skinned = Skinned {
             count: rest.len() as u32,
@@ -230,7 +227,7 @@ impl Renderer {
         let palette: Vec<[f32; 16]> =
             palette.iter().take(skinned.rigid as usize + 1).map(Mat4::to_cols_array).collect();
         self.queue.write_buffer(&skinned.palette, 0, bytemuck::cast_slice(&palette));
-        let marked = crate::car::cabin::with_seen(Vertex::zeroed(), seen);
+        let marked = crate::car::cabin::with_seen(Vertex::default(), seen);
         skinned.seen = [marked.uv2[0], marked.uv2[1], marked.specular[1], 0.0];
         skinned.due = Due::Skin;
         let mesh = &mut self.meshes[*slot];

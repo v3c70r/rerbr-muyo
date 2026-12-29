@@ -1,10 +1,11 @@
 //! Stage-result actions and pointer coordinates in the HUD's screen.
 
-use super::App;
-use egui::{Pos2, Rect, Vec2};
+use super::{App, PADDLES_WAIT};
+use egui::{Pos2, Rect};
 use rbr_input::nav::Nav;
+use rbr_render::hud::menu::Device;
 use rbr_render::hud::results::ResultsMenu;
-use rbr_render::hud::REFERENCE_HEIGHT;
+use std::time::Instant;
 use winit::keyboard::KeyCode;
 
 impl App {
@@ -12,6 +13,7 @@ impl App {
         if self.results.is_none() && self.menu.is_none() {
             self.results = self.scene.live.as_ref().and_then(|process| ResultsMenu::open(process.menu));
             if self.results.is_some() {
+                self.paddles_from = Instant::now() + PADDLES_WAIT;
                 self.looking = false;
                 // The end page steps the car no more: its last sound would play on.
                 self.pause_outputs(true);
@@ -25,31 +27,23 @@ impl App {
         }
     }
 
-    pub fn results_key(&mut self, code: KeyCode, repeat: bool) {
-        if let Some(nav) = Nav::of_key(code) {
-            if !repeat || !matches!(nav, Nav::Select | Nav::Back) {
-                self.results_nav(nav);
-            }
-        } else if !repeat {
-            if code == KeyCode::Escape {
-                self.results_nav(Nav::Back);
-            } else if let Some(action) = self.bindings.action_for_key(code) {
-                self.press(action);
-            }
+    pub fn results_key(&mut self, code: KeyCode) {
+        self.device = Device::Keys;
+        if let Some(nav) = Nav::of_key(code).or((code == KeyCode::Escape).then_some(Nav::Back)) {
+            self.results_nav(nav);
+        } else if let Some(action) = self.bindings.action_for_key(code) {
+            self.press(action);
         }
     }
 
-    /// The HUD's screen and the pointer on it, points.
-    pub fn results_pointer(&self) -> Option<(Rect, Pos2)> {
-        let pointer = self.pointer?;
-        let config = &self.running.config;
-        let scale = config.height.max(1) as f32 / REFERENCE_HEIGHT;
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(config.width as f32, config.height as f32) / scale);
-        Some((screen, Pos2::new(pointer.x as f32, pointer.y as f32) / scale))
+    /// The HUD's screen, the pause menu's, and the pointer, points.
+    pub fn pointer_on(&self) -> Option<(Rect, Rect, Pos2)> {
+        let (hud, menu, scale) = self.running.layout();
+        self.pointer.map(|at| (hud, menu, Pos2::new(at.x as f32, at.y as f32) / scale))
     }
 
     pub fn results_hover(&mut self) {
-        if let Some((screen, pointer)) = self.results_pointer() {
+        if let Some((screen, _, pointer)) = self.pointer_on() {
             if let Some(menu) = &mut self.results {
                 menu.hover(screen, pointer);
             }
@@ -57,7 +51,7 @@ impl App {
     }
 
     pub fn results_click(&mut self) {
-        let item = self.results_pointer().and_then(|(screen, pointer)| self.results.as_ref()?.click(screen, pointer));
+        let item = self.pointer_on().and_then(|(screen, _, pointer)| self.results.as_ref()?.click(screen, pointer));
         if let Some(item) = item {
             self.choose_item(item);
         }

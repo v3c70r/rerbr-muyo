@@ -111,6 +111,74 @@ pub struct GroundHit {
     pub wetness: f32,
     /// Soil depth at the hit, m (0 on a hard surface).
     pub soil_depth: f32,
+    /// The water standing above the road texture's tops at the hit, m, where the world has a water map
+    /// (`rerbr_water`, on its roads); `None` elsewhere (the wetness's uniform film).
+    pub water_depth: Option<f32>,
+}
+
+/// The place a tyre covers on the ground, about its hit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Patch {
+    /// The way the wheel points along the ground, a unit vector of the world's x and y.
+    pub forward: [f32; 2],
+    /// Along and across that way, m.
+    pub length: f32,
+    pub width: f32,
+}
+
+/// The ground's detail finer than its mesh under a tyre, the mean over the tyre's [`Patch`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Bump {
+    /// How far it lifts the ground over the mesh, m, negative in a dip.
+    pub height: f32,
+    /// How fast it rises along the world's x and y, m per m.
+    pub slope: [f32; 2],
+}
+
+/// A wheel as the finder of what stands against it sees it, world: the tyre as a cylinder about its axle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WheelDisc {
+    pub centre: [f32; 3],
+    /// The axle's unit direction, out of the car.
+    pub axle: [f32; 3],
+    pub velocity: [f32; 3],
+    pub radius: f32,
+    pub half_width: f32,
+    /// The ground under the wheel at the last step, the point and the unit normal, where there was any.
+    pub ground: Option<([f32; 3], [f32; 3])>,
+}
+
+/// Something that stands against a wheel beside the ground under it (a rock, a kerb's edge, a post), world.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WheelObstacle {
+    /// Against the tread: the line on it nearest the axle, within the tyre's width.
+    Tread([[f32; 3]; 2]),
+    /// Against the wheel's outer or inner face: as far past that face as its furthest point, at the middle of what is past.
+    Side { at: [f32; 3], outer: bool },
+    /// The wheel's shoulder against a flat face of it (a wall met at an angle): a point on the face at the middle of what is
+    /// past it, the face's unit normal towards the wheel, and how far the shoulder there reaches from the wheel's centre
+    /// towards the face, m.
+    Face { at: [f32; 3], normal: [f32; 3], reach: f32 },
+    /// The tread on a part of the ground that is not one plane there: the point, the unit normal towards the wheel, and how
+    /// far the tyre reaches from its centre against it, m. `under` takes the place of the plane under the hub (that plane
+    /// itself, or the edge the ground there ends at); the others are faces in front of it, a bank or a kerb's slope.
+    Ground { at: [f32; 3], normal: [f32; 3], reach: f32, under: bool },
+}
+
+impl WheelObstacle {
+    /// How far an obstacle has to stand over the ground under the wheel to count, m: less is the road's own roughness,
+    /// and the top of a kerb the wheel already stands on.
+    pub const STANDS: f32 = 0.02;
+
+    /// The part `t` 0 to 1 of a line across a tread of `radius` that is inside it: `from`, the line's start from the axle,
+    /// and `along`, its way, both seen along the axle.
+    pub fn pressed(from: [f32; 2], along: [f32; 2], radius: f32) -> [f32; 2] {
+        let dot = |p: [f32; 2], q: [f32; 2]| p[0] * q[0] + p[1] * q[1];
+        // A line along the axle is a point here: all of it is inside, or none.
+        let (a, b, c) = (dot(along, along).max(1e-9), dot(from, along), dot(from, from) - radius * radius);
+        let half = (b * b - a * c).max(0.0).sqrt();
+        [-b - half, -b + half].map(|t| (t / a).clamp(0.0, 1.0))
+    }
 }
 
 /// What the stage's brake wall (the invisible boundary, the `.col` wall quadtree) holds at the car's position: the
@@ -148,6 +216,10 @@ pub struct SurfaceRead {
     pub friction_kinetic: f32,
     /// Wetness, 0 dry to 1 wet.
     pub wetness: f32,
+    /// The material's own soil depth, m (0 on hard ground).
+    pub soil_depth: f32,
+    /// What the material's depth costs a rolling wheel past its class, per newton of load (a snowbank's).
+    pub resistance: f32,
 }
 
 /// A car the world steps. `step` is one physics step at the game's step (`dt` 0.007 s retail); a car may
@@ -198,6 +270,18 @@ pub trait WorldQuery {
     fn ground(&self, from: [f32; 3], dir: [f32; 3], len: f32) -> Option<GroundHit>;
     /// The material `tag`'s read.
     fn surface(&self, tag: u32) -> SurfaceRead;
+    /// The material `tag`'s read at `hit`, one of its tags: a world with a water map gives a road's friction and
+    /// wetness at the hit's water (`rerbr_water`); by default the tag's own read.
+    fn surface_at(&self, tag: u32, hit: &GroundHit) -> SurfaceRead {
+        let _ = hit;
+        self.surface(tag)
+    }
+    /// The bumps of `hit`'s surface under a tyre's `patch` there: detail finer than the mesh, which `hit` leaves out. A
+    /// world without them gives none.
+    fn bump(&self, hit: &GroundHit, patch: &Patch) -> Bump {
+        let _ = (hit, patch);
+        Bump::default()
+    }
     /// The ground mesh's triangles meeting the box `low..high` (world, m) into `out` (cleared first), each wound so
     /// that `(v2 - v0) × (v1 - v0)` points out of the ground: what the world's own contact finder reads. A world
     /// without a mesh gives none.

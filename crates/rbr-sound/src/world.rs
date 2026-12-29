@@ -127,6 +127,10 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
 fn length(a: [f32; 3]) -> f32 {
     dot(a, a).sqrt()
 }
@@ -134,14 +138,17 @@ fn length(a: [f32; 3]) -> f32 {
 /// The camera and the car at one step.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scene {
-    /// The camera's position and its right, physics frame.
+    /// The camera's position, its right and its up, physics frame.
     pub listener: [f32; 3],
     pub right: [f32; 3],
+    pub up: [f32; 3],
     /// The camera's velocity (m/s), for the Doppler shift; [`crate::Models`] fills it from the camera's motion.
     pub listener_velocity: [f32; 3],
     /// The car's position and velocity (m/s).
     pub car: [f32; 3],
     pub velocity: [f32; 3],
+    /// The car's right, up and forward (`crate::places`).
+    pub body: [[f32; 3]; 3],
     /// The camera is in the car (`g_8d5338[0x41bb]`).
     pub inside: bool,
     /// A replay is playing (app state 8 and `E19IsState2`): the birds and the far wind play then. Rust has no
@@ -160,15 +167,27 @@ impl Default for Scene {
         Scene {
             listener: [0.0; 3],
             right: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
             listener_velocity: [0.0; 3],
             car: [0.0; 3],
             velocity: [0.0; 3],
+            body: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
             inside: true,
             replay: false,
             camera: 0,
             tracking: true,
             roadside: None,
         }
+    }
+}
+
+impl Scene {
+    /// The camera's right, up and forward, unit and square: its right held, and its up as near as that lets it.
+    pub fn ear(&self) -> [[f32; 3]; 3] {
+        let unit = |v: [f32; 3]| v.map(|x| x / length(v).max(1e-6));
+        let right = unit(self.right);
+        let forward = unit(cross(self.up, right));
+        [right, cross(right, forward), forward]
     }
 }
 
@@ -229,6 +248,8 @@ pub struct World {
     /// Seconds to the next bird, and the next bird.
     bird_timer: f32,
     next_bird: usize,
+    /// No bird sings here ([`crate::Context::birdless`]).
+    pub birdless: bool,
     /// The last camera id, the siren's played flag, and where the siren plays.
     camera: Option<u32>,
     played: bool,
@@ -247,6 +268,7 @@ impl World {
             spheres,
             bird_timer: BIRD_FIRST,
             next_bird: 0,
+            birdless: false,
             camera: None,
             played: false,
             siren: None,
@@ -288,8 +310,10 @@ impl World {
         // The birds, in a replay with the car far from the camera. Ours: the original keeps the timer in an int
         // seeded with 5.0's bit pattern, so no bird ever plays (rbr-recomp notes/marks-sound-ghost.md 2.2); this is the timer
         // as meant, 5 s and then 2 to 5 s. Ours: while driving they sing from cameras outside the car (the original's
-        // are a replay's only), without the 50 m rule, which a chase camera never meets.
-        if scene.replay || !scene.inside {
+        // are a replay's only), without the 50 m rule, which a chase camera never meets; none by night, in winter or
+        // in the rain.
+        let sing = !self.birdless && self.sky.precipitation == 0.0;
+        if sing && (scene.replay || !scene.inside) {
             self.bird_timer -= dt;
             if self.bird_timer < 0.0 {
                 self.bird_timer = (rand() & 3) as f32 + BIRD_BASE;
@@ -456,6 +480,17 @@ mod tests {
         let mut world = World::new(WorldGains::default(), Sky { cloud: 1, ..Sky::default() }, Vec::new());
         assert_eq!(find(&world.step(&cockpit, 0.01, || 0), Loop::Wind), None);
         assert_eq!(birds(world.step(&cockpit, 5.1, || 0)), 0);
+    }
+
+    #[test]
+    fn no_bird_sings_by_night_in_winter_or_in_the_rain() {
+        let sung = |birdless: bool, sky: Sky| {
+            let mut world = World::new(WorldGains::default(), sky, Vec::new());
+            world.birdless = birdless;
+            birds(world.step(&scene(80.0), 5.1, || 0))
+        };
+        let rain = Sky { rain: 30.0, precipitation: 30.0, ..Sky::default() };
+        assert_eq!([sung(false, Sky::default()), sung(true, Sky::default()), sung(false, rain)], [1, 0, 0]);
     }
 
     #[test]

@@ -9,11 +9,6 @@ use rbr_car_spec::car::GearboxKind;
 
 /// Gravity, m/s² (exact, not a guess).
 pub const GRAVITY: f32 = 9.80665;
-/// Air density, kg/m³ (the core has no weather; a standard-atmosphere value).
-pub const AIR_DENSITY: f32 = 1.225;
-/// Standard atmosphere at sea level for the engine model's air: pressure Pa and temperature K (ISA).
-pub const AIR_PRESSURE: f32 = 101_325.0;
-pub const AIR_TEMPERATURE: f32 = 288.15;
 
 /// Fallbacks for a car whose core states no strut terms at all (an AC or synthetic car, which carries
 /// neither the setup's spring lengths nor the derived init motion ratio): the stop lengths are the median
@@ -23,12 +18,17 @@ pub const AIR_TEMPERATURE: f32 = 288.15;
 /// ratio is 1. These are never used for a car whose core gives the values (every NGP import does).
 pub const FALLBACK_BUMP_STOP_LENGTH: f32 = 0.14;
 pub const FALLBACK_DROOP_STOP_LENGTH: f32 = 0.32;
-/// The handbrake's rear-axle torque over the rear service brakes' at a full pedal, where the core states none (G): the
-/// 8 installed NGP packs set `MaxHandbrakePressure x HandbrakePercentage_NGP` over the rear's `MaxBrakePressure` at 2.2
-/// to 3.8 (Peugeot 208 Rally4 2.22, Alpine A110 2.35, Porsche 911 SC RS 2.43, Escort Cosworth 2.80, Fiesta Rally2 3.28,
-/// quattro A2 3.38, Lancer Evo II 3.41, C2 S1600 3.79), median 3.0. A rally hydraulic handbrake has its own calipers
-/// sized to lock the rears at speed; the rear service torque alone (1) only just reaches the tyre's grip.
+/// The handbrake's rear-axle torque over the rear service brakes' at a full pedal on the car's own balance (not a
+/// setup's: the lever has its own cylinder), where the core states none (G): the 8 installed NGP packs set
+/// `MaxHandbrakePressure x HandbrakePercentage_NGP` over the rear's `MaxBrakePressure` at 2.2 to 3.8 (Peugeot 208
+/// Rally4 2.22, Alpine A110 2.35, Porsche 911 SC RS 2.43, Escort Cosworth 2.80, Fiesta Rally2 3.28, quattro A2 3.38,
+/// Lancer Evo II 3.41, C2 S1600 3.79), median 3.0. A rally hydraulic handbrake has its own calipers sized to lock the
+/// rears at speed; the rear service torque alone (1) only just reaches the tyre's grip.
 pub const HANDBRAKE_OVER_REAR_SERVICE: f32 = 3.0;
+
+/// A live axle's springs' spacing over its track where the core states none: leaf springs under the axle tubes or coils
+/// beside them stand inside the wheels (guess).
+pub const SPRING_BASE: f32 = 0.75;
 
 /// Bump-stop rate, N/m along the strut, where the corner gives none.
 pub const FALLBACK_BUMP_STOP_RATE: f32 = 80_000.0;
@@ -95,11 +95,18 @@ pub const CLUTCH_CAPACITY_FACTOR: f32 = 1.6;
 /// 15 % of pedal travel as the fully-engaged region a released pedal rests in. Shape medium, ends low.
 pub const CLUTCH_BITE_START: f32 = 0.55;
 pub const CLUTCH_BITE_END: f32 = 0.85;
+/// What a broken driveshaft leaves turning in the differential, kg m²: the side gear, the inner joint (about 1.5 kg at
+/// 35 mm) and a piece of the shaft. Guess: anything this light against a wheel's 1.5 does the same to the car.
+pub const STUB_INERTIA: f32 = 0.002;
 /// The engine dies when the clutch drags it under this share of its idle speed: a four-stroke cannot hold combustion
 /// much below half its idle (a starter turns an engine over at about 150-250 rpm, against idles of 700-1000 rpm), so
 /// a clutch dumped on held or heavy wheels kills it before it reaches a standstill. Guess (low: no measured stall
 /// speed for a rally engine; the car's core has no field for it).
 pub const STALL_SPEED_FRACTION: f32 = 0.4;
+/// The wheels turning a dead engine over this share of its idle speed start it (a push start): well over the speeds a
+/// petrol engine fires at (150-250 rpm, [`CRANKING_SPEED`]), and over [`STALL_SPEED_FRACTION`] so it does not die again
+/// at once. NGP's engine gives its torque again over the same half of idle (its `wrapper_stall_speed`). Guess.
+pub const PUSH_START_FRACTION: f32 = 0.5;
 /// The starter turns a dead engine over, on the player's ignition, until it reaches this speed, rad/s (250 rpm: D, a
 /// starter spins a petrol engine at 150-250 rpm, `rbr_engine::ecu::FIRE_RPM`'s source `turboford` in
 /// `notes/engine-model.md`), and the engine's own idle control takes it from there (NGP's starter takes the engine
@@ -112,11 +119,10 @@ pub const STARTER_TORQUE_FRACTION: f32 = 0.4;
 /// 0.5 s to 2.5 s from the ignition last clear; a longer hold must be let go and pressed again).
 pub const STARTER_HOLD_FROM: f32 = 0.5;
 pub const STARTER_HOLD_TO: f32 = 2.5;
-/// Karnopp stick band, rad/s of slip at the crank: inside it the clutch sticks when the torque needed to
-/// hold the slip there (over this step, against the other torques) is under capacity, and slides at
-/// capacity otherwise. A few rad/s is numerically free at our steps (`notes/vehicle-dynamics-driveline.md`
-/// "Clutch", on `tue-2002-friction-controlled-systems` and `mdpi-2025-stick-slip-numerics`). Guess.
-pub const CLUTCH_STICK_BAND_RAD_S: f32 = 3.0;
+/// A dead engine holds the car up to its breakaway torque ([`rbr_engine::Model::breakaway`]) at rest, falling to its
+/// turning friction at this speed, rad/s (about 50 rpm, where `realistic`'s friction has faded in): past it a piston is
+/// over its compression, which gives back on the way down what it took on the way up. Guess.
+pub const BREAKAWAY_SPEED: f32 = 5.0;
 /// Downshift blip gain, throttle per rad/s of speed error to the target gear's gearbox speed: the blip
 /// throttle is this times (target - engine speed), clamped. Sized so the loop is stable at the 7 ms step
 /// (the engine's full-throttle acceleration per unit throttle, about 2.2e3 rad/s² on a typical rally
@@ -151,6 +157,10 @@ pub fn shift_phases(kind: Option<GearboxKind>, down: bool) -> [f32; 3] {
         Some(GearboxKind::HPattern) => [0.05, 0.20, 0.15],
     }
 }
+/// A gear the lever selects is the driver's own shift, without the phases above, while the clutch carries less than this
+/// share of its capacity, or, coming out, at this throttle or less (`rbr_input::shifter`'s lift). Ours.
+pub const HAND_SHIFT_CLUTCH: f32 = 0.5;
+pub const HAND_SHIFT_THROTTLE: f32 = 0.2;
 /// Where the core states no wheel spin inertia (`tyres[a].spin_inertia`): `WHEEL_FORM_FACTOR × m × R² +
 /// WHEEL_HUB_INERTIA`, with the tyre and rim mass `m` estimated from the fitted wheel's unloaded radius R as
 /// `WHEEL_ASSEMBLY_MASS × (R / WHEEL_ASSEMBLY_RADIUS)²`. The form factor is a measured 205/60R15 assembly's, 1.048
@@ -187,12 +197,12 @@ pub const EFFICIENCY_AWD: f32 = 0.89;
 /// on real cars: the 2017-21 World Rally Cars at full throttle on straights (WRC telemetry, 244 tarmac drives) have a drag
 /// area of 1.74 m² against their files' 0.81 m² with 3.54 m² of lift area, (1.74 - 0.808) / 3.54²; the same rule on the
 /// 2006 files gives 0.82 and 1.08 m² against the 2004 20 % WRC model's 0.85 (Dominy & Richardson, SAE 2004-01-3508)
-/// (`notes/tyre-model.md` "The experimental profiles' aero", `notes/engine-model.md`). The lift area is the file's
+/// (`notes/tyre-evidence.md` "The experimental profiles' aero", `notes/engine-model.md`). The lift area is the file's
 /// downforce at its reference speed over `0.5 ρ v²`, at this physics' air.
 pub const WING_DRAG: f32 = 0.074;
 /// The share of an NGP file's downforce the real cars have, both axles, the balance kept: their hard straight braking
 /// gains with the dynamic pressure as 1.3-1.5 m² of lift area would give (nine tarmac rallies, the 1.74 m² drag taken
-/// off) where the game's i20 Coupe WRC reads 2.4-3.1 m² with the file's 3.54 (`notes/tyre-model.md` "The files'
+/// off) where the game's i20 Coupe WRC reads 2.4-3.1 m² with the file's 3.54 (`notes/tyre-evidence.md` "The files'
 /// downforce against these"). Applied only to a downforce an NGP file states; the devices' drag stays on the file's figure.
 pub const NGP_DOWNFORCE_LEVEL: f32 = 0.5;
 /// The loss from engine to road of a four-wheel-drive car, as a share of the engine's torque, where the source is an NGP
@@ -204,18 +214,17 @@ pub const AWD_LOSS: f32 = 0.17;
 /// Tread width, m, where a car's core states no tyre width (the fitted wheel's tread; a rally tyre's
 /// 180-205 mm). Guess.
 pub const TYRE_WIDTH: f32 = 0.20;
+/// How a viscous coupling's torque rises with the speed difference, `T ~ dw^this`, where the core rates it
+/// (`viscous_torque`): the silicone thins as it shears. A BMW 325iX centre coupling on a lathe from 30 to 220 rpm: 0.35
+/// after 2.5 s to 0.6 fresh (`r3vlimited-2020-bmw-325ix-viscous-coupler-bench`).
+pub const VISCOUS_EXPONENT: f64 = 0.5;
+/// The speed difference couplings are rated at, 100 rpm, rad/s.
+pub const VISCOUS_RATED_SPEED: f64 = 100.0 * std::f64::consts::TAU / 60.0;
 /// Viscous diff coefficient per unit of (power lock x peak engine torque), s: the coupling torque is
-/// `lock_power x peak_torque x this x (speed difference)`, N·m·s/rad of speed difference. The core has no
-/// viscous coefficient (a pack states only the lock fraction; NGP scales its viscous lock by the engine's
+/// `lock_power x peak_torque x this x (speed difference)`, N·m·s/rad of speed difference. For a core
+/// without `viscous_torque` (a pack states only the lock fraction; NGP scales its viscous lock by the engine's
 /// peak torque). Guess, tuned only as one global figure against the viscous-centre cars' launches.
 pub const VISCOUS_TIME_S: f32 = 3.0;
-/// The plane's friction levels (the test-support world; dry tarmac fine clean, the levels NGP's stage
-/// init gives that material: static 1.30, kinetic 1.04). The tyre compounds scale these by their own
-/// factors (decision 3).
-pub const PLANE_FRICTION_STATIC: f32 = 1.30;
-pub const PLANE_FRICTION_KINETIC: f32 = 1.04;
-/// The plane's material tag and class: tarmac.
-pub const PLANE_TAG: u32 = 2;
 /// The body's collision box (contract item 5; the core states no collision shape, NGP's boxes stay in `ngp.*`),
 /// built from the wheels at init: the box runs this far past the tyres' fore and aft edges (a rally car's
 /// overhangs less the tyre, about 0.4-0.5 m), m. Guess.

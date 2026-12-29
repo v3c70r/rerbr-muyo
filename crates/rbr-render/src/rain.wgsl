@@ -5,11 +5,6 @@
 // a pixel wide and fainter by the same share, so far rain thins out instead of thickening. Depth-tested against the
 // frame. Rain takes the sky's colour (a drop mostly refracts the sky), snow the stage's light.
 
-// Linear colour (`linear` in `particles.wgsl`).
-fn linear(colour: vec3<f32>) -> vec3<f32> {
-    return pow(max(colour, vec3<f32>(0.0)), vec3<f32>(2.2));
-}
-
 // The two layers of drops about the eye, metres: a near box and a sparser far one, with how far below the eye each
 // starts and the distances its drops fade in and out over.
 const NEAR_BOX: vec3<f32> = vec3<f32>(24.0, 16.0, 24.0);
@@ -40,7 +35,7 @@ const SHUTTER: f32 = 1.0 / 60.0;
 // The narrowest a streak is drawn, pixels.
 const LEAST_WIDTH: f32 = 1.2;
 // The drift the wind gives falling drops, m/s.
-const DRIFT: vec2<f32> = vec2<f32>(0.92, 0.39) * 1.2;
+const DRIFT: vec2<f32> = WIND * 1.2;
 
 fn hash3(n: u32) -> vec3<f32> {
     var x = n * 747796405u + 2891336453u;
@@ -50,6 +45,11 @@ fn hash3(n: u32) -> vec3<f32> {
     v = v ^ (v >> vec3<u32>(16u));
     return vec3<f32>(v & vec3<u32>(0xffffffu)) / 16777216.0;
 }
+
+const CORNERS = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 1.0),
+    vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+);
 
 struct Out {
     @builtin(position) clip: vec4<f32>,
@@ -127,11 +127,7 @@ fn vs_rain(@builtin(vertex_index) corner: u32, @builtin(instance_index) index: u
     let rain_opacity = RAIN_OPACITY * sqrt(dwell) * mix(0.5, 1.0, more.y) * mix(0.45, 1.3, amount);
     let opacity = select(rain_opacity, SNOW_OPACITY * dwell, snow);
     // Corners: two triangles from the head (y 0) to the tail (y 1), half a width out at each end and side.
-    let corners = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 1.0),
-        vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
-    );
-    let c = corners[corner];
+    let c = CORNERS[corner];
     let end = select(head, tail, c.y > 0.5);
     let pixel = mix(a, b, c.y) + side * c.x * drawn * 0.5 + direction * (c.y * 2.0 - 1.0) * drawn * 0.5;
     let ndc = vec2<f32>(pixel.x * effects.screen.z * 2.0 - 1.0, 1.0 - pixel.y * effects.screen.w * 2.0);
@@ -161,7 +157,7 @@ fn fs_rain(v: Out) -> @location(0) vec4<f32> {
     let along = smoothstep(0.0, 0.15, v.at.y) * (1.0 - smoothstep(0.7, 1.0, v.at.y));
     let shape = select(across * mix(0.4, 1.0, along), across * smoothstep(0.0, 0.5, v.at.y) * (1.0 - smoothstep(0.5, 1.0, v.at.y)), snow);
     let alpha = clamp(v.colour.a * shape, 0.0, 1.0);
-    return vec4<f32>(linear(v.colour.rgb) * alpha, alpha);
+    return vec4<f32>(to_linear(v.colour.rgb) * alpha, alpha);
 }
 
 // The rain mist (ours): the veil of fine rain between the eye and what it sees, as a fullscreen draw over the frame's
@@ -220,5 +216,22 @@ fn fs_mist(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
     let near = min(metres, MIST_LAMP_SPAN);
     let lit = colour + 0.15 * lamp_glow(lamps_at(effects.eye.xyz + direction * near));
     let near_cover = (1.0 - exp(-density * near)) * MIST_COVER;
-    return vec4<f32>(linear(colour) * cover + (linear(lit) - linear(colour)) * near_cover, cover);
+    return vec4<f32>(to_linear(colour) * cover + (to_linear(lit) - to_linear(colour)) * near_cover, cover);
+}
+
+// Snow clumps and breaking water sheets share the launch record and lighting.
+struct Hit {
+    @location(0) origin: vec4<f32>,
+    @location(1) velocity: vec4<f32>,
+    @location(2) side: vec4<f32>,
+    @location(3) up: vec4<f32>,
+}
+
+fn spray_light(world: vec3<f32>, sun: f32, sky: f32) -> vec3<f32> {
+    let lamps = lamp_glow(lamps_at(world));
+    let direct = sun * sun_reach(world);
+    if (effects.day_sky.w > 0.0) {
+        return particle_daylight(sky, direct, lamps);
+    }
+    return to_linear(effects.ambient.rgb * sky + effects.sun_colour.rgb * direct + lamps);
 }

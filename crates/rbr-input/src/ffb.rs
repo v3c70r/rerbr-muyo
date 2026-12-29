@@ -24,6 +24,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rbr_gameplay::ffb::{self, Settings, MAX_MAGNITUDE};
+use rbr_recording::realtime::{FORCE_SURFACE, FORCE_TYRES};
 use sdl3_sys::error::SDL_GetError;
 use sdl3_sys::haptic::*;
 use sdl3_sys::init::{SDL_InitSubSystem, SDL_QuitSubSystem, SDL_INIT_HAPTIC, SDL_INIT_JOYSTICK};
@@ -72,8 +73,8 @@ pub struct Options {
     /// force is always the line, whatever this says ([`Options::physical`]).
     pub tyres: bool,
     /// The ground's texture under the front tyres added to the force from the tyres (the launcher's Settings >
-    /// Experimental; `rbr-standalone --ffb-surface`, a trial); nothing without [`Options::tyres`] on NGP's drives,
-    /// on the physical car's alone.
+    /// Experimental; `rbr-standalone --ffb-surface`, a trial); nothing without [`Options::tyres`], and nothing on
+    /// the physical car.
     pub surface: bool,
     /// This drive is the physical car's (`--physics physical`; the viewer reads it from the live command, never the
     /// settings file): its force is always the tyres', a straight line ([`Model::linearity`]), and
@@ -106,7 +107,7 @@ impl Options {
     /// The `[ffb]` section of `text` (the launcher's settings file); the defaults for whatever it leaves out.
     pub fn parse(text: &str) -> Options {
         let mut out = Options::default();
-        let sections = rbr_formats::ini::parse(text).unwrap_or_default();
+        let sections = rbr_formats::ini::sections(text);
         let Some(section) = sections.iter().find(|s| s.name == "ffb") else {
             return out;
         };
@@ -187,7 +188,7 @@ impl Options {
 
 /// The wheel's force model (the launcher's Settings > Experimental, the pause menu's Force feedback page): NGP's
 /// force, or the front tyres' (`rbr-standalone --ffb-tyres`, each car's own levers) and the road's texture
-/// (`--ffb-surface`), that only with the tyres' (on the physical car, which has no other force, alone).
+/// (`--ffb-surface`), that only with the tyres' and not on the physical car, whose force has the road's bumps.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Model {
     pub tyres: bool,
@@ -200,7 +201,6 @@ pub struct Model {
 impl Model {
     /// The live process's FORCE bits (`rbr_recording::realtime::FORCE`).
     pub fn bits(self) -> u32 {
-        use rbr_recording::realtime::{FORCE_SURFACE, FORCE_TYRES};
         [(self.tyres, FORCE_TYRES), (self.surface, FORCE_SURFACE)]
             .into_iter()
             .filter(|(on, _)| *on)
@@ -256,7 +256,7 @@ pub const CARS_SECTION: &str = "ffb_cars";
 impl CarSensitivity {
     /// The cars' sensitivities in `text` (a whole settings file); a malformed line is left out.
     pub fn parse(text: &str) -> CarSensitivity {
-        let sections = rbr_formats::ini::parse(text).unwrap_or_default();
+        let sections = rbr_formats::ini::sections(text);
         let values = |value: &str| -> Option<[i32; 3]> {
             let values: Vec<i32> = value.split(',').map(|v| v.trim().parse().ok()).collect::<Option<_>>()?;
             values.try_into().ok()
@@ -481,10 +481,12 @@ pub mod load {
         }
     }
 
-    /// The fewest seconds of a car's load the page gives advice from.
-    pub const ADVICE_SECONDS: f32 = 20.0;
-    /// From this share maxed out the wheel maxes out often.
-    pub const OFTEN: f32 = 0.05;
+    /// The fewest seconds of a car's load the page gives advice from: from 20 s of a drive the suggestion was within
+    /// 15 % of the whole drive's 47-100 % of the time, from 60 s 73-100 % (`notes/ngp.md` "Force feedback").
+    pub const ADVICE_SECONDS: f32 = 60.0;
+    /// From this share maxed out the wheel maxes out often. Of all the driving: 4.5 % of it was 13 % of the hard
+    /// cornering, where the force should tell the grip.
+    pub const OFTEN: f32 = 0.03;
     /// Below this times the suggested percentage the player's usual cornering sits high in the wheel's range; above
     /// [`HIGH`] times it, the cornering uses little of the range. Between them the usual cornering (the load's 90th
     /// percentile) takes 0.53-0.78 of the wheel's force, `1 - 0.35^(1/r)` at `r` times the suggestion, so a player near
@@ -558,7 +560,7 @@ pub const LOAD_SECTION: &str = "ffb_load";
 impl Loads {
     /// The loads in `text` (a whole settings file); a malformed line is left out.
     pub fn parse(text: &str) -> Loads {
-        let sections = rbr_formats::ini::parse(text).unwrap_or_default();
+        let sections = rbr_formats::ini::sections(text);
         let entry = |key: &str, value: &str| {
             let (car, surface) = key.rsplit_once(' ')?;
             let surface = SURFACES.iter().position(|s| *s == surface.trim())?;
@@ -690,13 +692,12 @@ impl Session {
         self.write(|file| rbr_formats::ini::set_value(file, "ffb", "smoothing", &value));
     }
 
-    /// Sets the force model and writes its switches to the file's `[ffb]`; a physical drive's page changes the
-    /// texture alone, so `tyres` (NGP's setting) is left as it is.
+    /// Sets the force model and writes its switches to the file's `[ffb]`; a physical drive's page has none to change.
     pub fn set_model(&mut self, model: Model) {
         (self.model, self.linearity) = (model, model.linearity());
-        let switches = [("tyres", model.tyres, !model.physical), ("surface", model.surface, true)];
+        let switches = [("tyres", model.tyres), ("surface", model.surface)];
         self.write(|file| {
-            switches.into_iter().filter(|(_, _, store)| *store).fold(file.to_owned(), |file, (key, on, _)| {
+            switches.into_iter().fold(file.to_owned(), |file, (key, on)| {
                 rbr_formats::ini::set_value(&file, "ffb", key, &u8::from(on).to_string())
             })
         });
@@ -748,8 +749,7 @@ impl Session {
     /// Writes `change` of the file as it is now.
     fn write(&self, change: impl FnOnce(&str) -> String) {
         let Some(path) = &self.path else { return };
-        let file = std::fs::read_to_string(path).unwrap_or_default();
-        if let Err(e) = std::fs::write(path, change(&file)) {
+        if let Err(e) = rbr_formats::saves::edit_text(path, change) {
             eprintln!("viewer: {}: {e}", path.display());
         }
     }
@@ -758,7 +758,7 @@ impl Session {
 /// The sensitivities a live command (`viewer --live`'s) starts NGP's car with: its `--ffb-sensitivity G,T,S`, else
 /// 100 each.
 pub fn started(command: &[String]) -> [i32; 3] {
-    let given = command.iter().position(|a| a == "--ffb-sensitivity").and_then(|k| command.get(k + 1));
+    let given = rbr_recording::replay::value(command, "--ffb-sensitivity");
     let values = given.and_then(|v| v.split(',').map(|w| w.trim().parse().ok()).collect::<Option<Vec<i32>>>());
     values.and_then(|v| v.try_into().ok()).unwrap_or([100; 3])
 }
@@ -1563,9 +1563,9 @@ mod tests {
     fn the_advice_rules_go_in_order() {
         use load::Advice;
         let mut l = Load::default();
-        l.add(40.0, 15.0);
-        assert_eq!(load::advice(&l, 100, 0, SENSITIVITY_RANGE), Advice::DriveMore(15.0));
-        l.add(40.0, 15.0);
+        l.add(40.0, 45.0);
+        assert_eq!(load::advice(&l, 100, 0, SENSITIVITY_RANGE), Advice::DriveMore(45.0));
+        l.add(40.0, 45.0);
         // The p90 is x 42.5: suggested 100 %. 0.7 and 1.4 times it are 70 and 140.
         assert_eq!(load::suggested(&l, 0, SENSITIVITY_RANGE), Some(100));
         assert_eq!(load::advice(&l, 65, 0, SENSITIVITY_RANGE), Advice::High(0.0, 100), "high, rarely maxed out");
@@ -1574,9 +1574,9 @@ mod tests {
         assert_eq!(load::advice(&l, 145, 0, SENSITIVITY_RANGE), Advice::Lower(100));
         // x 42.5 maxes out at 30 %: raise, whatever else.
         assert_eq!(load::advice(&l, 30, 0, SENSITIVITY_RANGE), Advice::Raise(1.0, 100));
-        // 5 % maxed out (x 397.5 at 200 %) is often; just under is not.
+        // A share of OFTEN maxed out (x 397.5 at 200 %) is often; just under is not.
         let mut edge = l.clone();
-        edge.tenths[79] = 300.0 * load::OFTEN / (1.0 - load::OFTEN) * 1.001;
+        edge.tenths[79] = 900.0 * load::OFTEN / (1.0 - load::OFTEN) * 1.001;
         assert!(matches!(load::advice(&edge, 200, 0, SENSITIVITY_RANGE), Advice::Raise(_, _)));
         edge.tenths[79] *= 0.9;
         assert!(!matches!(load::advice(&edge, 200, 0, SENSITIVITY_RANGE), Advice::Raise(_, _)));
@@ -1708,17 +1708,13 @@ mod tests {
         let options = Options::parse(&std::fs::read_to_string(&path).unwrap());
         assert_eq!((options.smoothing, options.settings.strength), (8, 0.35));
         // And the force model, with the tyres' a straight line.
-        let model = super::Model { tyres: true, surface: true, physical: false };
+        let model = super::Model { tyres: true, surface: true, ..Default::default() };
         session.set_model(model);
         let options = Options::parse(&std::fs::read_to_string(&path).unwrap());
         assert_eq!((options.model(), options.smoothing, session.linearity), (model, 8, 100));
-        // A physical drive's force is the line with the switch off too, and its page leaves `tyres` as it was.
-        let physical = super::Model { tyres: false, surface: true, physical: true };
+        // A physical drive's force is the line with the switch off too.
         assert_eq!((super::Model { physical: true, ..Default::default() }).linearity(), 100);
         assert_eq!(super::Model::default().linearity(), 0);
-        session.set_model(physical);
-        let options = Options::parse(&std::fs::read_to_string(&path).unwrap());
-        assert_eq!((session.linearity, options.tyres, options.surface), (100, true, true));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

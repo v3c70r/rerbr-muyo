@@ -18,7 +18,6 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::io::Read;
 use std::rc::Rc;
 
 use crate::StageData;
@@ -91,6 +90,17 @@ pub(crate) const CAR_PARTS: [CarPart; 13] = [
     part("CAR_BODY", None, 0, 5, 0x101),
 ];
 
+/// The air's temperature where none is given, °C: a mild stage day.
+pub const AIR_TEMP: f32 = 20.0;
+/// The road's over the air's where none is given, °C.
+pub const ROAD_OVER_AIR: f32 = rerbr_tyre_model::tread::ROAD_OVER_AIR as f32;
+/// What the physical car's tyres start at where nothing is given, °C (user decision 2026-12-23): the WRC's limit, heating
+/// devices above 35 °C are prohibited (2026 WRC Sporting Regulations, art. 13.1.3).
+pub const TYRE_TEMP: f32 = 35.0;
+/// What they start at in a rally school lesson, °C: preheated, as the launcher's 60 °C, so the lessons' times stay as
+/// easy to make as on tyres in their working window (user decision 2026-12-24).
+pub const SCHOOL_TYRE_TEMP: f32 = 60.0;
+
 /// The race the boot loads (lead decision 3a: a typed race configuration its caller fills, from a drive's `.auto` or
 /// the launcher): `IRBRGame::StartGame`'s map, car and tyre, and the settings the game takes from its menus.
 #[derive(Clone, Debug)]
@@ -102,6 +112,14 @@ pub struct Race {
     pub car: u32,
     /// `StartGame`'s tyre (`TyreType04`, 0x566250's index): 0-2 tarmac, 3-5 gravel, 6 snow.
     pub tyre: u32,
+    /// The physical car's air and road temperatures (`--air-temp`, `--road-temp`) and what its tyres start at
+    /// (`--tyre-temp`), °C.
+    pub air_temp: f32,
+    pub road_temp: f32,
+    pub tyre_temp: f32,
+    /// The shares of the physical car's treads worn off at the start (`--tyre-wear`; LF, RF, LR, RR): a championship's
+    /// stages since the last service, 0 new.
+    pub tyre_wear: [f32; 4],
     /// The menu's race options: the damage level, the driver aids and the weather preset (`rbr_gameplay::race_options`).
     pub options: RaceOptions,
     /// The surface of the map's car files (`E14_4a1330`, [`surface`]); a community stage's own (`rsf::Surface`).
@@ -124,12 +142,10 @@ pub struct Race {
     /// An NGP car pack read in place of the slot's physics folder: what RSF copies to `Physics/<dir>/` before the
     /// game loads the slot, which is `car` (`car_pack::SLOT`). Its model comes through `Data::with_car`.
     pub car_source: Option<CarSource>,
-    /// The player's setup file's root group (`%sSetups/<name>.lsp`, `rbr_gameplay::setup`), walked on the setup after
+    /// The player's NGP setup file's root group (`%sSetups/<name>.lsp`, `rbr_gameplay::setup`), walked on the setup after
     /// the default file as the game's loader layers it; none for the default setup.
     pub setup: Option<Vec<Node>>,
-    /// The player's setup as the car spec's own (`--setup FILE.json`: a patch over the car's core and variant): the
-    /// physical car applies it directly; `setup` then holds its NGP text (`rbr_ngp_car::player::ngp_setup_text`), which
-    /// NGP's boot and the experimental physics take.
+    /// The physical car's setup (`--setup FILE.json`: a patch over the car's core and variant).
     pub spec_setup: Option<rbr_car_spec::car::Setup>,
     /// The damage a championship carries into this stage (`rbr_gameplay::car_damage`); none for a fresh car.
     pub damage: Option<CarriedDamage>,
@@ -142,13 +158,17 @@ pub struct Race {
     /// Whether the boot keeps the tyre lab's footprint spans for `--tyre-image` (`Runner::keep_tyre_image`): a
     /// capture, no game setting.
     pub keep_tyre_image: bool,
+    /// Whether the boot builds the stage's water map (`rerbr_water`, `notes/water.md`): ours, for the physical car,
+    /// which reads it. A dry road builds none.
+    pub water_map: bool,
+    /// The physical car's set of tyres, `tyre` a kind of it (`Profile::tyres`).
+    pub tyre_set: rerbr_tyre_model::catalogue::Set,
 }
 
-/// An added car: its spec, the walk's input for the car's files (`notes/car-model.md`, C5), with the tyres it runs on
-/// and the pack it came from. A car that comes from a spec (`--car-spec --car-model`) has no pack: `pack` is `None`
-/// and `name` is the spec's car name. The walk reads no pack file: the pack stays for what lies outside the physics
-/// files (the physical car's import, the car's name). A retail slot car has no source: the boot imports its
-/// physics folder as a spec (`car_spec::retail`).
+/// An added car: its pack, its spec and the tyres it runs on. The walk reads the pack's own files; the physical car
+/// takes the spec, which is the pack's import. A car that comes from a spec (`--car-spec --car-model`) has no
+/// pack: `pack` is `None`, `name` is the spec's car name and the walk's files are made from the spec
+/// (`rbr_ngp_car::init_nodes`). A retail slot car has no source: the walk reads its physics folder.
 #[derive(Clone, Debug)]
 pub struct CarSource {
     pub pack: Option<car_pack::Pack>,
@@ -156,11 +176,23 @@ pub struct CarSource {
     pub name: String,
     /// The folder of its `Physics/<brand>/tyres.lsp` (`car_pack::Resolved::tyre_brand`).
     pub tyre_brand: &'static str,
-    /// The car's spec, with its `ngp` namespace.
+    /// The car's spec; NGP's boot of a car with no pack needs its `ngp` namespace.
     pub car: rbr_car_spec::car::Car,
 }
 
 impl Race {
+    /// How high the car model's origin is over its spec's on our physical car, m. A pack's and a retail car's specs have the
+    /// model's own, as the game draws and collides the model there. The other specs (ours, and imports) have theirs on
+    /// the ground at the ride the car is modelled at, and their models the ground at `ground_z` (`docs/cars.md`).
+    pub fn model_origin(&self) -> f32 {
+        match &self.car_source {
+            Some(source) if source.car.source != Some(rbr_car_spec::car::Source::Ngp) => {
+                -rbr_ngp_car::geometry::Params::default().ground_z as f32
+            }
+            _ => 0.0,
+        }
+    }
+
     /// A quick race of `map` and `car` on `tyre` in `weather` under the physics archive `ngp_physics`, with the default
     /// options (aids 0/1/0/1, damage level 1, damage selection 1) and flow mode 1 (the weather's state 2).
     pub fn quick_race(map: u32, car: u32, tyre: u32, weather: Weather, ngp_physics: std::path::PathBuf) -> Race {
@@ -168,6 +200,10 @@ impl Race {
             map,
             car,
             tyre,
+            air_temp: AIR_TEMP,
+            road_temp: AIR_TEMP + ROAD_OVER_AIR,
+            tyre_temp: TYRE_TEMP,
+            tyre_wear: [0.0; 4],
             surface: surface(map),
             options: RaceOptions::default(),
             weather,
@@ -185,6 +221,8 @@ impl Race {
             ffb_sensitivity: [100; 3],
             head_gasket_durability: 1,
             keep_tyre_image: false,
+            water_map: false,
+            tyre_set: Default::default(),
         }
     }
 
@@ -351,13 +389,28 @@ fn car_model(data: &Data, race: &Race) -> Result<String, String> {
         .ok_or(format!("Cars.ini: no [Car{:02}]", race.car))
 }
 
-pub(crate) fn car_files(data: &Data, race: &Race) -> Result<CarFiles, String> {
-    if race.car > 7 {
-        return Err(format!("car {}: not a retail car", race.car));
+/// The bytes of the car's model file ([`car_model`]).
+pub(crate) fn car_model_bytes(data: &Data, race: &Race) -> Result<Vec<u8>, String> {
+    read(data, &car_model(data, race)?)
+}
+
+/// The files of NGP's `physics.rbz` that are no car's own and every car reads: the shared physics and its tyres.
+pub(crate) fn shared_physics_files(race: &Race) -> [String; 2] {
+    ["Physics/physics.lsp".into(), format!("Physics/{}/tyres.lsp", tyre_brand(race))]
+}
+
+/// The physics folder of the retail slot `car` in NGP's `physics.rbz` (`Physics/s_i2003/`, the exe's table).
+pub(crate) fn retail_dir(car: u32) -> Result<String, String> {
+    if car > 7 {
+        return Err(format!("car {car}: not a retail car"));
     }
-    let dir = rbr_formats::exe_data::u32(CAR_PHYSICS_DIRS + 4 * race.car)
+    rbr_formats::exe_data::u32(CAR_PHYSICS_DIRS + 4 * car)
         .and_then(rbr_formats::exe_data::c_str)
-        .ok_or("the exe's car folder is not text")?;
+        .ok_or_else(|| "the exe's car folder is not text".into())
+}
+
+pub(crate) fn car_files(data: &Data, race: &Race) -> Result<CarFiles, String> {
+    let dir = retail_dir(race.car)?;
     let surface = race.surface;
     let brand = tyre_brand(race);
     let model = car_model(data, race)?;
@@ -418,7 +471,6 @@ const DAMAGE_SLOTS: u32 = 0x10;
 /// The stack: the control payload at its bottom, `StepForward`'s return slot near its top.
 const STACK_LO: u32 = 0x0010_0000;
 const STACK_HI: u32 = 0x0020_0000;
-pub(crate) const STACK: std::ops::Range<u32> = STACK_LO..STACK_HI;
 const STEP_SLOT: u32 = STACK_HI - 0x1000;
 
 /// The built image and where the step starts.
@@ -472,9 +524,11 @@ pub struct Image {
     /// The `.col` image's address and size, as placed from the stage file.
     /// The entities and collision cells constructed while loading this world.
     pub entities: rbr_physics::entities::layout::Entities,
-    pub collision: rbr_physics::collision::layout::CarCollision,
+    pub collision: rbr_physics::collision::layout::SolverState,
     /// The rest of the world (the fences, the time keeper, the replay stand-in, the handover's values).
     pub world: rbr_physics::store::typed::BootWorld,
+    /// The stage's water map where the race asked for one ([`Race::water_map`]) on a damp or wet road.
+    pub water: Option<std::sync::Arc<rerbr_water::Field>>,
 }
 
 /// The collision meshes the car loader emits from the model file `model` (`bytes`): the body (id 1), then the parts.
@@ -529,35 +583,28 @@ fn read(data: &Data, path: &str) -> Result<Vec<u8>, String> {
 }
 
 /// A car file's root items by its name in the car's folder (`common.lsp`, `setups/d_gravel.lsp`).
-pub(crate) type CarFile<'a> = &'a dyn Fn(&str) -> Result<Vec<Node>, String>;
+pub(crate) type CarFile<'a> = Box<dyn Fn(&str) -> Result<Vec<Node>, String> + 'a>;
 
-/// The car's files for the race's surface from its spec (`rbr_ngp_car::init_nodes`): the race's car source's, else
-/// the retail slot's physics folder imported as a spec (`car_spec::retail`). Keyed by their name in the folder,
-/// lowercased.
-fn car_items(
-    data: &Data,
-    race: &Race,
-    files: &CarFiles,
-) -> Result<std::collections::BTreeMap<String, Vec<Node>>, String> {
-    let retail;
-    let car = match &race.car_source {
-        Some(source) => &source.car,
-        None => {
-            retail = crate::car_spec::retail(&race.archive(data, "Root/physics.rbz")?, &files.dir)?;
-            &retail
-        }
+/// The car's files: the pack's own, or the retail slot's in NGP's `physics.rbz`; a car with no pack has them made from
+/// its spec (`rbr_ngp_car::init_nodes`).
+fn car_file<'a>(data: &'a Data, race: &'a Race, files: &'a CarFiles) -> Result<CarFile<'a>, String> {
+    let Some(source) = &race.car_source else {
+        return Ok(Box::new(|rest| archive_root(data, race, "Root/physics.rbz", &format!("{}{rest}", files.dir))));
     };
-    rbr_ngp_car::init_nodes(car, race.surface).map_err(|e| format!("{}: {e}", car.name))
+    if let Some(pack) = &source.pack {
+        return Ok(Box::new(|rest| root_items(rest, &pack.read(rest)?)));
+    }
+    let trees = rbr_ngp_car::init_nodes(&source.car, race.surface).map_err(|e| format!("{}: {e}", source.name))?;
+    Ok(Box::new(move |rest| {
+        let tree = trees.get(&rest.to_ascii_lowercase()).ok_or(format!("the car's spec builds no {rest}"))?;
+        Ok(load::root(tree).ok_or(format!("{rest}: no root group"))?.to_vec())
+    }))
 }
 
-/// The car's files from `items` ([`car_items`]).
-fn from_items(
-    items: &std::collections::BTreeMap<String, Vec<Node>>,
-) -> impl Fn(&str) -> Result<Vec<Node>, String> + '_ {
-    |rest: &str| {
-        let tree = items.get(&rest.to_ascii_lowercase()).ok_or(format!("the car's spec builds no {rest}"))?;
-        Ok(load::root(tree).ok_or(format!("{rest}: no root group"))?.to_vec())
-    }
+/// The root items of a physics file's `bytes`.
+fn root_items(name: &str, bytes: &[u8]) -> Result<Vec<Node>, String> {
+    let file = lsp::parse(&String::from_utf8_lossy(bytes)).map_err(|e| format!("{name}: {e:?}"))?;
+    Ok(load::root(&file).ok_or(format!("{name}: no root group"))?.to_vec())
 }
 
 /// The root items of the physics file `name`: a car file (under the car's folder) from `car`, `prime.lsp` from its
@@ -566,7 +613,7 @@ fn lsp_root(
     data: &Data,
     race: &Race,
     files: &CarFiles,
-    car: CarFile,
+    car: &CarFile,
     archive: &str,
     name: &str,
 ) -> Result<Vec<Node>, String> {
@@ -582,15 +629,12 @@ fn archive_root(data: &Data, race: &Race, archive: &str, name: &str) -> Result<V
     if name == "Misc/prime.lsp" {
         return Ok(load::root(&rbr_formats::prime_lsp::nodes()).ok_or(format!("{name}: no root group"))?.to_vec());
     }
-    let path = race.archive(data, archive)?;
-    let mut zip = rbz::open(&path).map_err(|e| format!("{archive}: {e}"))?;
-    let mut text = String::new();
-    rbz::by_name_in(&path, &mut zip, name)
-        .map_err(|e| format!("{archive}/{name}: {e}"))?
-        .read_to_string(&mut text)
-        .map_err(|e| format!("{archive}/{name}: {e}"))?;
-    let file = lsp::parse(&text).map_err(|e| format!("{name}: {e:?}"))?;
-    Ok(load::root(&file).ok_or(format!("{name}: no root group"))?.to_vec())
+    root_items(name, &archive_bytes(data, race, archive, name)?)
+}
+
+/// The bytes of the file `name` in the game's `archive` ([`Race::archive`]).
+pub(crate) fn archive_bytes(data: &Data, race: &Race, archive: &str, name: &str) -> Result<Vec<u8>, String> {
+    rbz::read_from(&race.archive(data, archive)?, name)
 }
 
 /// The car placement `part` at `at` (its handle, the registry index `index`, the damage handler `hook`), as the car
@@ -671,12 +715,12 @@ pub(crate) struct Walked {
 /// The physics files' walk (prime, `physics.lsp`, the car's common and surface files), then the setup's (the car's
 /// default, the school's, the player's) and the options' (the tyre brand's `tyres.lsp`, the car's options), as the
 /// game's loader runs them, into the walk's own records at the boot heap's next addresses (`next`). The car's files
-/// come from `car` (the boot's: its spec's, [`car_items`]).
+/// come from `car` ([`car_file`]).
 pub(crate) fn walk(
     data: &Data,
     race: &Race,
     car_files: &CarFiles,
-    car: CarFile,
+    car: &CarFile,
     next: &Rc<Cell<u32>>,
 ) -> Result<Walked, String> {
     let mut records = rbr_physics::store::records::Records::default();
@@ -812,9 +856,9 @@ fn build_with(data: &Data, stage_name: &str, app_state: u32, race: &Race, with_c
     // The physics definition and the registry's definitions, from the physics files, then the car's setups (the
     // owners, their files): the walk's records (`store::records`), taken into the boot store after it.
     let files = if with_car { Some(car_files(data, race)?) } else { None };
-    let items = files.as_ref().map(|files| car_items(data, race, files)).transpose()?;
-    let Walked { records, registry, def, complete, options } = match (&files, &items) {
-        (Some(files), Some(items)) => walk(data, race, files, &from_items(items), &heap.next)?,
+    let car = files.as_ref().map(|files| car_file(data, race, files)).transpose()?;
+    let Walked { records, registry, def, complete, options } = match (&files, &car) {
+        (Some(files), Some(car)) => walk(data, race, files, car, &heap.next)?,
         _ => walk_world(&heap.next)?,
     };
     built.push(("registry entries", registry.entries().len() as u64));
@@ -941,6 +985,10 @@ fn build_with(data: &Data, stage_name: &str, app_state: u32, race: &Race, with_c
     let (wear, wetness) = race.weather.mat_words();
     let typed_materials =
         stage::load_materials(&mut mem, track_state, mat_image, &mat, wear.as_bytes(), wetness.as_bytes());
+    let water = match rerbr_water::Setting::of_mat_words(wear, wetness) {
+        Some(setting) if race.water_map => Some(water_map(stage_name, &col, &mat, &track, setting)?),
+        _ => None,
+    };
     let drive_line = mem.u32(car_body::layout::DRIVE_LINE);
     let typed_stage = std::sync::Arc::new(rbr_physics::stage::typed::Stage {
         line: typed_line,
@@ -1106,7 +1154,7 @@ fn build_with(data: &Data, stage_name: &str, app_state: u32, race: &Race, with_c
         damage_carried: race.damage.as_ref().map(|carried| carried.words().collect()),
         damage_level: race.damage_level(),
     };
-    let typed_collision = collision::CarCollision::new_at_boot(
+    let typed_collision = collision::SolverState::new_at_boot(
         &view,
         collision::CollisionImage::of_scratch(singletons.step_scratch).solver,
         cells,
@@ -1117,7 +1165,6 @@ fn build_with(data: &Data, stage_name: &str, app_state: u32, race: &Race, with_c
 
     // The step's stack, in the pages: the route covers it until the boot's end (`Runner::end_boot`).
     rbr_physics::mem::Backend::write(&pages, STACK_LO, &vec![0; (STACK_HI - STACK_LO) as usize]);
-    rbr_physics::mem::frame_reads::start(STACK);
     built.push(("boot heap bytes", u64::from(heap.next.get() - HEAP_BASE)));
     let regions = regions(&store, &heap.built.borrow());
     Ok(Image {
@@ -1151,7 +1198,32 @@ fn build_with(data: &Data, stage_name: &str, app_state: u32, race: &Race, with_c
         entities: typed_entities,
         collision: typed_collision,
         world,
+        water,
     })
+}
+
+/// The stage's water map in `setting` from its `.col` and `.mat`, along the drive line of `track`, under its trees
+/// (`rerbr_water::build`).
+fn water_map(
+    stage_name: &str,
+    col: &[u8],
+    mat: &[u8],
+    track: &trk::TrkFile,
+    setting: rerbr_water::Setting,
+) -> Result<std::sync::Arc<rerbr_water::Field>, String> {
+    use rbr_formats::{col, mat};
+    let started = std::time::Instant::now();
+    let col = col::parse(col).map_err(|e| format!("{stage_name}.col: {e:?}"))?;
+    let mat = mat::parse(mat).map_err(|e| format!("{stage_name}.mat: {e:?}"))?;
+    let field = rerbr_water::build(&col, &mat, Some(track), setting);
+    eprintln!(
+        "water map: {stage_name} {:?} {:?}, {} tiles in {:.2?}",
+        setting.level,
+        setting.wear,
+        field.tiles().len(),
+        started.elapsed()
+    );
+    Ok(std::sync::Arc::new(field))
 }
 
 /// `CCar::UpdateA720(seed)` on the boot's car, as the setup's emit runs it, from below the step's
@@ -1252,15 +1324,6 @@ pub fn ngp_init(
 }
 
 /// The stage of a boot without a car as the runner holds it: the entities and the definitions the queries read.
-pub fn world_of(image: &Image, mem: &Mem) -> rbr_physics::step::runner::World {
-    rbr_physics::step::runner::World {
-        entities: image.entities.clone(),
-        defs: rbr_physics::store::defs::Defs::world(mem, &image.store.view(), image.solid_defs.clone()),
-        start: image.start,
-        drive_line: image.drive_line,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1320,15 +1383,17 @@ mod tests {
         })
     }
 
-    /// C5's proof: the walk from a car's spec (`car_spec::retail`, or a pack's import) makes the records the walk from
-    /// its files makes, byte for byte, with the same registry: every retail slot and every pack in `RBR_RSF`'s
-    /// `rsfdata/cars`, on the three surfaces.
+    /// The walk of a car made from its spec (a car with no pack: AC's, the Golf) is the walk of its files, byte for byte
+    /// with the same registry, where both exist: every retail slot (`rbr_ngp_car::import_retail`) and every pack in
+    /// `RBR_RSF`'s `rsfdata/cars` (its import), on the three surfaces.
     #[test]
     fn the_walk_from_the_spec_is_the_walk_from_the_files() {
         let (Some(data), Some(archive)) = (Data::from_env(), std::env::var_os("RBR_NGP_PHYSICS")) else {
             eprintln!("skipping: RBR_DATA or RBR_NGP_PHYSICS not set");
             return;
         };
+        // The walk alone, without the boot that loads NGP's key names.
+        rbr_formats::ngp::load(&data).unwrap();
         let archive = std::path::PathBuf::from(archive);
         let packs: Vec<car_pack::Pack> = std::env::var_os("RBR_RSF")
             .map(|rsf| std::path::PathBuf::from(rsf).join("rsfdata/cars"))
@@ -1339,36 +1404,19 @@ mod tests {
                 paths.iter().filter_map(|p| car_pack::Pack::open(p).ok()).collect()
             })
             .unwrap_or_default();
-        let walked = |race: &Race, car: CarFile| {
-            let files = car_files(&data, race)?;
-            walk(&data, race, &files, car, &Rc::new(Cell::new(HEAP_BASE)))
-        };
-        // The boot's walk: the car's files from its spec.
-        let from_spec = |race: &Race| {
-            let items = car_items(&data, race, &car_files(&data, race)?)?;
-            let walk = walked(race, &from_items(&items));
-            walk
-        };
-        // The walk from the car's files themselves: a pack's, else the retail folder's in the archive.
         let from_files = |race: &Race| {
-            let dir = car_files(&data, race)?.dir;
-            let read = |rest: &str| -> Result<Vec<Node>, String> {
-                let bytes = match race.car_source.as_ref().and_then(|c| c.pack.as_ref()) {
-                    Some(pack) => pack.read(rest)?,
-                    None => {
-                        let mut zip = rbz::open(&archive).map_err(|e| e.to_string())?;
-                        let mut bytes = Vec::new();
-                        rbz::by_name(&mut zip, &format!("{dir}{rest}"))
-                            .map_err(|e| format!("{dir}{rest}: {e}"))?
-                            .read_to_end(&mut bytes)
-                            .map_err(|e| e.to_string())?;
-                        bytes
-                    }
-                };
-                let file = lsp::parse(&String::from_utf8_lossy(&bytes)).map_err(|e| format!("{rest}: {e:?}"))?;
-                Ok(load::root(&file).ok_or(format!("{rest}: no root group"))?.to_vec())
+            let files = car_files(&data, race)?;
+            let car = car_file(&data, race, &files)?;
+            walk(&data, race, &files, &car, &Rc::new(Cell::new(HEAP_BASE)))
+        };
+        // The same car with no pack: its files are made from its spec.
+        let from_spec = |race: &Race| {
+            let car = match &race.car_source {
+                Some(source) => source.car.clone(),
+                None => rbr_ngp_car::import_retail(&archive, &retail_dir(race.car)?)?,
             };
-            walked(race, &read)
+            let source = CarSource { pack: None, name: car.name.clone(), tyre_brand: tyre_brand(race), car };
+            from_files(&Race { car_source: Some(source), ..race.clone() })
         };
         // The compare tells two cars apart.
         let slot = |car| {

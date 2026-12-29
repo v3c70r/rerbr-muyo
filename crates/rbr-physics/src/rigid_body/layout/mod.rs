@@ -16,25 +16,22 @@ pub use crate::rigid_body::solid_contacts::{
     contact_vote, contact_worker, impulse_tail, ring_append, HookCall, ImpulseTailCalls,
 };
 pub use crate::rigid_body::solid_rows::{
-    body_rotate_rows, clamp_velocity_along, def_flag, fold_body_rows, point_velocity_at, quat_diff_body_rows,
-    quat_plus_body_rows, quat_transform_body_rows, response_combine_at, rows_to_body, scale_add_rows,
-    solid_inverse_mass, solid_response, transform_body_rows, transform_body_rows3,
+    clamp_velocity_along, def_flag, point_velocity_at, response_combine_at, scale_add_rows, solid_inverse_mass,
+    solid_response,
 };
 pub use crate::rigid_body::solid_window::{
     refresh_and_reset, refresh_state_rotation, scratch_accumulate, solid_advance_rest, solid_back_step,
     solid_window_start,
 };
 pub(crate) use contacts::HALF;
-pub use contacts::{
-    contact_count, contact_list, contact_record, impulse_tail_frame, load_contact, ImpulseTailFrame, CONTACT_LIST,
-};
+pub use contacts::{contact_record, impulse_tail_frame, load_contact, ImpulseTailFrame, CONTACT_LIST};
 pub use mem_store::SolidWords;
 pub use rest::{solid_filing, solid_filing_with, solid_sleep, solid_soften, solid_wake, RestHost, VerySoftHost};
 pub use scratch_state::{
     clear_vec, scratch_reset_after_entity, store_scratch_base_init, store_scratch_reset, walk_children, CELL_LINK,
     SCRATCH_VTABLE,
 };
-pub use sleep_body::{state_owner, Body, Def, ParentFrame};
+pub use sleep_body::{Body, Def, ParentFrame};
 pub use solid_ctor::{
     construct_def, construct_solid, construct_state, new_def, new_solid, place_solid, PlaceHost, SolidCtorHost,
     DEF_SIZE, SOLID_SIZE, SOLID_VTABLE,
@@ -79,17 +76,12 @@ pub const ACCEL_LINEAR_FILT: u32 = 0x250;
 pub const ACCEL_ANGULAR_FILT: u32 = 0x260;
 pub const STEP_FLAGS: u32 = 0x3b4;
 
-/// `CSolid::CDef` members the ports read (rbr-recomp `notes/physics/rigid-body.md` 2a).
-/// The local-inverse-inertia vector tweak's header word (`vecLocalInverseInertiaDiagonal` at `+0x120`, its gate;
-/// the diagonal's lanes are at `+0x130`).
-pub const DEF_INERTIA_GATE: u32 = 0x120;
-pub const DEF_LOCAL_INVERSE_INERTIA: u32 = 0x130;
-pub const DEF_INVERSE_MASS: u32 = 0x16c;
-pub const DEF_SLEEPABLE: u32 = 0x1ac;
-pub const DEF_SLEEP_DELAY: u32 = 0x1bc;
-pub const DEF_LINEAR_SLEEP_VELOCITY: u32 = 0x1cc;
-pub const DEF_ANGULAR_SLEEP_VELOCITY: u32 = 0x1dc;
-pub const DEF_VERY_SOFT: u32 = 0x1ec;
+/// `CSolid::CDef` members the ports read (rbr-recomp `notes/physics/rigid-body.md` 2a), defined with
+/// [`Def`](rbr_world::store::defs::Def) in `rbr-world`.
+pub use rbr_world::store::defs::{
+    DEF_ANGULAR_SLEEP_VELOCITY, DEF_INERTIA_GATE, DEF_INVERSE_MASS, DEF_LINEAR_SLEEP_VELOCITY,
+    DEF_LOCAL_INVERSE_INERTIA, DEF_SLEEPABLE, DEF_SLEEP_DELAY, DEF_VERY_SOFT,
+};
 
 /// Bit 0x8 of the body flags (`+0x60`, bit 3; named by use, the meaning beyond these uses is open): the force pass runs
 /// the contact list step (`BigB`), which retires kind-200 records on such a body; the integrator clears the slow

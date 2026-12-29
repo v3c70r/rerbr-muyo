@@ -1,13 +1,13 @@
 //! The stall rule on the synthetic car (`tests/common`), bare (no aids): the engine dies when the clutch drags it under
 //! 0.4 of idle ([`rerbr_car_physics::defaults::STALL_SPEED_FRACTION`]), stays dead under any throttle, and starts again
-//! only on the player's ignition (the control's aux bit), held as NGP's starter takes it: more than 0.5 s and at most
-//! 2.5 s from the ignition last clear.
+//! when the wheels turn it over half of idle (a push start, forwards only) or on the player's ignition (the control's aux bit), held as
+//! NGP's starter takes it: more than 0.5 s and at most 2.5 s from the ignition last clear.
 
 use rerbr_car_contract::{CarControl, CarPhysics};
-use rerbr_car_physics::support::FlatPlane;
+use rerbr_car_physics::support::{placed_pose, FlatPlane};
 use rerbr_car_physics::Car;
 
-mod common;
+use crate::common;
 
 /// The live game's step, 1/720 s.
 const DT: f32 = 1.0 / 720.0;
@@ -154,6 +154,69 @@ fn a_running_engine_is_not_disturbed_by_the_ignition(engine: &str) {
     assert!((rig.engine() - idle).abs() < 0.1 * idle);
 }
 
+fn rolling_wheels_push_start_a_stalled_engine_and_it_pulls_again(engine: &str) {
+    // Rolling at 40 km/h in fourth, the clutch up, braked until the engine dies.
+    let mut rig = Rig::new(engine);
+    let idle = rig.car.idle_speed();
+    let take = |gear| CarControl { flags: 0x04, gear: Some(gear), ..FREE };
+    let mut pose = placed_pose(&rig.car);
+    pose.velocity = [0.0, -40.0 / 3.6, 0.0];
+    rig.car.place(pose);
+    rig.run(DT, take(4));
+    rig.run(1.0, FREE);
+    assert_eq!(rig.car.drive().gear, 4);
+    let mut braked = 0.0;
+    while rig.engine() > 0.39 * idle {
+        rig.run(DT, CarControl { brake: 0.3, ..FREE });
+        braked += DT;
+        assert!(braked < 10.0, "fourth does not stall it: {} rpm at {} km/h", rig.engine() * RPM, rig.kmh());
+    }
+    // The clutch in and second, the throttle open: free of the wheels it does not start by itself.
+    let pressed = CarControl { throttle: 1.0, clutch: 1.0, ..FREE };
+    rig.run(DT, CarControl { clutch: 1.0, ..take(2) });
+    rig.run(0.5, pressed);
+    assert_eq!(rig.car.drive().gear, 2);
+    assert!(rig.engine() < 0.4 * idle, "free of the wheels it started: {} rpm", rig.engine() * RPM);
+    let rolling = rig.kmh();
+    // The clutch up: second turns the engine over fast enough, it fires and pulls the car away.
+    rig.run(2.0, CarControl { throttle: 1.0, ..FREE });
+    assert!(rig.engine() > idle, "second did not start it: {} rpm from {rolling} km/h", rig.engine() * RPM);
+    assert!(rig.kmh() > rolling + 10.0, "it does not pull: {} km/h from {rolling}", rig.kmh());
+}
+
+fn a_car_rolling_backwards_in_gear_turns_the_dead_engine_over_and_keeps_its_wheels_rolling(engine: &str) {
+    // At 30 km/h in second with the clutch dropped: the clutch stalls the engine and the wheels turn it over against its
+    // friction and pumping, the same brake whichever way the car rolls and however long the step.
+    let run = |forward: f32, dt: f32| {
+        let mut car = common::build(engine);
+        let mut world = FlatPlane;
+        car.settle(dt, &mut world, 2.0);
+        let mut pose = placed_pose(&car);
+        pose.velocity = [0.0, -forward * 30.0 / 3.6, 0.0];
+        car.place(pose);
+        car.step(dt, &CarControl { flags: 0x04, gear: Some(2), ..FREE }, &mut world);
+        let mut roll = |car: &mut Car, seconds: f32| {
+            for _ in 0..(seconds / dt) as usize {
+                car.step(dt, &FREE, &mut world);
+            }
+        };
+        roll(&mut car, 0.5);
+        let from = car.pose().speed();
+        roll(&mut car, 1.0);
+        let least = car.wheels().iter().map(|w| w.rim_speed / (forward * car.pose().speed())).fold(9.0, f32::min);
+        ((from - car.pose().speed()) / 9.81, least, car.drive().engine_speed)
+    };
+    let (ahead, _, turning) = run(1.0, DT);
+    assert!(turning > 0.0);
+    for dt in [DT, 0.007] {
+        let (back, least, turning) = run(-1.0, dt);
+        assert!(least > 0.98, "{engine} at {dt}: a wheel at {least} of the road's speed");
+        assert!(back < ahead + 0.06, "{engine} at {dt}: {back} g rolling back, {ahead} g forward");
+        assert!(back > 0.02, "{engine} at {dt}: the engine does not brake it: {back} g");
+        assert_eq!(turning, 0.0, "the read shows a backwards engine");
+    }
+}
+
 /// Every test below on each engine model: the aids and the stall rule are the driveline's, whatever the engine.
 macro_rules! on_both_engines {
     ($($name:ident),* $(,)?) => {
@@ -178,5 +241,7 @@ on_both_engines!(
     the_held_ignition_cranks_the_engine_from_half_a_second_and_it_then_idles,
     an_ignition_let_go_inside_the_first_half_second_starts_nothing,
     an_ignition_held_past_two_and_a_half_seconds_stops_cranking_until_it_is_pressed_again,
-    a_running_engine_is_not_disturbed_by_the_ignition
+    a_running_engine_is_not_disturbed_by_the_ignition,
+    rolling_wheels_push_start_a_stalled_engine_and_it_pulls_again,
+    a_car_rolling_backwards_in_gear_turns_the_dead_engine_over_and_keeps_its_wheels_rolling
 );

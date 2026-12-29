@@ -1,7 +1,7 @@
 //! The built-in co-driver pack's sources (`sounds/codriver/`): they load, their preview
 //! ladder and distances are complete, and they fire on a retail stage and a
 //! BTB stage's notes. Needs no game data for the load; the drives run only
-//! with `RBR_DATA` (retail Tanner) and `RBR_RSF` (BTB Bareyo) set.
+//! with `RBR_DATA` (retail Tanner) and `RBR_RSF` (BTB Bareyo, where installed) set.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -64,7 +64,7 @@ fn builtin_pack_loads_with_ladder_and_distances() {
     assert_eq!(file(26), "flat_left.ogg");
     assert_eq!(file(0xffa), "cut.ogg");
     assert_eq!(file(0xffc), "long.ogg");
-    for name in rbr_formats::pacenote::notes::MODIFIERS.iter().map(|m| m.1).filter(|n| !n.is_empty()) {
+    for name in rbr_formats::pacenote::notes::MODIFIERS.iter().map(|m| m.1) {
         assert!(calls.by_name(name).is_some(), "modifier {name} has no call");
     }
     for link in ["AND", "INTO", "ONTO"] {
@@ -239,6 +239,10 @@ fn builtin_pack_fires_on_retail_and_btb_notes() {
         return;
     };
     let file = rsf.join("RX_CONTENT/Tracks/Bareyo/pacenotes.ini");
+    if !file.is_file() {
+        eprintln!("{}: not installed; BTB drive skipped", file.display());
+        return;
+    }
     // Bareyo's file plays through the pack's choice, not the stage keys.
     let (said, fired) = drive(&data, Some(file));
     let distinct: BTreeSet<_> = said.keys().collect();

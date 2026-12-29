@@ -12,9 +12,14 @@ use rerbr_car_physics::{BuildOptions, Car};
 pub const G: f64 = 9.80665;
 pub const DT: f32 = 0.007;
 
+/// Whether the checks' car is not here: the test skips.
+pub fn no_car() -> bool {
+    rbr_car_spec::fixture::checks_car().is_none()
+}
+
+/// The checks' car, the Golf (`docs/cars.md`, "The checks' car").
 pub fn golf_spec() -> SpecCar {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/cars/vw-golf-ii-gti-16v-gra/car.json");
-    SpecCar::read(&path).expect("the Golf spec reads")
+    rbr_car_spec::fixture::checks_spec().expect("the test asks no_car first")
 }
 
 /// The tarmac variant resolved, as the build resolves it.
@@ -242,21 +247,9 @@ pub fn ride_rate(p: &Params, i: usize) -> f64 {
     p.wheel_rate[i] * p.tyre_rate[i] / (p.wheel_rate[i] + p.tyre_rate[i])
 }
 
+use rerbr_car_contract::worlds::Flat;
+use rerbr_tyre_model::rig;
 use rerbr_tyre_model::wheel::{Input, Surface};
-
-/// The flat plane's dry tarmac as the tyre sees it.
-pub fn plane_surface() -> Surface {
-    Surface {
-        class: [rerbr_car_physics::defaults::PLANE_TAG; 2],
-        blend: 0.0,
-        friction_static: rerbr_car_physics::defaults::PLANE_FRICTION_STATIC,
-        // The car passes the static level as both, in the tyre's own kinetic over static (car.rs `step`: the brush's own
-        // sliding friction is fitted to locked-wheel data); `tyre_steady` applies the tyre's ratio.
-        friction_kinetic: rerbr_car_physics::defaults::PLANE_FRICTION_STATIC,
-        wetness: 0.0,
-        soil_depth: 0.0,
-    }
-}
 
 /// The steady force of a default tyre rolling at `speed` m/s under `load` N with slip angle `alpha` rad (sliding to the
 /// left for positive) and longitudinal slip ratio `kappa` (positive driving), after its carcass has settled:
@@ -264,25 +257,21 @@ pub fn plane_surface() -> Surface {
 pub fn tyre_steady(speed: f32, load: f32, alpha: f32, kappa: f32) -> (f32, f32, f32) {
     let mut tyre = rerbr_car_physics::default_tyres().into_iter().next().unwrap();
     let radius = 0.2975f32;
-    let mut f = Default::default();
-    for _ in 0..600 {
-        // The tyre's slip reads the rim speed as `spin * radius` (the unloaded radius it is given).
-        let x = Input {
-            dt: DT,
-            load,
-            v_forward: speed,
-            v_left: speed * alpha.tan(),
-            spin: speed * (1.0 + kappa) / radius,
-            radius,
-            width: 0.21,
-            camber_sin: 0.0,
-            surface: Surface {
-                friction_kinetic: plane_surface().friction_static * tyre.kinetic_over_static(),
-                ..plane_surface()
-            },
-        };
-        f = tyre.contact(&x);
-    }
+    // The flat plane's dry tarmac as the tyre sees it.
+    let ground = Flat::TARMAC.surface;
+    let x = Input {
+        dt: DT,
+        load,
+        v_forward: speed,
+        v_left: speed * alpha.tan(),
+        // Slip is measured from the spin of free rolling, on the tyre's rolling radius.
+        spin: speed * (1.0 + kappa) / tyre.rolling_radius(radius),
+        radius,
+        width: 0.21,
+        surface: Surface::hard(ground.class, ground.friction_static),
+        ..Input::default()
+    };
+    let f = rig::settle(&mut *tyre, &x, 600);
     (f.forward, f.left, f.moment_up)
 }
 

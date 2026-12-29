@@ -1,7 +1,7 @@
 //! The BTB meshes of an RSF install (`RBR_RSF`): every `.x` and `.xform` in
 //! every `RX_CONTENT/Tracks/*/Objects.zip` parses, and every `objectlist.ini`
 //! `file=`/`xform=` name resolves to a zip entry. Skipped when `RBR_RSF` is
-//! unset. Also see `notes/btb.md` "Meshes".
+//! unset or has no BTB stages. Also see `notes/btb.md` "Meshes".
 
 use rbr_btb::{xfile, xform};
 use rbr_formats::rbz;
@@ -35,8 +35,12 @@ fn every_btb_mesh_and_placement_parses_and_objectlists_resolve() {
         eprintln!("skipping: RBR_RSF not set");
         return;
     };
+    if !root.join("RX_CONTENT/Tracks").is_dir() {
+        eprintln!("skipping: {}: no RX_CONTENT/Tracks", root.display());
+        return;
+    }
     let tracks = tracks(&root);
-    assert!(!tracks.is_empty(), "{}: no RX_CONTENT/Tracks", root.display());
+    assert!(!tracks.is_empty());
     let mut n_meshes = 0;
     let mut n_xforms = 0;
     let mut n_placements = 0;
@@ -76,8 +80,7 @@ fn every_btb_mesh_and_placement_parses_and_objectlists_resolve() {
             }
         }
         for name in &x_names {
-            let mut bytes = Vec::new();
-            zip.by_name(name).unwrap().read_to_end(&mut bytes).unwrap();
+            let bytes = rbz::read(&mut zip, name).unwrap();
             let file = xfile::parse(&bytes).unwrap_or_else(|e| panic!("{track}/{name}: {e}"));
             for template in &file.templates {
                 *templates.entry(template.name.clone()).or_default() += 1;
@@ -109,8 +112,7 @@ fn every_btb_mesh_and_placement_parses_and_objectlists_resolve() {
             }
         }
         for name in &xform_names {
-            let mut bytes = Vec::new();
-            zip.by_name(name).unwrap().read_to_end(&mut bytes).unwrap();
+            let bytes = rbz::read(&mut zip, name).unwrap();
             let matrices = xform::parse(&bytes).unwrap_or_else(|e| panic!("{track}/{name}: {e}"));
             n_xforms += 1;
             n_placements += matrices.len();
@@ -170,8 +172,6 @@ fn every_btb_mesh_and_placement_parses_and_objectlists_resolve() {
         eprintln!("textures without a materials.ini section: {unmatched_textures:?}");
     }
 }
-
-use std::io::Read;
 
 // --- Small synthetic inputs (no game data). ---
 

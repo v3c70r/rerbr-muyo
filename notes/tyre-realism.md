@@ -1,0 +1,130 @@
+# Tyre grip against reality (ours)
+
+See the [current rig chart](../docs/tyre-model.md#how-much-grip) and [decisions](physics-decisions.md#tarmac).
+Historical tables below retain their test versions.
+
+Where Physical's grip sits against published data, for every tyre on every ground it meets. The aim (owner,
+2026-12-26): each combination at the middle of a believable range, or a bit above.
+
+- Our grip: one table a tyre, the `grip` of `data/tyres/*.json` ([SOURCES.md](../data/tyres/SOURCES.md) "Grip").
+- Ranges: `data/tyre-ranges.csv`, 238 rows over 119 combinations (tyre, material, `side` / `brake` / `locked`, low,
+  likely, high, kind, basis). At one wheel: 4 kN, 60 km/h, a new tyre at its working temperature.
+- Check: `crates/rerbr-car-physics/tests/tyre_ranges.rs` runs each row through the real wheel and fails outside its
+  range. The table, in seconds: `cargo test -p rerbr-car-physics --test all tyre_ranges -- --nocapture`.
+- Evidence: 381 readings with links in `~/rerbr-dev/references/sources/grip-ranges-2026-12/`, sources in the
+  `INDEX-grip-*.md` beside it. WRC telemetry: [tyre-evidence.md](tyre-evidence.md).
+- **We found no published full rally-tyre force curve.** Almost every range is inferred from WRC telemetry or
+  taken from road, semi-slick, off-road and truck tyres.
+
+## Where each tyre sits (0.1.44)
+
+Peak side grip, ours (range). Soft types equal their medium or hard one within 0.02.
+
+| Ground | Tarmac dry | Tarmac wet | Gravel | Snow, studded |
+| --- | --- | --- | --- | --- |
+| Tarmac, dry | 1.36 (1.15-1.55) | 1.21 (1.00-1.35) | 1.08 (0.90-1.25) | 0.95 (0.75-1.10) |
+| Tarmac, damp | 1.10 (0.90-1.25) | 1.03 (0.95-1.25) | | |
+| Tarmac, wet | 1.02 (0.70-1.15) | 1.10 (0.85-1.20) | 0.84 (0.65-0.95) | 0.81 (0.65-0.90) |
+| Gravel, thin layer, dry | 0.85 (0.65-0.92) | 0.85 (0.65-0.92) | 0.99 (0.85-1.10) | |
+| Gravel, deepest, dry | | | 0.96 (0.77-1.00) | |
+| Gravel, thin layer, wet | | | 0.82 (0.65-0.98) | |
+| Packed earth, dry | | | 0.92 (0.80-1.10) | |
+| Packed earth, wet | 0.24 (0.10-0.35) | 0.35 (0.20-0.50) | 0.63 (0.35-0.70) | |
+| Grass, dry | 0.53 (0.40-0.62) | 0.51 (0.40-0.62) | 0.64 (0.50-0.75) | 0.64 (0.50-0.75) |
+| Grass, wet | 0.21 (0.12-0.27) | 0.27 (0.20-0.38) | 0.40 (0.28-0.50) | 0.40 (0.28-0.50) |
+| Packed snow | 0.27 (0.15-0.32) | 0.28 (0.15-0.32) | 0.32 (0.22-0.40) | 0.88 (0.69-0.98); over ice 0.94 |
+
+Ice: studs 0.77 static (inferred 0.45-0.95, likely 0.65); unstudded tyres near 0.12 (road tyres 0.09-0.17).
+
+## Strongest evidence
+
+| Ground | Evidence | Kind |
+| --- | --- | --- |
+| Dry tarmac | Semi-slick stops, mean 1.27-1.37 g (Auto Bild 2026); WRC apex g p90 1.49 España, 1.40 Corsica, 1.17 Ypres, downforce included | proxy; measured on cars |
+| Gravel tyre on dry tarmac | 0.79-0.82 of tarmac tyres (España 2018-19 telemetry) | inferred |
+| Wet tarmac | WRC full wets 0.87-0.92 of the dry passes (España 2018); semi-slicks 0.54-0.66 of their own dry stops; sport road tyres cornering 0.77 falling to 0.73 with speed (GT86 logs) | measured on cars; proxy |
+| Gravel | WRC Finland 2021; level unchanged | inferred |
+| Snow, studded | WRC Arctic 2021 and Sweden 2017-23, below. In the upper half since 0.1.49 (user): 1.2 on the studded types, deep snow 0.79 (0.40-0.86) | inferred |
+| Deep gravel | WRC saturated braking on Estonia, Portugal, Sardegna, Acropolis and Safari 5-14 % under Finland. Road and all-terrain tyres on loose stone read 0.55-0.77: not a rally tyre's level, so not used | inferred |
+| Snow without studs | Summer over winter tyres 0.40-0.63 | proxy |
+| Studs on ice | 90-100 N a road stud (VTI 966) × 20-25 studs; one car's laps 33.1 s on 7 mm studs, 51.0 s on road studs | inferred |
+| Grass | NHTSA SAE 1999-01-1287, very wet: ABS 0.27, locked 0.19; Cenek 2005; DeLeys 1986 | proxy |
+| Wet clay | Smooth over treaded tyre 0.20-0.25 (WES 3-703) | proxy |
+
+## Studded tyres on snow
+
+Rally1 cars in Sweden 2022 and 2023 (`~/rerbr-dev/hunt-analysis/scripts/snow_places.py`), with the drivers' and the
+positions' scatter taken out: the median driver of each corner, the mean of each saturated braking of 0.8 s or more. Ours: three
+World Rally Cars on the pads, snow over gravel / over ice, downforce in both.
+
+| g | Quartile / median / quartile / top tenth, 2022 | 2023 | Ours at 1.0 | 1.2 |
+| --- | --- | --- | --- | --- |
+| Corners, 80-130 km/h | 0.77 / 0.85 / 0.91 / 0.97 | 0.77 / 0.85 / 0.92 / 1.02 | 0.71 / 0.75 | 0.84 / 0.88 |
+| Braking, 60-100 km/h | 0.66 / 0.71 / 0.80 / 0.92 | 0.70 / 0.75 / 0.80 / 0.84 | 0.70 / 0.74 | 0.82 / 0.86 |
+
+- More would put the brakes past the top tenth. By the same measure snow holds 0.85-0.95 of Finland's gravel; ours 0.89 (0.74 before).
+- As a range for one tyre on packed snow, braking: 0.66 (the lower quartile of 2022) to 0.92 (its top tenth), likely 0.80 (the
+  upper quartile of both years, as few brake at the tyres' limit). Ours 0.81 over gravel, 0.86 over ice.
+- 1.0 was fitted to the middle of the Arctic's crews of 2021 (`notes/tyre-evidence.md`): 1.2 stops and starts quicker than they did.
+
+## What 0.1.44 changed
+
+- Dry tarmac types: 1.15 → 1.25 static, stiffness 22.9 → 24.5 /rad; the wet type 1.15 → 1.20. Tarmac tyres' grip on snow, grass and wet earth falls to a
+  smooth tyre's, and on loose ground they now run the gravel tyre's soil law.
+- Gravel and snow tyres: less on wet grass and wet earth; gravel tyres less on snow (0.72 of what it was).
+- A locked wheel gains 5 % on earth (was gravel's 30 %) and loses 10 % on dry, 30 % on wet grass.
+- Loose dirt 0.80 of packed; deep snow 0.92 of packed.
+- Two owner decisions were overridden for this: studs on ice 0.85 → 0.77 (2026-11-10), and a tarmac type having no
+  loose tyre (2026-12-16).
+
+Fiesta Rally2 on flat pads, before → after:
+
+| Pad | Before | After | Reference |
+| --- | --- | --- | --- |
+| Tarmac, threshold stop from 100 km/h | 31.6 m | 29.4 m | semi-slicks 28.8-31.0; NGP 30.3 |
+| Tarmac, steering ramp peak | 1.18 g | 1.27 g | Rally2 1.0-1.2 on narrow roads, 1.3-1.4 on wide (inferred); NGP 1.25 |
+| Gravel, ramp peak / threshold stop | 0.83 g / 46.9 m | the same | |
+| Snow, ramp peak / threshold stop | 0.66 g / 56.8 m | the same | |
+| Dry grass, full pedal from 100 km/h | 45.9 m | 64.4 m | NGP 69.5 |
+
+## Not at the middle, and why
+
+- Gravel braking 0.81 against a likely 0.90: the owner's fit to Finland's braking.
+- Deepest gravel: dry cornering 0.96 against a likely 0.89, wet braking 0.61 against 0.75. One depth law serves both.
+- Loose dirt's and deep snow's fall against packed is a ratio from road tyres; a blocky rally tyre may lose less.
+- Rain tyre on a damp road 1.03 against a likely 1.10 (inferred, one same-car test).
+- Damp over wet on the dry type is 1.10; the rig scorecard's band is 1.00-1.06. That band is new road tyres; a tyre
+  with little tread loses more to standing water, so the wet level stays by the semi-slick stops.
+- A dry tyre on a wet road corners at 0.75 of its dry peak at 60 km/h and 0.71 at 100 (0.1.57; 0.73 and 0.69 before),
+  a little under the GT86's 0.77 and 0.73. More would take a tyre slid fully sideways under 0.60 of its wet peak
+  (Bergman 0.67), since that slide is the locked wheel's and that one is at the top of TRL's range. Braking stays: the
+  GT86's dry stops do not reach the tyre's limit, so they give no ratio.
+
+## Whole-car findings
+
+- The ramp's low peak on gravel is the car's balance, not the tyre: at the peak the outer front holds 0.98 of its load
+  and the outer rear 0.75 at 5° of slip. Sideways slides of 30-45° read 0.92-0.98 g (0.1.16). Open: the same ramp read
+  0.908 g at 0.1.21.
+- Tipping over on grip alone, flat dry tarmac, 80 km/h steering ramp, all 102 installed RSF cars: none at 0.1.43, three
+  at 0.1.44, as both inside wheels lift: Escort Mk II Grp4 (1.27 g), Trabant P 800 RS (1.27), Wartburg 353 (1.18); the
+  Lada VFTS lifts them and stays up. The median car peaks at 1.25 g (was 1.15). On RSF 504 (plan 10,8) the Trabant and
+  Wartburg finish and lean no further than before (14°, 13°), and the Escort gets stuck on both. Kept: a current rally
+  tyre on a narrow, tall car. On the Classic set none of the four lifts both inside wheels (`tyre-catalogue.md` "The Classic set").
+
+## Where two grounds meet
+
+A wheel on two materials is two tyres side by side (`Brush::contact`, since 0.1.53), each with its share of the load and
+its own ground's friction, grip row, wetness, soil depth and force law. No tyre straddling an edge has been measured: that
+the shares add is ours. So a mix never holds more or less than its two grounds do alone
+(`on_two_grounds_at_once_a_tyre_is_between_what_it_is_on_each`: every type, every pair).
+
+Before, one blended friction scaled both rows, which put a tenth of the mixes over the better ground or under the worse one.
+At half and half, sliding at 8° or braking at 15 % slip, the change is: a tarmac tyre on a grass verge +5 to +13 %, a gravel
+tyre half on tarmac −1 to −3 %, gravel to dirt or grass +1 to +4 %, studs between snow and ice +1 to +2 % (locked +9 %),
+a tarmac tyre between ice and snow or soil up to −52 %. On one material nothing changed.
+
+## Not covered
+
+- Tarmac "Sprinkled" and "Covered" materials hold 0.95-0.98 of clean; real loose layers on tarmac read 0.35-0.60. Left,
+  since a stage may use them for its whole road: a stage survey and the owner's decision come first.
+- Snow tyre on gravel (no evidence found); small rock (shares dirt's class).

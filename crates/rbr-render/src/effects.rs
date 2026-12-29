@@ -5,22 +5,44 @@
 //! draw in a pass that reads the depth instead of writing it.
 
 use crate::atmosphere::Atmosphere;
-use crate::gpu_util::{self, UNIFORM};
+use crate::gpu_util::{self, COMPARISON, DEPTH_ARRAY, FILTERING, UNIFORM};
 use crate::particles::cabin::CabinMask;
 use crate::particles::Precipitation;
-use crate::renderer::{depth_binding, LampUniform, DEPTH_FORMAT, MAX_LAMPS, MAX_STREET};
+use crate::renderer::{depth_binding, LampUniform, MAX_LAMPS, MAX_STREET};
 use crate::sun::Cascades;
 use bytemuck::{bytes_of, Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
+
+mod throws;
+use crate::particles::wheel_spray::{clumps::MAX_CHUNKS, sheets::MAX_SHEETS};
+mod spindrift;
+
+/// The guessed horizontal wind direction shared by falling snow, rain and drifting powder, in stage x,z.
+const WIND: Vec2 = Vec2::new(0.92, 0.39);
 
 /// The shared header (`effects.wgsl`), appended to the shaders that bind the effects at group 1.
-pub(crate) const HEADER: &str = concat!(include_str!("effects.wgsl"), include_str!("lamps.wgsl"));
-const RAIN: &str = include_str!("rain.wgsl");
+pub(crate) const HEADER: &str = concat!(
+    include_str!("effects.wgsl"),
+    include_str!("lamps.wgsl"),
+    include_str!("froxels.wgsl"),
+    include_str!("colour.wgsl")
+);
+const RAIN: &str = concat!(
+    include_str!("rain.wgsl"),
+    include_str!("effects/clumps.wgsl"),
+    include_str!("effects/sheets.wgsl"),
+    include_str!("effects/spindrift.wgsl")
+);
 
 /// The rain's shader.
-pub(crate) fn rain_source() -> String {
-    format!("{RAIN}\n{HEADER}")
+fn rain_source() -> String {
+    let [x, z] = WIND.to_array();
+    let reach = spindrift::REACH;
+    format!("const WIND = vec2<f32>({x}, {z});\nconst DRIFT_REACH: f32 = {reach};\n{RAIN}\n{HEADER}")
 }
+#[cfg(test)]
+crate::shader_check::wgsl_builds!(the_rain_shader_builds, rain_source(), [vec![("NEAR_COUNT", 1.0)]]);
+
 /// Drops or flakes in the near and far layers at full rain or snow (the near count `rain.wgsl`'s `NEAR_COUNT`).
 const NEAR_COUNT: u32 = 56000;
 const FAR_COUNT: u32 = 140000;
@@ -70,6 +92,10 @@ pub(crate) struct Effects {
     /// Group 0 of the rain pipeline, which binds nothing there.
     empty: wgpu::BindGroup,
     rain: wgpu::RenderPipeline,
+    pub(crate) clumps: throws::Pass,
+    pub(crate) sheets: throws::Pass,
+    drift: wgpu::RenderPipeline,
+    snow: Option<spindrift::Field>,
     /// The rain's mist, a fullscreen draw over the frame's depth (`fs_mist`).
     mist: wgpu::RenderPipeline,
     /// The mist into the particles' reduced target.
@@ -102,144 +128,85 @@ impl Effects {
         sun_map: &wgpu::TextureView,
         volume: [wgpu::TextureView; 2],
     ) -> Effects {
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty,
-            count: None,
-        };
-        let sampled = |dimension| wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: dimension,
-            multisampled: false,
-        };
+        let entry = |binding, ty| gpu_util::entry(binding, wgpu::ShaderStages::VERTEX_FRAGMENT, ty);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("effects"),
             entries: &[
                 entry(0, UNIFORM),
                 entry(1, depth_binding()),
-                entry(
-                    2,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                ),
-                entry(3, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
+                entry(2, DEPTH_ARRAY),
+                entry(3, COMPARISON),
                 // The froxel volume (`volumetrics`; the soft particles' pipelines read it).
-                entry(4, sampled(wgpu::TextureViewDimension::D3)),
-                entry(5, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                entry(4, gpu_util::sampled(wgpu::TextureViewDimension::D3)),
+                entry(5, FILTERING),
             ],
         });
         let buffer = |label| gpu_util::uniform_buffer(device, label, size_of::<Uniform>());
         let uniform = buffer("effects");
         let reduced_uniform = buffer("reduced effects");
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("effects sun"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            compare: Some(wgpu::CompareFunction::LessEqual),
-            ..Default::default()
-        });
-        let linear = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("effects volume"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        let sampler = gpu_util::shadow_sampler(device, "effects sun");
+        let linear = gpu_util::linear_clamp(device, "effects volume");
         let group =
             volume.each_ref().map(|v| bind_group(device, &layout, &uniform, &sampler, &linear, depth, sun_map, v));
         let empty_layout = gpu_util::layout(device, "empty", &[]);
         let empty = gpu_util::bind_group(device, "empty", &empty_layout, &[]);
         let shader = gpu_util::shader(device, "rain", &rain_source());
-        let premultiplied = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        };
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rain"),
-            bind_group_layouts: &[Some(&empty_layout), Some(&layout)],
-            immediate_size: 0,
-        });
+        let pipeline_layout = gpu_util::pipeline_layout(device, "rain", &[Some(&empty_layout), Some(&layout)]);
         // The rain and the mist keep the analytic fog: only the soft particles sample the volume.
         let constants = [("NEAR_COUNT", f64::from(NEAR_COUNT))];
-        let rain = {
+        let pipeline = |label, (vertex, fragment), alpha, compare, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
             let options = wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("rain"),
+                label: Some(label),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: Some("vs_rain"),
+                    entry_point: Some(vertex),
                     compilation_options: options.clone(),
-                    buffers: &[],
+                    buffers,
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_rain"),
+                    entry_point: Some(fragment),
                     compilation_options: options,
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: Some(wgpu::BlendState { color: premultiplied, alpha: premultiplied }),
+                        blend: Some(wgpu::BlendState { color: wgpu::BlendComponent::OVER, alpha }),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
                 primitive: Default::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
+                depth_stencil: Some(gpu_util::depth_state(false, compare)),
                 multisample: Default::default(),
                 multiview_mask: None,
                 cache: None,
             })
         };
-        let mist_with = |alpha: wgpu::BlendComponent| {
-            let options = wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("rain mist"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_mist"),
-                    compilation_options: options.clone(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_mist"),
-                    compilation_options: options,
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState { color: premultiplied, alpha }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: Default::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+        let over = wgpu::BlendComponent::OVER;
+        let depth_test = wgpu::CompareFunction::GreaterEqual;
+        let rain = pipeline("rain", ("vs_rain", "fs_rain"), over, depth_test, &[]);
+        let clumps = throws::Pass::new(
+            device,
+            pipeline("snow clumps", ("vs_chunk", "fs_chunk"), over, depth_test, &[Some(throws::LAYOUT)]),
+            MAX_CHUNKS,
+            16 * 3,
+        );
+        let sheets = throws::Pass::new(
+            device,
+            pipeline("water sheets", ("vs_sheet", "fs_sheet"), over, depth_test, &[Some(throws::LAYOUT)]),
+            MAX_SHEETS,
+            (4 * 4 + 30) * 6,
+        );
+        let drift = pipeline("spindrift", ("vs_drift", "fs_drift"), over, depth_test, &[Some(spindrift::LAYOUT)]);
+        let mist_with =
+            |alpha| pipeline("rain mist", ("vs_mist", "fs_mist"), alpha, wgpu::CompareFunction::Always, &[]);
         // Into the particles' reduced target (`crate::particle_target`) the alpha keeps the transmittance.
         let transmitted = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::Zero,
             dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
             operation: wgpu::BlendOperation::Add,
         };
-        let (mist, mist_reduced) = (mist_with(premultiplied), mist_with(transmitted));
+        let (mist, mist_reduced) = (mist_with(over), mist_with(transmitted));
         Effects {
             layout,
             uniform,
@@ -252,6 +219,10 @@ impl Effects {
             group,
             empty,
             rain,
+            clumps,
+            sheets,
+            drift,
+            snow: None,
             mist,
             mist_reduced,
             precipitation: None,
@@ -285,12 +256,23 @@ impl Effects {
         self.precipitation = precipitation;
     }
 
-    /// How hard it rains (0 when it does not, or snows).
-    /// Whether rain or snow falls (the draws [`Effects::draw_rain`] makes).
-    pub(crate) fn precipitating(&self) -> bool {
-        self.precipitation.is_some_and(|p| p.intensity > 0.0)
+    pub(crate) fn set_snow_ground(
+        &mut self,
+        device: &wgpu::Device,
+        ground: std::sync::Arc<crate::particles::ground::Ground>,
+    ) {
+        self.snow = Some(spindrift::Field::new(device, ground));
     }
 
+    /// Powder can drift across the road even when nothing is falling.
+    pub(crate) fn has_weather(&self) -> bool {
+        !self.clumps.is_empty()
+            || !self.sheets.is_empty()
+            || self.precipitation.is_some_and(|p| p.intensity > 0.0)
+            || self.snow.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
+    /// How hard it rains (0 when it does not, or snows).
     pub(crate) fn rain(&self) -> f32 {
         self.precipitation.filter(|p| !p.snow).map_or(0.0, |p| p.intensity)
     }
@@ -338,6 +320,9 @@ impl Effects {
         day: Option<crate::skylight::DayLight>,
     ) {
         let eye = crate::camera::eye(view_projection);
+        if let Some(snow) = &mut self.snow {
+            snow.update(queue, eye, view_projection);
+        }
         if let Some((last, then)) = self.last {
             if time > then {
                 let moved = (eye - last) / (time - then);
@@ -399,7 +384,7 @@ impl Effects {
     }
 
     /// Draws the rain or snow into `pass` (the scene with the depth read only).
-    pub(crate) fn draw_rain(&self, pass: &mut wgpu::RenderPass<'_>) {
+    pub(crate) fn draw_weather(&self, pass: &mut wgpu::RenderPass<'_>) {
         self.draw_mist(pass, false, &self.group[0]);
         self.draw_drops(pass);
     }
@@ -415,17 +400,26 @@ impl Effects {
         }
     }
 
-    /// Draws the drops or flakes into `pass` (the scene with the depth read only).
+    /// Low drifting powder, snow clumps and falling drops or flakes, all at full resolution.
     pub(crate) fn draw_drops(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let Some(precipitation) = self.precipitation else { return };
-        let count = ((NEAR_COUNT + FAR_COUNT) as f32 * precipitation.shower().clamp(0.0, 1.0)) as u32;
-        if count == 0 {
+        let snow = self.snow.as_ref().filter(|s| !s.is_empty());
+        let count =
+            self.precipitation.map_or(0, |p| ((NEAR_COUNT + FAR_COUNT) as f32 * p.shower().clamp(0.0, 1.0)) as u32);
+        if snow.is_none() && count == 0 && self.clumps.is_empty() && self.sheets.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.rain);
         pass.set_bind_group(0, &self.empty, &[]);
         pass.set_bind_group(1, &self.group[0], &[]);
-        pass.draw(0..6, 0..count);
+        if let Some(snow) = snow {
+            pass.set_pipeline(&self.drift);
+            snow.draw(pass);
+        }
+        self.sheets.draw(pass);
+        self.clumps.draw(pass);
+        if count > 0 {
+            pass.set_pipeline(&self.rain);
+            pass.draw(0..6, 0..count);
+        }
     }
 }
 

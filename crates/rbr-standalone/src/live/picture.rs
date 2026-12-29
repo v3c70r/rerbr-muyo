@@ -1,65 +1,50 @@
-//! What a live answer carries besides the frame: the HUD, damage, particle, sound, pace-note, split, dash, gearbox,
-//! shift-point and scenery records of a step (`super::Live` writes them), read from the Rust physics' memory and the game.
+//! What a live answer carries (`super::Live` writes it): the car, the race's clock, the course, the splits, the pace notes
+//! and what the steps emitted, read from the physics and the game.
 
 use rbr_formats::markers::{MarkerKey, TAG_FINISH, TAG_SPLIT, TAG_START};
 use rbr_formats::times::StageTimes;
 use rbr_formats::trk::DriveLineRecord;
+use rbr_gameplay::car_damage::CarriedDamage;
 use rbr_gameplay::driveline;
 use rbr_gameplay::game::Game;
 use rbr_gameplay::markers::{self, MarkerEvent, MarkerTicker, PaceCallout, FIRED};
 use rbr_gameplay::race_clock::RaceClock;
 use rbr_gameplay::result::Outcome;
 use rbr_physics::spring_damper::DamperSignal;
-use rbr_recording::damage::{self, Damage};
-use rbr_recording::dash::{Dash, StackKey};
-use rbr_recording::detach;
+use rbr_physics::step::read;
+use rbr_recording::car::{Body, CarState};
+use rbr_recording::course::{Course, StackKey};
+use rbr_recording::detach::{DoorAngle, PartPose};
 use rbr_recording::ffb::Steering;
 use rbr_recording::flow::Flow;
-use rbr_recording::gearbox::Gearbox;
-use rbr_recording::hub;
-use rbr_recording::hud::{Hud, RaceHud};
-use rbr_recording::live as records;
-use rbr_recording::pacenote::{self, Callout};
-use rbr_recording::particles::{self, PAYLOAD_BYTES};
-use rbr_recording::shift::ShiftPoints;
-use rbr_recording::sound::{self, Sound, TyreMax, DAMPER_WORDS, MODEL_ANTI_LAG};
+use rbr_recording::pacenote::Callout;
+use rbr_recording::particles::{Events, TyrePayloads, ENGINE_NOISE, EXHAUST, LIGHTS, PAYLOAD_BYTES};
+use rbr_recording::race::RaceHud;
+use rbr_recording::signals::Signals;
 use rbr_recording::splits::{Split, Splits};
-use rbr_recording::tyre::{self, Tyre};
 
+use crate::physics::physical::Physical;
 use crate::saves::Saves;
 use crate::stage::StageData;
 
-/// What the viewer draws from one step: the car and wheel bytes, the HUD record (HUD2, with the race clock), the
-/// damage record and the step's tyre-particle payloads (PTC1, `rbr_recording::particles`).
+/// What the viewer draws from one answer's steps: the car's state after them, and the events they emitted, which
+/// [`Picture::drop_events`] clears.
 #[derive(Clone, Default)]
 pub struct Picture {
-    pub body: Vec<u8>,
-    pub hud: Vec<u8>,
-    pub damage: Vec<u8>,
-    pub tyres: Vec<u8>,
-    /// The step's other particle signals (PEV1, `rbr_recording::particles::events_record`).
-    pub events: Vec<u8>,
-    pub detached: Vec<u8>,
-    /// The attached doors' hinge angles (DOR1, [`rbr_physics::step::read::door_angles`]).
-    pub doors: Vec<u8>,
-    pub splits: Vec<u8>,
-    pub steering: Vec<u8>,
+    pub car: CarState,
+    pub race: RaceHud,
+    pub signals: Signals,
+    pub course: Course,
+    pub tyres: TyrePayloads,
+    pub events: Events,
+    pub detached: Vec<PartPose>,
+    pub doors: Vec<DoorAngle>,
+    pub splits: Splits,
+    pub steering: Steering,
     pub scenery: Vec<rbr_physics::step::read::InteractivePose>,
-    pub sound: Vec<u8>,
-    pub pace: Vec<u8>,
-    pub dash: Vec<u8>,
-    /// FLW1: the step's race-flow events.
-    pub flow: Vec<u8>,
-    /// The tagged NSD1 record under NGP (NGP.dll's sound words), empty under 1.02.
-    pub ngp_sound: Vec<u8>,
-    /// GBX1: the gear ratios and the drive speed (`gearbox`), then SHF1: the shift points (`shift_points`).
-    pub gearbox: Vec<u8>,
-    /// HUB1: each tyre's `HubOffset` (`hub_offsets`), then TYR1: its temperatures (`tyre_temperatures`).
-    pub hub: Vec<u8>,
-    /// The tagged FMB1 record: what NGP's FMOD block takes from the car beyond SND1 (`rbr_recording::sound::FmodBlock`).
-    pub fmod_block: Vec<u8>,
-    /// The tagged CDM1 record: the damage handler's carried words, for the HUD's car status.
-    pub carried: Vec<u8>,
+    pub pace: Vec<Callout>,
+    pub flow: Flow,
+    pub carried: CarriedDamage,
 }
 
 /// The split record after a step: the stage result's splits with the reference times (`rbr_recording::splits`).
@@ -68,7 +53,7 @@ pub fn split_record(game: &Game, stage: &StageData, saves: Option<&Saves>) -> Sp
     let card = game.time_card();
     // The stage record's row before the race (equal to times.ini's until a record is set), else times.ini's.
     let reference = saves
-        .map(|s| s.reference())
+        .and_then(|s| s.reference())
         .map(|[first, second, finish]| StageTimes { stage: stage.number, splits: [first, second], finish })
         .or(stage.reference);
     let reference = reference.as_ref();
@@ -78,7 +63,7 @@ pub fn split_record(game: &Game, stage: &StageData, saves: Option<&Saves>) -> Sp
         retired: result.outcome == Outcome::Retired,
         // The card's clock stops at the finish, as `TimeCard::elapsed` does.
         elapsed: (card.finish_time.unwrap_or(game.elapsed()) - card.origin) as f32,
-        race_time: game.race_clock().time,
+        race_time: game.race_clock().time as f32,
         penalties: result.penalties,
         reference_finish: reference.map(|r| r.finish),
         splits: result
@@ -91,250 +76,77 @@ pub fn split_record(game: &Game, stage: &StageData, saves: Option<&Saves>) -> Sp
     }
 }
 
-/// SND1's damper words and strut velocities for a frame: each wheel's emitted damper payload, falling back to its
-/// image words for a strut with no event ([`rbr_physics::step::read::damper_frame`]).
-pub fn damper_frame(
-    runner: &rbr_physics::step::runner::Runner,
-    events: &[(u32, DamperSignal)],
-) -> ([[u32; DAMPER_WORDS]; 4], [f32; 4]) {
-    rbr_physics::step::read::damper_frame(runner, events)
-}
-
 impl Picture {
     #[allow(clippy::too_many_arguments)]
     pub fn of(
         runner: &rbr_physics::step::runner::Runner,
         race: RaceHud,
-        splits: &Splits,
+        splits: Splits,
         interactive_handle_end: u32,
-        tyres: &[[u8; PAYLOAD_BYTES]],
+        tyres: Vec<[u8; PAYLOAD_BYTES]>,
         detach: &[(u32, u32)],
-        dampers: ([[u32; DAMPER_WORDS]; 4], [f32; 4]),
-        engine: Option<rbr_engine::Telemetry>,
+        dampers: [(f32, DamperSignal); 4],
     ) -> Self {
         Self {
-            body: rbr_physics::step::read::frame_bytes(runner),
-            ..Self::parked(runner, race, splits, interactive_handle_end, tyres, detach, dampers, engine)
-        }
-    }
-
-    /// [`Picture::of`] without the body record (empty): the picture [`Picture::with_physical`] takes, which lays its
-    /// car's own body over the parked NGP car's, so reading the NGP car's body words (the largest part of a picture)
-    /// would be thrown away.
-    #[allow(clippy::too_many_arguments)]
-    pub fn parked(
-        runner: &rbr_physics::step::runner::Runner,
-        race: RaceHud,
-        splits: &Splits,
-        interactive_handle_end: u32,
-        tyres: &[[u8; PAYLOAD_BYTES]],
-        detach: &[(u32, u32)],
-        dampers: ([[u32; DAMPER_WORDS]; 4], [f32; 4]),
-        engine: Option<rbr_engine::Telemetry>,
-    ) -> Self {
-        let hud = Hud {
-            gear: hud_gear(runner),
-            engine_speed: rbr_physics::step::read::hud_engine_speed(runner),
-            speed: rbr_physics::step::read::car_speed(runner),
-            race: Some(race),
-        };
-        let damage = Damage { zones: rbr_physics::step::read::damage_zones(runner) };
-        Self {
-            body: Vec::new(),
-            hud: hud.to_bytes(),
-            damage: damage.to_bytes(),
-            tyres: particles::record(tyres),
-            events: particles::events_record(&[]),
-            detached: detach::to_bytes(&rbr_physics::step::read::detached_poses(runner, detach)),
-            doors: detach::door_angles_to_bytes(&rbr_physics::step::read::door_angles(runner)),
-            splits: splits.to_bytes(),
+            car: read::car_record(runner, dampers),
+            race,
+            tyres: TyrePayloads(tyres),
+            detached: read::detached_poses(runner, detach),
+            doors: read::door_angles(runner),
+            splits,
             steering: Steering {
-                force: rbr_physics::step::read::picture_steering_force(runner),
-                surface: Some(rbr_physics::step::read::surface_index(runner)),
-            }
-            .to_bytes(),
-            scenery: rbr_physics::step::read::interactive_poses(runner, interactive_handle_end),
-            sound: {
-                let mut sound = rbr_physics::step::read::sound_record(runner, dampers);
-                if let Some(model) = engine {
-                    model_turbo(&mut sound, &model);
-                }
-                sound.to_bytes()
+                force: read::picture_steering_force(runner),
+                surface: Some(read::surface_index(runner)),
             },
-            pace: pacenote::to_bytes(&[]),
-            dash: Dash::default().to_bytes(),
-            flow: Flow::default().to_bytes(),
-            ngp_sound: rbr_physics::step::read::ngp_sound_record(runner),
-            gearbox: [gearbox(runner).to_bytes(), shift_points(runner).to_bytes()].concat(),
-            hub: [hub::record(hub_offsets(runner)), tyre::record(tyre_temperatures(runner))].concat(),
-            fmod_block: {
-                let block = rbr_physics::step::read::fmod_block(runner);
-                let mut out = Vec::new();
-                records::write_record(&mut out, sound::FMB1, &block.to_bytes());
-                out
-            },
-            carried: {
-                let mut out = Vec::new();
-                records::write_record(
-                    &mut out,
-                    damage::CDM1,
-                    &rbr_physics::step::read::carried_damage(runner).to_bytes(),
-                );
-                out
-            },
+            scenery: read::interactive_poses(runner, interactive_handle_end),
+            carried: read::carried_damage(runner),
+            ..Self::default()
         }
     }
-}
 
-impl Picture {
-    /// The picture of our physical car: every record from the car, the race's clock and the splits, none from NGP's car.
-    /// The frame's car and wheel blocks, the moved props' poses (SCN1), the HUD, the wheel force and the race's surface
-    /// index, the sound (the engine's turbo words from the model), the gearbox and shift points, the FMOD block, the
-    /// healthy sensors, no hub offsets (our wheel anchors are the tyres' centres), the tyres' temperatures and wear (TYR1,
-    /// [`crate::physics::physical::Physical::tyres`]), the dents and carried words of the car's own damage (a healthy car's
-    /// without any), no detached part (none detaches) and both doors attached at their rest angle.
-    pub fn physical(car: &crate::physics::physical::Physical, race: RaceHud, splits: &Splits) -> Self {
-        let no_offsets = hub::record([0.0; 4]);
-        let hub = [no_offsets, tyre::record(car.tyres())].concat();
-        // The turbo words (shaft, boost, blow-off, anti-lag) are the engine model's telemetry.
-        let mut sound = car.sound();
-        let (telemetry, turbo) = car.car.engine_telemetry();
-        if turbo {
-            model_turbo(&mut sound, &telemetry);
-        }
-        let mut fmod_block = Vec::new();
-        records::write_record(&mut fmod_block, sound::FMB1, &car.fmod_block().to_bytes());
-        let (zones, carried) = match car.damage() {
-            Some(d) => (d.dents(), d.carried()),
-            None => ([0.0; rbr_recording::damage::ZONES], Default::default()),
-        };
-        let mut carried_record = Vec::new();
-        records::write_record(&mut carried_record, damage::CDM1, &carried.to_bytes());
-        let doors: Vec<_> = (0..2).map(|part| detach::DoorAngle { part, angle: detach::DOOR_REST_ANGLE }).collect();
+    /// Leaves the car as it stands without what happened to it, for an answer no step ran for: the tyres' particles,
+    /// the impacts, bushes, engine fires and rims on the ground, the signals, the callouts and the race flow's events. The engine's noise, the exhaust and the lamps are the car's state.
+    pub fn drop_events(&mut self) {
+        self.tyres.0.clear();
+        self.events.0.retain(|(kind, _)| matches!(*kind, ENGINE_NOISE | EXHAUST | LIGHTS));
+        self.signals = Signals::default();
+        self.pace.clear();
+        self.course.callouts.clear();
+        self.flow = Flow::default();
+    }
+
+    /// The picture of our physical car: nothing of NGP's car. No part of it comes off, and both doors are at the angle they
+    /// swing to ([`Physical::doors`]).
+    pub fn physical(car: &Physical, race: RaceHud, splits: Splits) -> Self {
         Self {
-            body: car.frame_bytes(),
-            hud: car.hud(race).to_bytes(),
-            damage: Damage { zones }.to_bytes(),
-            tyres: particles::record(&[]),
-            events: particles::events_record(&[]),
-            detached: detach::to_bytes(&[]),
-            doors: detach::door_angles_to_bytes(&doors),
-            splits: splits.to_bytes(),
+            car: car.state(),
+            race,
+            doors: car.doors().to_vec(),
+            splits,
             steering: car.steering(),
             scenery: car.prop_poses(),
-            sound: sound.to_bytes(),
-            pace: pacenote::to_bytes(&[]),
-            dash: Dash::default().to_bytes(),
-            flow: Flow::default().to_bytes(),
-            ngp_sound: car.ngp_sound(),
-            gearbox: [car.gearbox().to_bytes(), car.shift_points().to_bytes()].concat(),
-            hub,
-            fmod_block,
-            carried: carried_record,
+            carried: car.carried_damage(),
+            ..Self::default()
         }
     }
 }
 
-/// Each wheel's tyre `HubOffset` ([`rbr_physics::step::read::hub_offsets`]); 0 for a wheel not built.
-pub fn hub_offsets(runner: &rbr_physics::step::runner::Runner) -> [f32; 4] {
-    rbr_physics::step::read::hub_offsets(runner)
-}
-
-/// Each wheel's tyre temperatures and wear for the HUD (TYR1)
-/// ([`rbr_physics::step::read::tyre_temperatures`]); zeros for a wheel not built.
-pub fn tyre_temperatures(runner: &rbr_physics::step::runner::Runner) -> [Tyre; 4] {
-    rbr_physics::step::read::tyre_temperatures(runner)
-}
-
-/// The gear the HUD shows ([`rbr_physics::step::read::hud_gear`]).
-pub fn hud_gear(runner: &rbr_physics::step::runner::Runner) -> u32 {
-    rbr_physics::step::read::hud_gear(runner)
-}
-
-/// The GBX1 record after the step ([`rbr_physics::step::read::gearbox`]).
-pub fn gearbox(runner: &rbr_physics::step::runner::Runner) -> Gearbox {
-    rbr_physics::step::read::gearbox(runner)
-}
-
-/// The SHF1 record after the step ([`rbr_physics::step::read::shift_points`]).
-pub fn shift_points(runner: &rbr_physics::step::runner::Runner) -> ShiftPoints {
-    rbr_physics::step::read::shift_points(runner)
-}
-
-/// The 1.02 sim's turbo speed over the model's on one drive, so the whine keeps the pitch range `rbr-sound`'s constants
-/// were set for: 0.79 at the median, 0.78 at the 99th percentile (Fiesta Rally2, track-11_O, 90 s of autopilot under
-/// `--physics experimental`, both read from the same run; `notes/sound.md`). The model's shaft runs faster (its design
-/// speed, `rbr_engine::turbo::OMEGA_STAR`, is a guess).
-const MODEL_TURBO_SPEED: f32 = 0.78;
-/// The blow-off valve's lift fully open in the 1.02 sim's units (state `+0x48`, `TurboBlowOffCoefficient_NGP`): 1e-4 on
-/// the Fiesta Rally2, as SND1 `p[7]` reads with the valve open.
-const BLOW_OFF_LIFT: f32 = 1e-4;
-
-/// SND1's turbo words from the engine model's telemetry instead of the 1.02 engine sim's turbo, which runs beside the
-/// model and knows nothing of its boost (ReRBR experimental physics), in the 1.02 sim's units (`Sim7D30` 0x517d30):
-/// `p[2]` the shaft speed (scaled), `p[3]` the boost over the air, `p[7]` the blow-off valve's lift and `p[6]` its
-/// flow, `(boost - air) * lift * 0.05` as the 1.02 sim's; `p[4]` [`MODEL_ANTI_LAG`] while the model's anti-lag runs
-/// (`rbr-sound` plays its pops from it), the 1.02 sim's misfire word otherwise.
-pub(super) fn model_turbo(sound: &mut Sound, model: &rbr_engine::Telemetry) {
-    let air = if model.air_pressure > 0.0 { model.air_pressure } else { model.boost_pressure.max(1.0) };
-    let lift = model.blow_off * BLOW_OFF_LIFT;
-    let mut set = |i: usize, v: f32| sound.engine[i] = v.to_bits();
-    set(2, model.turbo_speed * MODEL_TURBO_SPEED);
-    set(3, model.boost_pressure / air);
-    set(6, (model.boost_pressure - air).max(0.0) * lift * 0.05);
-    set(7, lift);
-    if model.anti_lag {
-        set(4, MODEL_ANTI_LAG);
-    }
-}
-
-/// The SND1 payload `sound` with the step's `CSigEngineFire` emits and `CSigCarDamageSpeech` codes, and the frame's
-/// tyre block word 1.
-pub fn with_emits(sound: &[u8], fires: u32, speech: u32, tyre_max: TyreMax) -> Vec<u8> {
-    match Sound::from_bytes(sound) {
-        Some(sound) => {
-            let mut sound = Sound { fires, speech, ..sound };
-            tyre_max.apply(&mut sound);
-            sound.to_bytes()
-        }
-        None => sound.to_vec(),
-    }
-}
-
-/// The SND1 payload `sound` with the physical car's damage emits: its engine fires and speech codes added to the
-/// record's (the tyre block's word 1 stays as the physical car's sound made it).
-pub fn with_damage_emits(sound: &[u8], fires: u32, speech: u32) -> Vec<u8> {
-    match Sound::from_bytes(sound) {
-        Some(sound) => Sound { fires: sound.fires + fires, speech: sound.speech | speech, ..sound }.to_bytes(),
-        None => sound.to_vec(),
-    }
-}
-
-/// The HUD's dash values after a step (`rbr_recording::dash`): the car's driveline distance (`track` the `.trk`
-/// records, `values` their arc lengths, `keys` the stage's markers), the sensor values `CCar::Sample9800` (0x4e9800)
-/// packs for the lamps, the step's stand-still and car-problem payloads, the key distance of each of the step's
+/// The course after a step (`rbr_recording::course`) for the car `body` tells of: its driveline distance (`track` the
+/// `.trk` records, `values` their arc lengths, `keys` the stage's markers), the key distance of each of the step's
 /// callouts, the wrong-way test (`M579590`), the rally false starts for the warning, the start clock and the pace stack
 /// with each key's driveline point.
-#[allow(clippy::too_many_arguments)]
-pub fn dash(
-    state: &rbr_physics::step::read::DashState,
+pub fn course(
+    body: &Body,
     track: &[DriveLineRecord],
     values: &[f32],
     keys: &[MarkerKey],
-    signals: (Option<[u32; 2]>, Option<u32>),
     callouts: &[&PaceCallout],
     false_starts: u8,
     clock: Option<f32>,
-) -> Dash {
+) -> Course {
     let at = |tag| keys.iter().find(|k| k.tag == tag).map(|k| k.distance);
-    let parameter = state.parameter;
-    let distance = driveline::sample_x(values, parameter);
-    let pose = rbr_recording::pose::CarPose {
-        position: state.motion.position,
-        orientation: state.motion.orientation,
-        velocity: state.motion.linear_velocity,
-    };
-    let wrong_way = driveline::sample_direction(track, parameter)
+    let (pose, distance) = (&body.pose, driveline::sample_x(values, body.track));
+    let wrong_way = driveline::sample_direction(track, body.track)
         .is_some_and(|along| driveline::wrong_way(pose.velocity, pose.rotate([0.0, 1.0, 0.0]), along));
     let stack = distance.map_or(Vec::new(), |x| {
         markers::pace_stack(keys, x)
@@ -347,18 +159,10 @@ pub fn dash(
             })
             .collect()
     });
-    Dash {
+    Course {
         distance,
         start: at(TAG_START),
         finish: at(TAG_FINISH),
-        water: state.water,
-        brakes: state.brakes as f32,
-        engine: state.engine,
-        battery: state.battery * sound::BATTERY_SCALE,
-        boost: state.boost,
-        engine_runs: state.engine_runs,
-        still: signals.0,
-        problem: signals.1,
         splits: keys.iter().filter(|k| k.tag == TAG_SPLIT).map(|k| k.distance).collect(),
         callouts: callouts.iter().map(|c| c.key.distance).collect(),
         wrong_way,
@@ -420,10 +224,10 @@ pub fn last_per_wheel(payloads: Vec<[u8; PAYLOAD_BYTES]>) -> Vec<[u8; PAYLOAD_BY
         .collect()
 }
 
-/// The race clock as the HUD record carries it.
+/// The race clock as the HUD shows it.
 pub fn race_hud(clock: RaceClock, penalties: f32) -> RaceHud {
     RaceHud {
-        time: clock.time,
+        time: clock.time as f32,
         countdown: clock.countdown,
         penalties,
         running: clock.running,
@@ -434,70 +238,26 @@ pub fn race_hud(clock: RaceClock, penalties: f32) -> RaceHud {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rbr_physics::mem::Mem;
-    use rbr_physics::spring_damper::DamperSignal;
-    use rbr_physics::step::runner::CAR_PTR;
-    use rbr_recording::sound::{CAR_WHEELS, WHEEL_STRUT, WHEEL_STRUT_VELOCITY};
+    use rbr_recording::particles::{EVENT_PAYLOAD_BYTES, RIM};
 
     #[test]
-    fn the_model_s_turbo_takes_the_turbo_words_in_the_1_02_sim_s_units() {
-        let sound = Sound { engine: std::array::from_fn(|i| (100.0 + i as f32).to_bits()), ..Sound::default() };
-        let model = rbr_engine::Telemetry {
-            boost_pressure: 2.5e5,
-            air_pressure: 1e5,
-            turbo_speed: 9000.0,
-            blow_off: 0.5,
-            anti_lag: true,
-            cut: 1.0,
-            ..rbr_engine::Telemetry::default()
+    fn dropping_the_events_keeps_the_car_s_state() {
+        let kinds = |p: &Picture| p.events.0.iter().map(|(kind, _)| *kind).collect::<Vec<_>>();
+        let mut picture = Picture {
+            tyres: TyrePayloads(vec![[1; PAYLOAD_BYTES]]),
+            events: Events((1..=RIM).map(|kind| (kind, [0; EVENT_PAYLOAD_BYTES])).collect()),
+            car: CarState { speed: 9.0, ..CarState::default() },
+            signals: Signals { fires: 1, speech: 1 << 8, still: Some([6, 3]), problem: Some(4) },
+            pace: vec![Callout::default()],
+            course: Course { distance: Some(80.0), callouts: vec![50.0], ..Course::default() },
+            flow: Flow { ended: true, ..Flow::default() },
+            ..Picture::default()
         };
-        let mut got = sound;
-        model_turbo(&mut got, &model);
-        let word = |s: &Sound, i: usize| f32::from_bits(s.engine[i]);
-        assert_eq!(word(&got, 2), 9000.0 * MODEL_TURBO_SPEED);
-        assert_eq!(word(&got, 3), 2.5);
-        assert_eq!(word(&got, 4), MODEL_ANTI_LAG);
-        assert_eq!(word(&got, 6), 1.5e5 * 0.5 * BLOW_OFF_LIFT * 0.05);
-        assert_eq!(word(&got, 7), 0.5 * BLOW_OFF_LIFT);
-        for i in [0, 1, 5, 8, 9, 10, 11] {
-            assert_eq!(got.engine[i], sound.engine[i], "word {i}");
-        }
-        // Anti-lag runs whether or not the step cuts an event; outside it the misfire word is the 1.02 sim's.
-        model_turbo(&mut got, &rbr_engine::Telemetry { cut: 0.0, ..model });
-        assert_eq!(word(&got, 4), MODEL_ANTI_LAG);
-        let mut got = sound;
-        model_turbo(&mut got, &rbr_engine::Telemetry { anti_lag: false, ..model });
-        assert_eq!(got.engine[4], sound.engine[4]);
-        // Before the model's first step (no air yet) the boost reads as the air's.
-        model_turbo(&mut got, &rbr_engine::Telemetry { air_pressure: 0.0, blow_off: 1.0, ..model });
-        assert_eq!((word(&got, 3), word(&got, 6)), (1.0, 0.0));
-    }
-
-    #[test]
-    fn damper_frame_prefers_emitted_payloads_and_falls_back_to_memory() {
-        let mut mem = Mem::new();
-        let car = 0x10000;
-        mem.map(CAR_PTR, &[0; 4]);
-        mem.set_u32(CAR_PTR, car);
-        mem.map(car, &[0; 0x500]);
-        let wheels = [0x20000, 0x21000, 0x22000, 0x23000];
-        for (k, wheel) in wheels.iter().enumerate() {
-            mem.map(*wheel, &[0; 0x1000]);
-            mem.set_u32(car + CAR_WHEELS + 4 * k as u32, *wheel);
-        }
-        // Wheel 0 keeps its memory words: no event for its strut.
-        for (i, word) in [11u32, 12, 13, 14, 15].iter().enumerate() {
-            mem.set_u32(wheels[0] + WHEEL_STRUT + 0x1c + 4 * i as u32, *word);
-        }
-        mem.set_f32(wheels[0] + WHEEL_STRUT_VELOCITY, 2.5);
-        let signal =
-            DamperSignal { owner_id: 7, peak_velocity: 3.5, bump_velocity: 0.5, droop_velocity: -0.25, valid: 1 };
-        let events = [(wheels[1] + WHEEL_STRUT, signal)];
-        let (words, velocity) = rbr_physics::step::read::damper_frame_mem(&mem, &events);
-        assert_eq!(words[0], [11, 12, 13, 14, 15]);
-        assert_eq!(velocity[0], 2.5);
-        assert_eq!(words[1], [7, 3.5f32.to_bits(), 0.5f32.to_bits(), (-0.25f32).to_bits(), 1]);
-        assert_eq!(velocity[1], 3.5);
-        assert_eq!(words[2], [0; DAMPER_WORDS]);
+        picture.drop_events();
+        assert_eq!(kinds(&picture), [ENGINE_NOISE, EXHAUST, LIGHTS]);
+        assert!(picture.tyres.0.is_empty() && picture.pace.is_empty());
+        assert_eq!((picture.car.speed, picture.signals), (9.0, Signals::default()));
+        assert_eq!(picture.course, Course { distance: Some(80.0), ..Course::default() });
+        assert_eq!(picture.flow, Flow::default());
     }
 }

@@ -6,12 +6,14 @@ use glam::Vec3;
 use rbr_gameplay::car_damage::CarriedDamage;
 use rbr_gameplay::control::CarControl;
 use rbr_physics::stage::typed::DriveLine;
-use rbr_physics::step::read::{SceneryObject, StageWorld};
+use rbr_physics::step::read::SceneryObject;
+use rbr_world::StageWorld;
 use rerbr_car_contract::CarPhysics;
 use rerbr_car_damage::{DamageState, ZoneMap};
 
 use super::crash_runs::{hits, on_stage, run_hit, Hit, Outcome};
 use super::physical::{Damage, Physical, Zones};
+use crate::test_boots::{rsf_cars, rsf_root, Ready};
 
 const FIESTA: (u32, &str) = (504, "Ford_Fiesta_Rally2_ngp7");
 /// The damage level words.
@@ -180,6 +182,7 @@ fn a_hard_landing_cuts_a_tyre_a_kerb_does_not_and_the_carried_puncture_starts_th
         // A restart gives the stage's start back: its own state, the carried puncture and not the drive's.
         p.place(None);
         assert!(p.car.tyre_deflation().iter().zip(&repeat).all(|(a, b)| (a - b).abs() < 0.02));
+        assert_eq!(p.state().wheels.map(|wheel| wheel.air_lost), p.car.tyre_deflation(), "what the sound reads");
     });
 }
 
@@ -188,37 +191,13 @@ fn a_hard_landing_cuts_a_tyre_a_kerb_does_not_and_the_carried_puncture_starts_th
 #[test]
 #[ignore]
 fn the_zone_maps_of_every_installed_car() {
-    use std::path::PathBuf;
-    let (Some(_), Some(root), Some(ngp)) = (
-        rbr_formats::data::Data::from_env().filter(|d| d.patch().is_some()),
-        std::env::var_os("RBR_RSF").map(PathBuf::from),
-        std::env::var_os("RBR_NGP_PHYSICS").map(PathBuf::from),
-    ) else {
-        return eprintln!("RBR_DATA, RBR_PATCH, RBR_RSF or RBR_NGP_PHYSICS unset; skipped");
-    };
-    let mut names: Vec<String> = std::fs::read_dir(root.join("rsfdata/cars"))
-        .unwrap()
-        .filter_map(|e| e.ok()?.path().file_stem().map(|s| s.to_string_lossy().into_owned()))
-        .collect();
-    names.sort();
-    let choices: Vec<(String, String)> = names.iter().map(|n| (n.clone(), format!("--rsf-car {n}"))).collect();
-    let env = |name| std::env::var_os(name).map(PathBuf::from);
+    let Some(root) = rsf_root() else { return };
     let (mut with, mut without) = (0, Vec::new());
-    for (name, car_args) in choices {
-        let argv = format!(
-            "--autopilot /tmp/x --boot --rsf-stage 504 {car_args} --physics physical --ngp-physics {}",
-            ngp.display()
-        );
-        let mut args =
-            crate::args::parse(argv.split(' ').map(str::to_owned), env("RBR_DATA"), Some(root.clone())).unwrap();
-        let result = super::on_big_stack(move || {
-            let data = rbr_formats::data::Data::new(args.data.clone(), env("RBR_PATCH"));
-            let rsf = args.rsf.clone().unwrap();
-            let (_, weather) = crate::race::race_weather(&args, rsf.id).unwrap();
-            args.stage = rsf.stage(weather.letter_char());
-            let stage = crate::stage::stage_data(&data, &args.stage, rbr_formats::car_pack::SLOT).unwrap();
-            let (data, race) = crate::race::race(&args, data, &stage, rbr_formats::car_pack::SLOT).ok()?;
-            let body = crate::boot::car_model_body(&data, &race).ok()?;
+    for name in rsf_cars(&root) {
+        let args = format!("--autopilot /tmp/x --boot --rsf-stage 504 --physics physical --rsf-car {name}");
+        let result = super::on_big_stack(|| {
+            let ready = Ready::of(&args).ok()?;
+            let body = crate::boot::car_model_body(&ready.data, &ready.race).ok()?;
             Some((body.zones.has_maps(), body.zones.faces.len()))
         });
         match result.ok().flatten() {
@@ -383,13 +362,13 @@ fn physical_s_radiator_overheat() {
     });
 }
 
-/// A hard hit on the front left: 40000 N s forward at a point 0.3 m inside the left front wheel and ahead of it (the zone of
+/// A hard hit on the front left: 1.9 m of crush (a pole hit of 40000 N s on the Fiesta Rally2) at a point 0.3 m inside the left front wheel and ahead of it (the zone of
 /// its top mount, table 20 zone 26), as one impact of the rules. Hits the damage at `level` of `p` (as the test sets it).
 fn front_left_hit(p: &mut Physical) {
     let pose = p.pose();
     let wheel = p.car.wheels()[0].pose.centre();
     let at = pose.to_world([wheel[0] + 0.3, wheel[1] - 0.3, wheel[2] + 0.1]);
-    p.strike(&[(at, pose.rotate([0.0, -40000.0, 0.0]))]);
+    p.strike(&[rerbr_contacts::Crush { point: at.into(), depth: 1.9, met: true }]);
 }
 
 /// The car coasting 2 s from 15 m/s in neutral, steering centred, from the stage's start: its heading change (rad,

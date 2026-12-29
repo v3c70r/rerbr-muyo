@@ -34,7 +34,10 @@ impl<'a> Pilot<'a> {
                 .with_step(live.step_clock().step)
                 .with_limit(live.physical().map_or_else(|| rev_limit(live), |p| p.rev_limit_rpm()))
                 .with_obstacles(&stage.obstacles);
-            let driver = if live.physical().is_some() { driver.with_physical_car() } else { driver };
+            let driver = match live.physical() {
+                Some(p) => driver.with_physical_car().with_gears(p.top_gear()),
+                None => driver,
+            };
             let driver = driver.with_hairpins();
             let driver = match stage.period() {
                 Some(period) => driver.with_period(period),
@@ -58,7 +61,7 @@ impl<'a> Pilot<'a> {
                     QuantizedControl { brake: 255, ..QuantizedControl::default() }
                 } else {
                     // A lesson ends by the school, not the card (lesson 10's map has no finish, its card a finish time).
-                    // Our physical car's finish is the game's card (the image's time keeper follows NGP's parked car).
+                    // Our physical car's finish is the game's card: its boot has no image time keeper to follow it.
                     let finished = live.school().is_none()
                         && match live.physical() {
                             Some(_) => live.game().time_card().finish_time.is_some(),
@@ -104,8 +107,8 @@ pub struct Drove {
     pub out: Option<crate::rally::StageOut>,
 }
 
-/// `--aim`'s coast: `steps` frames after `step` (the one the step stopped at), each `frame` (the last good step's,
-/// without its HUD record) with its steps and the control `q` without gear pulses. Returns the frames written.
+/// `--aim`'s coast: `steps` frames from `step` on (the one that stopped), each `frame` (the last good step's) with its
+/// own step counters and the control `q` without gear pulses. Returns the frames written.
 fn coast(
     file: &mut impl Write,
     frame: &[u8],
@@ -150,8 +153,8 @@ fn body_columns(wheels: &[rerbr_car_contract::WheelPose; 4], pose: &rbr_recordin
     let travel = |w: usize| wheels[w].strut_travel;
     format!(
         " {:.5} {:.5} {:.4} {:.4} {:.4} {:.4}",
-        left[2].asin(),
-        forward[2].asin(),
+        libm::asinf(left[2]),
+        libm::asinf(forward[2]),
         travel(0),
         travel(1),
         travel(2),
@@ -163,12 +166,12 @@ fn body_columns(wheels: &[rerbr_car_contract::WheelPose; 4], pose: &rbr_recordin
 /// counter-clockwise positive, z up; 0 under 0.5 m/s).
 pub(crate) fn yaw_and_sideslip(pose: &rbr_recording::pose::CarPose) -> (f32, f32) {
     let f = pose.forward();
-    let yaw = f[1].atan2(f[0]);
+    let yaw = libm::atan2f(f[1], f[0]);
     let [vx, vy, _] = pose.velocity;
-    if vx.hypot(vy) < 0.5 {
+    if libm::hypotf(vx, vy) < 0.5 {
         return (yaw, 0.0);
     }
-    let beta = (f[0] * vy - f[1] * vx).atan2(f[0] * vx + f[1] * vy);
+    let beta = libm::atan2f(f[0] * vy - f[1] * vx, f[0] * vx + f[1] * vy);
     (yaw, beta)
 }
 
@@ -324,7 +327,8 @@ pub fn drive(
     let mut off_road = 0;
     for k in 0..steps {
         let step = start + k;
-        let answer = live.answer(&control)?;
+        let pre = live.next_step();
+        live.answer(&control)?;
         if live.stopped() {
             drove.end = format!("the step stopped at step {step} (stderr)");
             if let (Some(aim), Some((frame, q))) = (aim, &last) {
@@ -333,7 +337,8 @@ pub fn drive(
             }
             break;
         }
-        file.write_all(&answer[..FRAME_BYTES]).map_err(failed)?;
+        let frame = live.recording_frame(pre, &control);
+        file.write_all(&frame).map_err(failed)?;
         drove.steps += 1;
         if let Some(log) = &mut steer_log {
             log.frame(live.runner(), step, &live.take_steer_torques(), &[])?;
@@ -377,7 +382,7 @@ pub fn drive(
                 t: (step - start) as f32 * live.step_clock().step,
                 dist: at_dist,
                 speed: sense.pose.speed(),
-                off: off_pt[0].hypot(off_pt[1]),
+                off: libm::hypotf(off_pt[0], off_pt[1]),
             });
         }
         if let Some((trace, path, dt, before)) = &mut trace {
@@ -388,7 +393,7 @@ pub fn drive(
             let at = sense.pose.position;
             // The distance from the driveline, as the controller's tracking guard reads it (`control`).
             let line = point(driver.track, sense.parameter);
-            let off = (at[0] - line[0]).hypot(at[1] - line[1]);
+            let off = libm::hypotf(at[0] - line[0], at[1] - line[1]);
             let runner = live.runner();
             let (glong, glat) = before.map_or((0.0, 0.0), |v| specific_force(&sense.pose, v, *dt));
             *before = Some(sense.pose.velocity);
@@ -431,7 +436,7 @@ pub fn drive(
         }
         let off = sub(sense.pose.position, point(driver.track, sense.parameter));
         let height = off[2];
-        let off = off[0].hypot(off[1]);
+        let off = libm::hypotf(off[0], off[1]);
         off_road = if off > OFF_ROAD { off_road + 1 } else { 0 };
         if driver.pad_done() {
             drove.end = "the manoeuvre is done".to_owned();
@@ -453,7 +458,7 @@ pub fn drive(
         }
         if let Some(aim) = aim {
             let to = sub([aim.at[0], aim.at[1], sense.pose.position[2]], sense.pose.position);
-            if hit.is_none() && to[0].hypot(to[1]) < AIM_HIT {
+            if hit.is_none() && libm::hypotf(to[0], to[1]) < AIM_HIT {
                 eprintln!("autopilot: step {step}: within {AIM_HIT} m of the aim point");
                 hit = Some(step);
             }
@@ -483,7 +488,7 @@ pub fn drive(
             driver.control(step + 1, &sense, finished)
         };
         rbr_physics::engine_driveline::layout::car::set_brake_scale(driver.brake_scale());
-        last = Some((answer[..FRAME_BYTES].to_vec(), q));
+        last = Some((frame, q));
         if k % 500 == 0 {
             eprintln!(
                 "autopilot: step {step}: at {:.1} of {:.1} m, {off:.1} m off the driveline, {speed:.1} m/s (target {:.1}), gear {}, engine {:.0} rad/s, steering {}, {height:.1} m above the driveline, at {:.0},{:.0},{:.1}",
@@ -515,19 +520,18 @@ pub fn drive(
             eprintln!("autopilot: step {step}: tyre image written to {}", path.display());
         }
     }
-    // NGP's tyres at the end of the run (the HUD's record: the skin's mean and the tread's temperature, the mean wear):
-    // a cross-check for the physical car's, never a source.
-    for (name, t) in ["front left", "front right", "rear left", "rear right"]
-        .iter()
-        .zip(rbr_physics::step::read::tyre_temperatures(live.runner()))
-    {
+    // NGP's tyres at the end of the run (the skin's mean and the tread's temperature, the mean wear): a cross-check for the
+    // physical car's, never a source.
+    for (name, wheel) in ["front left", "front right", "rear left", "rear right"].iter().zip(live.car().wheels) {
+        let t = wheel.tyre;
         if t.tread > 0.0 {
+            let skin = t.sectors.iter().map(|sector| sector.temperature).sum::<f32>() / t.sectors.len() as f32;
             eprintln!(
                 "autopilot: NGP's {name} tyre: tread {:.1} C, skin {:.1} C, grip {:.3}, worn {:.2} % of the tread",
                 t.tread - 273.15,
-                t.surface - 273.15,
+                skin - 273.15,
                 t.grip,
-                100.0 * t.wear
+                100.0 * t.wear()
             );
         }
     }

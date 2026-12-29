@@ -7,7 +7,7 @@ use super::{Renderer, DEPTH_FORMAT};
 use crate::camera::Frustum;
 use crate::gpu_util;
 use crate::stage::{Layer, Lod};
-use crate::sun::{self, Cascades, SunShadow};
+use crate::sun::{self, Cascades, Due, Onto, SunShadow};
 use glam::camera::lh::{proj::directx, view};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
@@ -29,12 +29,12 @@ pub(super) fn shadow_size(detail: super::Detail) -> u32 {
     }
 }
 /// The share of the car's map's side each layer, the sun's and the contact shadow's, is drawn into (its top-left
-/// corner, the rest left clear), so that the views seen from outside draw a quarter of the texels: there the sun's
-/// layer shows only in the shadow on the ground, and the contact layer, blurred over 8 cm steps, in none. The in-car
-/// view keeps the sun's layer whole: the sun through the windows on the pillars and the dash shows its texels (at half
-/// a pillar's foot and the dash's corner lit where the whole map shades them; 580 chase frames, 0.01% of pixels apart).
-pub(super) fn drawn_share(outside_view: bool) -> [f32; 2] {
-    [if outside_view { 0.5 } else { 1.0 }, 0.5]
+/// corner, the rest left clear). The contact layer, blurred over 8 cm steps, shows its texels in no view. The sun's
+/// shows them on the pillars and the dash in the cockpit, and from outside where the sun grazes a panel (6 mm texels
+/// drew the shadow's edge in 9 cm steps), so only [`Detail::Low`](super::Detail::Low) draws it at half from outside.
+pub(super) fn drawn_share(detail: super::Detail, outside_view: bool) -> [f32; 2] {
+    let coarse = outside_view && detail == super::Detail::Low;
+    [if coarse { 0.5 } else { 1.0 }, 0.5]
 }
 
 const SHADOW_MARGIN: f32 = 0.5;
@@ -86,7 +86,7 @@ impl Renderer {
             Mat4::from_translation(Vec3::new(share - 1.0, 1.0 - share, 0.0))
                 * Mat4::from_scale(Vec3::new(share, share, 1.0))
         };
-        let [sun_share, ground_share] = drawn_share(self.outside_view);
+        let [sun_share, ground_share] = drawn_share(self.enhance.detail, self.outside_view);
         Some([
             corner(sun_share) * along(sun, up, 2.0 * radius),
             corner(ground_share) * along(Vec3::NEG_Y, Vec3::Z, 2.0 * radius + GROUND_REACH[1]),
@@ -151,6 +151,8 @@ pub(super) struct Casting<'a> {
     pub(super) meshes: &'a [GpuMesh],
     /// The still meshes by place, when made over `meshes` ([`MeshGrid::ready`]): a layer looks at those near it.
     pub(super) grid: Option<&'a MeshGrid>,
+    /// Which meshes move ([`MeshGrid::moves`]), for the cascades.
+    pub(super) movers: Option<&'a MeshGrid>,
     pub(super) buffers: &'a [MeshBuffers],
     pub(super) sun: &'a SunShadow,
     pub(super) queue: &'a wgpu::Queue,
@@ -160,7 +162,10 @@ pub(super) struct Casting<'a> {
 pub(super) struct Layers {
     /// The cascades ([`Renderer::cascades`]), and which of them are drawn ([`crate::sun::CascadesDrawn`]).
     pub(super) cascades: Option<Cascades>,
-    pub(super) due: [bool; 3],
+    pub(super) due: [Due; 3],
+    /// Where each that has its moving casters alone drawn gets the still ones' map back first
+    /// ([`crate::sun::CascadesDrawn::repaint`]).
+    pub(super) repaint: [Vec<crate::sun::Texels>; 3],
     /// The far layer, when it is due ([`crate::sun::FarDrawn`]).
     pub(super) far: Option<Mat4>,
     /// The headlights' map.
@@ -185,20 +190,37 @@ impl Casting<'_> {
         mut around: impl FnMut(&mut wgpu::CommandEncoder, &'static str, bool),
     ) {
         const CASCADES: [&str; 3] = ["sun cascade 1", "sun cascade 2", "sun cascade 3"];
-        let &Layers { cascades, due, far, lamp, world, eye, drop } = layers;
-        let mut drawn = Vec::new();
-        if let Some(cascades) = cascades {
-            let matrices = cascades.matrices.into_iter().enumerate().filter(|&(i, _)| due[i]);
-            drawn.extend(matrices.map(|(i, m)| (CASCADES[i], i, m, Some(eye), drop)));
+        let &Layers { cascades, due, ref repaint, far, lamp, world, eye, drop } = layers;
+        for (i, matrix) in cascades.into_iter().flat_map(|cascades| cascades.matrices).enumerate() {
+            if due[i] == Due::Held {
+                continue;
+            }
+            around(encoder, CASCADES[i], true);
+            // A mesh may stay out of the near cascades ([`GpuMesh::sun_cascades`]); every other layer takes it.
+            let mut draw = |onto, keep: &dyn Fn(usize) -> bool| {
+                let keep = |slot: usize, mesh: &GpuMesh| mesh.sun_cascades && keep(slot);
+                self.draw_layer_of(encoder, i, matrix, Some(eye), drop, onto, keep);
+            };
+            let moves = |slot: usize| self.movers.is_some_and(|movers| movers.moves(slot));
+            match due[i] {
+                Due::Held => {}
+                Due::Whole => draw(Onto::Map, &|_| true),
+                Due::Moving { still } => {
+                    if still {
+                        draw(Onto::Still, &|slot| !moves(slot));
+                    }
+                    draw(Onto::Over(&repaint[i]), &moves);
+                }
+            }
+            around(encoder, CASCADES[i], false);
         }
+        let mut drawn = Vec::new();
         drawn.extend(far.map(|m| ("sun far layer", crate::sun::FAR, m, Some(eye), drop)));
         drawn.extend(lamp.map(|m| ("lamp shadow", crate::sun::LAMP, m, Some(eye), Vec3::ZERO)));
         drawn.extend(world.map(|m| ("sun world layer", crate::sun::WORLD, m, None, drop)));
         for (label, index, matrix, eye, drop) in drawn {
             around(encoder, label, true);
-            // A mesh may stay out of the near cascades ([`GpuMesh::sun_cascades`]); every other layer takes it.
-            let near = index < crate::sun::FAR;
-            self.draw_layer_of(encoder, index, matrix, eye, drop, |mesh| !near || mesh.sun_cascades);
+            self.draw_layer(encoder, index, matrix, eye, drop);
             around(encoder, label, false);
         }
     }
@@ -214,10 +236,11 @@ impl Casting<'_> {
         eye: Option<Vec3>,
         drop: Vec3,
     ) {
-        self.draw_layer_of(encoder, index, matrix, eye, drop, |_| true);
+        self.draw_layer_of(encoder, index, matrix, eye, drop, Onto::Map, |_, _| true);
     }
 
-    /// [`Casting::draw_layer`] over the meshes `keep` names alone.
+    /// [`Casting::draw_layer`] over the meshes (slot and mesh) `keep` names alone, `onto` what is there.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_layer_of(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -225,7 +248,8 @@ impl Casting<'_> {
         matrix: Mat4,
         eye: Option<Vec3>,
         drop: Vec3,
-        keep: impl Fn(&GpuMesh) -> bool,
+        onto: Onto,
+        keep: impl Fn(usize, &GpuMesh) -> bool,
     ) {
         let frustum = Frustum::from_view_projection(matrix);
         let mut casters = Vec::new();
@@ -234,11 +258,11 @@ impl Casting<'_> {
             let (low, high) = ground_box(matrix);
             grid.near(low, high)
         });
-        let meshes: Box<dyn Iterator<Item = &GpuMesh>> = match &near {
-            Some(near) => Box::new(near.iter().map(|&i| &self.meshes[i as usize])),
-            None => Box::new(self.meshes.iter()),
+        let meshes: Box<dyn Iterator<Item = (usize, &GpuMesh)>> = match &near {
+            Some(near) => Box::new(near.iter().map(|&i| (i as usize, &self.meshes[i as usize]))),
+            None => Box::new(self.meshes.iter().enumerate()),
         };
-        for mesh in meshes.filter(|mesh| casts(mesh) && keep(mesh)) {
+        for (_, mesh) in meshes.filter(|&(slot, mesh)| casts(mesh) && keep(slot, mesh)) {
             if mesh.bounds.is_some_and(|(centre, half)| !frustum.intersects_box(centre, half)) {
                 continue;
             }
@@ -271,7 +295,7 @@ impl Casting<'_> {
                 })
             })
         });
-        self.sun.draw_cascade(self.queue, encoder, index, matrix, drop, |pass, pipelines| {
+        self.sun.draw_cascade(self.queue, encoder, index, matrix, drop, onto, |pass, pipelines| {
             let mut bound = Bound::new(self.buffers);
             // Which pipeline is set (instanced, cut-out), and whether an uncut draw's group is bound.
             let (mut set, mut uncut_bound) = (None, false);
@@ -294,7 +318,13 @@ impl Casting<'_> {
 
 /// Whether `mesh` is one the sun's maps may draw.
 fn casts(mesh: &GpuMesh) -> bool {
-    mesh.visible && mesh.in_car.is_none() && !mesh.sky_dome
+    mesh.visible && mesh.in_car.is_none()
+}
+
+/// The box of `mesh` where it casts into the sun's near cascades, if it does.
+pub(super) fn cast_box(mesh: &GpuMesh) -> Option<(Vec3, Vec3)> {
+    let near = casts(mesh) && mesh.sun_cascades && mesh.draws.iter().any(|draw| casting(mesh, draw));
+    mesh.bounds.filter(|_| near)
 }
 
 /// Whether `draw` of `mesh` casts into the sun's maps where its level of detail shows: those that write depth (or, the
@@ -324,7 +354,7 @@ impl Movers {
             let Some(mesh) = meshes.get(index as usize) else {
                 continue;
             };
-            let could = mesh.in_car.is_none() && !mesh.sky_dome && mesh.sun_cascades;
+            let could = mesh.in_car.is_none() && mesh.sun_cascades;
             let now = mesh.bounds.filter(|_| could && mesh.draws.iter().any(|draw| casting(mesh, draw)));
             let was = match now {
                 Some(now) => self.boxes.insert(index, now),
@@ -397,13 +427,7 @@ pub(super) fn shadow_map(
             ..Default::default()
         })
     });
-    let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("car shadow"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        compare: Some(wgpu::CompareFunction::LessEqual),
-        ..Default::default()
-    });
+    let shadow_sampler = gpu_util::shadow_sampler(device, "car shadow");
     (shadow_view, shadow_layers, shadow_sampler)
 }
 
@@ -430,7 +454,10 @@ pub(super) fn filter_steps(matrices: [Mat4; 2]) -> [f32; 2] {
 }
 
 /// The depth range pass's shader (`shadow_range.wgsl`).
-pub(crate) const RANGE_SHADER: &str = include_str!("../shadow_range.wgsl");
+const RANGE_SHADER: &str = include_str!("../shadow_range.wgsl");
+#[cfg(test)]
+crate::shader_check::wgsl_builds!(the_shadow_range_shader_builds, RANGE_SHADER);
+
 /// Texels a side of [`ShadowRange`]'s cells (`RANGE_CELL` in `shadow_range.wgsl` and `shader.wgsl`).
 const RANGE_CELL: u32 = 4;
 

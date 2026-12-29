@@ -1,22 +1,23 @@
 //! The championship in the launcher: the Championship tab's page (`Form::championship_page`) and a stage's launch
 //! (`Form::start_championship_stage`), the way the Drive page starts any stage, on the itinerary's road and clock.
 
+use std::cell::RefCell;
 use std::path::Path;
 
-use rbr_formats::saves::SaveDir;
 use rbr_gameplay::car_damage::CarriedDamage;
 use rbr_gameplay::race_options::{DamageLevel, RaceOptions};
 use rbr_gameplay::weather::{Draws, Preset, Weather};
 use rbr_recording::physics::PhysicsId;
+use rbr_render::options::Args;
 use rbr_season::config::Damage;
 use rbr_season::event::{Conditions, Turn};
 
 use super::view::Env;
 use super::{wetness, Request, StageStart};
 use crate::catalog::{self, TyreChoice};
-use crate::command::clock_args;
+use crate::command::temperature_args;
 use crate::pages::Issue;
-use crate::settings::wetness_name;
+use crate::settings::{clock_text, wetness_name, TyreStart};
 use crate::{car_browser, Form};
 
 impl Form {
@@ -66,7 +67,7 @@ impl Form {
             Some(minutes) if self.championship.park.is_none() && self.championship.view == super::View::Running => {
                 let car = self.car().cloned().unwrap_or_default();
                 let archive = self.ngp_archive();
-                self.championship.open_park(&self.data, &car, Some(Path::new(&archive)), minutes);
+                self.championship.open_park(&car, Path::new(&archive), minutes);
             }
             None => self.championship.park = None,
             _ => {}
@@ -92,6 +93,12 @@ impl Form {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
         );
         let archive = self.ngp_archive();
+        let next = self.championship.next_stage().map(|(_, _, s)| (s.stage.key.parse(), s.conditions, s.clock));
+        self.championship.temperatures = match next {
+            Some((Ok(map), conditions, clock)) => self.championship_temperatures(map, conditions, clock),
+            _ => None,
+        };
+        let car_tyres = RefCell::new(self.car_tyres.clone());
         let env = Env {
             here: &here,
             profile: &mut profile,
@@ -101,13 +108,15 @@ impl Form {
             saved: &saved,
             blocker: blocker.as_ref(),
             ngp_only: !self.drive_physics().keeps_championship(),
-            physics: self.drive_physics().season_physics(),
+            physics: self.drive_physics(),
+            car_tyres: &car_tyres,
             seed,
             archive: Path::new(&archive),
             renamed: &self.catalog.renamed,
         };
         let request = self.championship.ui(ui, env);
         self.championship.profile = profile;
+        self.car_tyres = car_tyres.into_inner();
         match request {
             Some(Request::Launch(start)) => self.start_championship_stage(start),
             Some(Request::Setup) => self.open_setup(),
@@ -122,13 +131,21 @@ impl Form {
         }
     }
 
+    /// The physical car's air and road temperatures on a championship's stage, °C, by the itinerary's road and clock; none
+    /// on NGP.
+    fn championship_temperatures(&self, map: u32, conditions: Conditions, clock: f32) -> Option<[i32; 2]> {
+        let physical = self.drive_physics().is_physical();
+        let (_, weather, _) = physical.then(|| self.championship_weather(map, conditions).ok())??;
+        self.temperatures(&weather, minutes(clock), None, None)
+    }
+
     /// Why a championship stage does not start on the drive's physics: the season under way started on another line,
     /// or the physics keeps no championship.
     fn stage_refusal(&self) -> Option<String> {
         let drive = self.drive_physics();
         let season = self.championship.run.as_ref().map(|r| &r.event.physics);
-        match season.filter(|s| s.line() != drive.season_physics()) {
-            Some(season) => Some(other_line(season, &drive.season_physics())),
+        match season.filter(|s| s.line() != drive.on_season(s)) {
+            Some(season) => Some(other_line(season, &drive.on_season(season))),
             None => (!drive.keeps_championship()).then(|| NO_CHAMPIONSHIP.to_owned()),
         }
     }
@@ -158,57 +175,61 @@ impl Form {
         Err(last)
     }
 
-    /// Starts a championship's stage like the Drive page's Start, on the itinerary's road and clock, the tyre and setup
-    /// picked, the championship's damage and the files `stage_start` named.
+    /// Starts a championship's stage ([`Form::championship_args`]).
     pub fn start_championship_stage(&mut self, start: StageStart) {
-        let StageStart { map, conditions, clock, tyre, setup, damage, args: mut extra } = start;
-        // A stage is driven on the season's own physics line, and the experimental physics keeps no championship
-        // results: such a stage doesn't start (a trial, practice that is not recorded, still does).
-        let recorded = extra.iter().any(|a| a == "--championship");
-        let weather = match self.stage_refusal().filter(|_| recorded) {
-            None => self.championship_weather(map, conditions),
-            Some(why) => Err(why),
-        };
-        match weather {
-            Ok((stage, weather, off)) => {
-                self.map = self.catalog.map_index(map).unwrap_or(self.map);
-                self.validate_weather_row();
-                self.select_setup();
-                if let Err(e) = self.setup.choose(&setup) {
-                    eprintln!("launcher: setup {}: {e}; the stage keeps the current setup", setup.label());
-                }
-                // A championship stage is offered to the stage record and the personal best; a trial is practice.
-                if recorded {
-                    let saves = SaveDir::new(&self.records()).path.display().to_string();
-                    extra.extend([
-                        "--saves".to_owned(),
-                        saves,
-                        "--profile".to_owned(),
-                        self.championship.profile.clone(),
-                    ]);
-                }
-                if off {
-                    extra.extend(["--wetness".to_owned(), wetness_name(weather.wetness).to_owned()]);
-                }
-                let minutes = (clock * 60.0).round() as u32 % (24 * 60);
-                let damage = match damage {
-                    Damage::Off => DamageLevel::Off,
-                    Damage::Reduced => DamageLevel::Reduced,
-                    Damage::Realistic => DamageLevel::Realistic,
-                };
-                let options = RaceOptions { weather: Preset::Random, damage, ..self.options };
-                let chosen = std::mem::replace(&mut self.tyre, TyreChoice::Fixed(tyre));
-                if let Some(args) = self.launch_args(stage, options, weather, extra, clock_args(Some(minutes))) {
-                    self.spawn(args);
-                }
-                self.tyre = chosen;
-            }
-            Err(e) => self.status = e,
+        if let Some(args) = self.championship_args(start) {
+            self.spawn(args);
         }
         if self.child.is_none() {
             self.championship.abort_stage_start();
         }
     }
+
+    /// The viewer command of a championship's stage, made like the Drive page's Start, on the itinerary's road and clock,
+    /// the tyre and setup picked, the championship's damage and the files `stage_start` named; `None` with the reason in
+    /// the status.
+    pub(crate) fn championship_args(&mut self, start: StageStart) -> Option<Vec<String>> {
+        let StageStart { map, conditions, clock, tyre, setup, damage, args: mut extra } = start;
+        // A recorded stage is driven on the season's own physics line: on another line it doesn't start
+        // (a trial, practice that is not recorded, still does).
+        let recorded = rbr_recording::replay::has(&extra, "--championship");
+        let weather = match self.stage_refusal().filter(|_| recorded) {
+            None => self.championship_weather(map, conditions),
+            Some(why) => Err(why),
+        };
+        let (stage, weather, off) = weather.map_err(|e| self.status = e).ok()?;
+        self.map = self.catalog.map_index(map).unwrap_or(self.map);
+        self.validate_weather_row();
+        self.select_setup();
+        if let Err(e) = self.setup.choose(&setup) {
+            eprintln!("launcher: setup {}: {e}; the stage keeps the current setup", setup.label());
+        }
+        // A championship stage is offered to the stage record and the personal best; a trial is practice.
+        if recorded {
+            extra.extend(self.records_args());
+        }
+        if off {
+            extra.extend(["--wetness".to_owned(), wetness_name(weather.wetness).to_owned()]);
+        }
+        let temperatures = self.championship_temperatures(map, conditions, clock);
+        extra.extend(temperature_args(temperatures, TyreStart::default()));
+        let damage = match damage {
+            Damage::Off => DamageLevel::Off,
+            Damage::Reduced => DamageLevel::Reduced,
+            Damage::Realistic => DamageLevel::Realistic,
+        };
+        let options = RaceOptions { weather: Preset::Random, damage, ..self.options };
+        let chosen = std::mem::replace(&mut self.road.tyre, TyreChoice::Fixed(tyre));
+        let start = Args::default().value("--clock", Some(clock_text(minutes(clock))));
+        let args = self.launch_args(stage, options, weather, extra, start.0);
+        self.road.tyre = chosen;
+        args
+    }
+}
+
+/// The itinerary's `clock`, hours, as minutes past midnight.
+fn minutes(clock: f32) -> u32 {
+    (clock * 60.0).round() as u32 % (24 * 60)
 }
 
 /// Why a championship stage does not start with the experimental physics.

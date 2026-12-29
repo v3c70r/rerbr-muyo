@@ -1,5 +1,5 @@
 use super::*;
-use crate::stage::{Draw, FaceRole, Layer, Lod};
+use crate::stage::{testing, Draw, FaceRole, Layer, Lod};
 use rbr_formats::{ini, sgc};
 use rbr_recording::detach;
 
@@ -190,24 +190,14 @@ fn a_damaged_panel_moves_by_its_placed_delta_and_scrapes() {
 
 #[test]
 fn the_glass_gets_an_inner_side_drawn_before_it() {
-    let vertex = |position: [f32; 3]| Vertex { position, normal: [0.0, 0.0, 1.0], ..bytemuck::Zeroable::zeroed() };
+    let vertex = |position: [f32; 3]| Vertex { position, normal: [0.0, 0.0, 1.0], ..Default::default() };
     let mesh = |glass: bool| {
         let role = if glass { FaceRole::Glass } else { FaceRole::Body };
         let shade = Shade { role, ..Shade::default() };
         let pass = if glass { Pass::Blended } else { Pass::Opaque };
-        Mesh {
-            layer: Layer::Blended,
-            bounds: None,
-            cell: None,
-            vertices: vec![vertex([0.0; 3]), vertex([1.0, 0.0, 0.0]), vertex([0.0, 1.0, 0.0])],
-            indices: vec![0, 1, 2],
-            draws: vec![Draw {
-                indices: 0..3,
-                state: draw_state(None, None, None, pass, Some(shade)),
-                lod: Lod::Always,
-            }],
-            sun_cascades: true,
-        }
+        let vertices = vec![vertex([0.0; 3]), vertex([1.0, 0.0, 0.0]), vertex([0.0, 1.0, 0.0])];
+        let state = draw_state(None, None, None, pass, Some(shade));
+        Mesh { layer: Layer::Blended, ..testing::mesh(vertices, vec![0, 1, 2], state) }
     };
     let crack = MeshDamage { crack: Some(damage::Crack { window: 0, high: false }), ..MeshDamage::default() };
     let mut car = Car {
@@ -266,8 +256,7 @@ fn passes_and_lists_follow_class_and_opacity() {
 
 #[test]
 fn skip_reasons_follow_name_and_part() {
-    let parts = ini::parse("[e_wheel_gravel_lf]\r\nFaceBlock0_Shader = CarTire\r\nFaceBlock0_Material = m\r\n[e_light_lf]\r\nFaceBlock0_Shader = CarLight\r\nFaceBlock0_Material = m\r\nSwitch = true\r\nSwitchBox = light_lf\r\nPredicate = on\r\n[e_light_lf_off]\r\nFaceBlock0_Shader = CarLight\r\nFaceBlock0_Material = m\r\nSwitch = true\r\nSwitchBox = light_lf\r\nPredicate = off\r\n[e_box_off]\r\nFaceBlock0_Shader = CarLight\r\nFaceBlock0_Material = m\r\nSwitch = true\r\nSwitchBox = horn\r\nPredicate = off\r\n[e_sparewheelstrap_snow]\r\nFaceBlock0_Shader = CarTextureNoDirt\r\nFaceBlock0_Material = m\r\n[e_empty]\r\nSwitch = false\r\n[e_body]\r\nFaceBlock0_Shader = CarPaint\r\nFaceBlock0_Material = m\r\n")
-        .unwrap();
+    let parts = ini::sections("[e_wheel_gravel_lf]\r\nFaceBlock0_Shader = CarTire\r\nFaceBlock0_Material = m\r\n[e_light_lf]\r\nFaceBlock0_Shader = CarLight\r\nFaceBlock0_Material = m\r\nSwitch = true\r\nSwitchBox = light_lf\r\nPredicate = on\r\n[e_light_lf_off]\r\nFaceBlock0_Shader = CarLight\r\nFaceBlock0_Material = m\r\nSwitch = true\r\nSwitchBox = light_lf\r\nPredicate = off\r\n[e_box_off]\r\nFaceBlock0_Shader = CarLight\r\nFaceBlock0_Material = m\r\nSwitch = true\r\nSwitchBox = horn\r\nPredicate = off\r\n[e_sparewheelstrap_snow]\r\nFaceBlock0_Shader = CarTextureNoDirt\r\nFaceBlock0_Material = m\r\n[e_empty]\r\nSwitch = false\r\n[e_body]\r\nFaceBlock0_Shader = CarPaint\r\nFaceBlock0_Material = m\r\n");
     assert_eq!(part_for("ghost_external", &parts, SURFACE).unwrap_err(), Skip::Ghost);
     assert_eq!(part_for("texture_dirtmap", &parts, SURFACE).unwrap_err(), Skip::Overlay);
     assert_eq!(part_for("Plane_body", &parts, SURFACE).unwrap_err(), Skip::Plane);
@@ -287,11 +276,70 @@ fn skip_reasons_follow_name_and_part() {
     assert!(part_for("e_body", &parts, SURFACE).is_ok());
 }
 
+/// The names of the meshes `names` and of their sections once [`share_parts`] gave `set` its part.
+fn shared(set: Set, names: &[&str]) -> Vec<String> {
+    let zero = sgc::Transform {
+        scale: [0.0; 3],
+        axis: [0.0; 3],
+        angle: 0.0,
+        translation: [0.0; 3],
+        axis2: [0.0; 3],
+        angle2: 0.0,
+    };
+    let mut model: Vec<sgc::Element> = names
+        .iter()
+        .map(|name| {
+            sgc::Element::Mesh(sgc::Mesh {
+                node: sgc::Node { name: (*name).to_owned(), id: 1, parent: -1, transform: zero, world: [[0.0; 4]; 3] },
+                damageable: false,
+                centre: [0.0; 3],
+                half_extent: [0.0; 3],
+                stream_flags: 0,
+                vertices: Vec::new(),
+                uvs: Vec::new(),
+                aux: Vec::new(),
+                triangles: Vec::new(),
+                faces: Vec::new(),
+                morph_targets: Vec::new(),
+                morph_lists: Vec::new(),
+            })
+        })
+        .collect();
+    let mut sections: Vec<Section> =
+        names.iter().map(|name| Section { name: (*name).to_owned(), entries: Vec::new() }).collect();
+    share_parts(set, &mut model, &mut sections);
+    let meshes: Vec<String> = model
+        .into_iter()
+        .filter_map(|element| match element {
+            sgc::Element::Mesh(mesh) => Some(mesh.node.name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(meshes, sections.into_iter().map(|section| section.name).collect::<Vec<_>>());
+    meshes
+}
+
+#[test]
+fn a_set_draws_the_part_a_model_holds_once() {
+    let once = ["e_body", "e_body2", "i_internal", "i_internal2", "i_window_f"];
+    let interior = ["i_body", "i_body2", "i_internal", "i_internal2", "i_window_f"];
+    assert_eq!(shared(Set::Interior, &once), interior);
+    let exterior = ["e_body", "e_body2", "e_internal", "e_internal2", "i_window_f"];
+    assert_eq!(shared(Set::Exterior, &once), exterior);
+    let ghost = ["ghost_external", "ghost_external2", "i_internal", "i_internal2", "i_window_f"];
+    assert_eq!(shared(Set::Ghost, &once), ghost);
+    // A model with parts of its own, whatever they are called after the prefix.
+    let own = ["ghost_body", "e_body", "i_body_tukor", "i_internal", "e_internal_low"];
+    for set in [Set::Interior, Set::Exterior, Set::Ghost] {
+        assert_eq!(shared(set, &own), own, "{set:?}");
+    }
+}
+
 #[test]
 fn a_personal_camera_looking_out_the_side_is_not_taken() {
     let section = |pos: &str, target: &str| {
         let text = format!("[Cam_internal]\nPos = {pos}\nTarget = {target}\n");
-        ini::parse(&text).unwrap().remove(0)
+        ini::sections(&text).remove(0)
     };
     // The Porsche 911 GT3 RS (2010) RGT pack's: 60 degrees left.
     assert!(!looks_ahead(&section("-0.572096 0.787231 -0.881491", "3.9079 0.826193 -3.50321")));
@@ -299,29 +347,21 @@ fn a_personal_camera_looking_out_the_side_is_not_taken() {
     assert!(looks_ahead(&section("0.35 0.897231 -0.901491", "0.35 0.806193 -3.50321")));
     assert!(looks_ahead(&section("0 0.9 -0.9", "0.5 0.9 -3.5")));
     // Without a place, as it is.
-    assert!(looks_ahead(&ini::parse("[Cam_internal]\nFOV = 1\n").unwrap().remove(0)));
+    assert!(looks_ahead(&ini::sections("[Cam_internal]\nFOV = 1\n").remove(0)));
 }
 
 #[test]
 fn a_second_sets_normal_map_moves_with_its_textures() {
     let key = |index| TextureRef { set: TextureSet::Car, index };
-    let vertex = |position: [f32; 3]| Vertex { position, normal: [0.0, 0.0, 1.0], ..bytemuck::Zeroable::zeroed() };
+    let vertex = |position: [f32; 3]| Vertex { position, normal: [0.0, 0.0, 1.0], ..Default::default() };
     let texture = StageTexture { request: "t".to_owned(), image: None, glow: None };
     let car = |diffuse: u32, normal: u32| Car {
         name: "x".to_owned(),
-        meshes: vec![Mesh {
-            layer: Layer::Solid,
-            bounds: None,
-            cell: None,
-            vertices: vec![vertex([0.0; 3]), vertex([1.0, 0.0, 0.0]), vertex([0.0, 1.0, 0.0])],
-            indices: vec![0, 1, 2],
-            draws: vec![Draw {
-                indices: 0..3,
-                state: draw_state(Some(key(diffuse)), None, Some(key(normal)), Pass::Opaque, None),
-                lod: Lod::Always,
-            }],
-            sun_cascades: true,
-        }],
+        meshes: vec![testing::mesh(
+            vec![vertex([0.0; 3]), vertex([1.0, 0.0, 0.0]), vertex([0.0, 1.0, 0.0])],
+            vec![0, 1, 2],
+            draw_state(Some(key(diffuse)), None, Some(key(normal)), Pass::Opaque, None),
+        )],
         damage: vec![MeshDamage::default()],
         lamp_points: Vec::new(),
         textures: BTreeMap::from([(key(diffuse), texture.clone()), (key(normal), texture.clone())]),
@@ -355,4 +395,33 @@ fn a_car_texture_takes_the_glow_mask_beside_it() {
     assert_eq!(loaded[&keys[0]].glow.as_deref(), Some(dds(2).as_slice()));
     assert_eq!(loaded[&keys[1]].glow, None);
     assert_eq!(loaded[&keys[2]].glow, None);
+}
+
+#[test]
+fn a_needle_is_lit_with_its_dials() {
+    let install = std::env::temp_dir().join(format!("rerbr-needles-{}", std::process::id()));
+    let folder = install.join("Cars").join("x").join("textures");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (file, at) in [("dial.dds", 1), ("dial_glow.dds", 2), ("plain.dds", 3)] {
+        std::fs::write(folder.join(file), rbr_formats::dds::rgba8_file(4, 4, &[at; 64])).unwrap();
+    }
+    let data = Data::new(&install, None);
+    let mesh = |key| testing::mesh(Vec::new(), Vec::new(), draw_state(Some(key), None, None, Pass::Opaque, None));
+    let needle = MeshDamage { needle: Some(0), ..MeshDamage::default() };
+    let worn = |dials: &str| {
+        let mut textures = files::Textures::new(&data);
+        let [dial, plain] = [dials, "plain.dds"].map(|file| textures.key(&format!("Cars\\x\\textures\\{file}")));
+        let mut groups = [(dial, MeshDamage::default()), (plain, MeshDamage::default()), (plain, needle.clone())]
+            .map(|(key, damage)| ((List::Opaque, 0), mesh(key), damage));
+        light_needles(&mut groups, &mut textures);
+        let keys = groups.map(|(_, mesh, _)| mesh.draws[0].state.textures[0].unwrap());
+        assert_eq!(keys[..2], [dial, plain], "only the needle changes");
+        let loaded = textures.finish(&mut CarReport::default());
+        assert_eq!(loaded[&keys[2]].image, loaded[&plain].image, "it keeps its colour");
+        loaded[&keys[2]].glow.clone()
+    };
+    let (lit, dark) = (worn("dial.dds"), worn("plain.dds"));
+    std::fs::remove_dir_all(&install).unwrap();
+    assert!(lit.is_some(), "beside a lit dial");
+    assert_eq!(dark, None, "in a car whose dials are not");
 }

@@ -1,5 +1,5 @@
 // HDR post pass (renderer addition, `post.rs`; not the game's look). The scene arrives as linear colour in a float
-// target (`graded` in `shader.wgsl`). A glare chain halves it (`fs_glare_first`, `fs_glare_down`, the 13-tap filter of
+// target (`to_linear` in `colour.wgsl`). A glare chain halves it (`fs_glare_first`, `fs_glare_down`, the 13-tap filter of
 // Jimenez 2014, each level weighted by a camera's diffraction) and adds the levels back up (`fs_glare_up`, a 3x3 tent);
 // `cs_histogram` bins the scene's light and `cs_meter` sets the exposure from the histogram, eased over time as an eye
 // adapts; `fs_composite` adds the glare, exposes, and applies the tone mapping (`tone_curve`; sharpening first
@@ -35,6 +35,7 @@ struct Meter {
     // `x`: the EV100 the scene is taken as metered at (`post::Post::fixed_ev`, for comparisons); 0 metered; `y` in the
     // in-car view the depth (reversed) nearer than which a pixel is the car's (`post::CAR_REACH`); `z` the overcast
     // day's exposure offset, stops (`post::cloud_stops`), which holds where the sunny one (`to_sun.w`) is less.
+    // `w` is the sine of the solar elevation, -1 at night.
     fixed: vec4<f32>,
     // What tells the share of the view the sun lights (`post::Sunlit`): the view's inverse, the clouds' shadow map's
     // parameters (`volume_shadow`; zero without the map), the way to the sun and, in `w`, the sunny day's exposure
@@ -42,7 +43,8 @@ struct Meter {
     inverse: mat4x4<f32>,
     clouds: vec4<f32>,
     to_sun: vec4<f32>,
-    // The view's eye in stage space (only read with the volume, for the march to the frame's depth).
+    // The view's eye in stage space (only read with the volume, for the march to the frame's depth); `w` how dark the
+    // picture is made over a cut, 0 to 1 (`Post::shade`).
     eye: vec4<f32>,
 }
 
@@ -84,11 +86,8 @@ const LEVELS: f32 = 6.0;
 // 2026-11-20: as a camera's matrix metering, the ground is exposed, not the sky; counted in full, a third of the frame
 // in broken cloud put Joux Verte's ground at 17 of 255 against the CSP shot's 68, and the exposure swung with the view's
 // pitch). The ground's points also count how much of them the clouds leave sunlit (`SUNLIT`, `cs_meter`).
-// In the in-car view the outside's points (beyond `Meter::cabin_depth`) count `IN_CAR_WEIGHT.x` and the cabin's `.y`
-// (a fifth: the outside exposed nearly as seen from outside the car, the cabin's dark still holding it back a little),
-// and the frame takes the one exposure (user's call, 2026-11-25: with the cabin's bounce baked per vertex,
-// `car::cabin_bounce`, the cabin reads at the outside's exposure; from 2026-10-31 the cabin was metered apart and lifted
-// up to 2.5 stops over the outside's, which flattened its contrast with the outside).
+// From the cockpit by day, meter the scene beyond the bonnet. The cabin shares that exposure
+// without the colour of the dash or the width of the windscreen setting it.
 const METER_GRID: vec2<u32> = vec2<u32>(128u, 64u);
 const BINS: u32 = 128u;
 // The histogram's bins, then the ground's points and their sunlit share, in `SUNLIT`ths.
@@ -98,9 +97,12 @@ const EV_LOW: f32 = -14.0;
 const EV_SPAN: f32 = 32.0;
 const PERCENTILES: vec2<f32> = vec2<f32>(0.1, 0.9);
 const WEIGHT: u32 = 2u;
+// At night the headlight beam fills much of the windscreen. Preserve the 5:1 outside-to-cabin
+// weighting so the far road stays visible. Fade the car out of the meter through dawn.
+// Scale both weights for a smooth transition with integer histogram counts.
+const OUTSIDE_WEIGHT: u32 = 5u * 64u;
 // The sky's points' weight against the ground's, in quarters.
 const SKY_WEIGHT: u32 = 1u;
-const IN_CAR_WEIGHT: vec2<u32> = vec2<u32>(5u, 1u);
 // The exposure, as Unreal's and BeamNG's auto exposure: the metered light, back in luminance (over the pre-exposure),
 // as EV100 (ISO 100, the calibration constant `CALIBRATION`), held within `EV100_RANGE`, is exposed to `KEY`, middle
 // grey before the tone curve's scale (`TONE_SCALE`), shifted by the exposure compensation curve (`compensation`). The curve is
@@ -161,6 +163,15 @@ const LOCAL_OWN: f32 = 1.0;
 const LOCAL_NIGHT: vec2<f32> = vec2<f32>(6.0, 10.0);
 const LOCAL_NIGHT_FROM: f32 = 1.0;
 const LOCAL_NIGHT_GIVE: f32 = 0.9;
+// The shadows' side (ours, 2026-12-22): where the broad light is more than `SHADOW_FROM` stops under `KEY`,
+// `SHADOW_GIVE` of the deficit is given back to the exposure there, at most `SHADOW_MOST` stops, as the eye adapts to
+// a dark region it looks into. By day only, fading out with `LOCAL_NIGHT` (the night keeps its dark). Here the broad
+// light counts at a pixel within `LOCAL_OWN` stops of the pixel's own light either way, so a bright pixel beside a
+// dark region (the view out past a pillar) is not lifted with it. Without it a cockpit by day lay 23 to 55 % at
+// luma 4 of 255 or under (the cabin 5 to 7 stops under the road), its light and shade unseen.
+const SHADOW_FROM: f32 = 3.0;
+const SHADOW_GIVE: f32 = 0.7;
+const SHADOW_MOST: f32 = 3.0;
 // The glare (after Gran Turismo 7, SIGGRAPH 2025 Physically Based Shading course; until 2026-11-05 an even blur of 6%
 // of the frame): the frame's light spread by a camera's diffraction, the Airy pattern of a round aperture, whose light
 // beyond a radius r is J0(x)^2 + J1(x)^2 with x = pi r / (lambda N), about 2 / (pi x) past the first ring. The glare
@@ -223,6 +234,9 @@ const DESATURATE: f32 = 0.2;
 override TONE_HUE: bool = true;
 const HUE_BLEND: vec2<f32> = vec2<f32>(1.0, 2.0);
 const HUE_FADE: vec2<f32> = vec2<f32>(4.0, 32.0);
+// What is left of the chroma past `HUE_FADE.y` (2026-12-24): a lit lamp's core shows its hue faintly, a halogen's
+// cream, a selective yellow's pale yellow, where all of them were one white.
+const HUE_LEFT: f32 = 0.35;
 // An SDR display's white is GT7's 250 cd/m2 paper white, `GT7_PEAK` of its frame buffer units (1 for `GT7_UNIT`
 // cd/m2): the intensities below are in those units.
 const GT7_PEAK: f32 = 2.5;
@@ -341,7 +355,8 @@ fn hue_held(x: vec3<f32>, mapped: vec3<f32>, d: Display) -> vec3<f32> {
     let grey = ictcp(uchimura(vec3<f32>(luminance(x)), d.headroom)).x;
     let own = ictcp(mapped).x;
     let intensity = grey + (own - grey) * chroma;
-    return in_gamut(from_ictcp(vec3<f32>(intensity, wanted.yz * chroma)), max(mapped.r, max(mapped.g, mapped.b)));
+    let kept = wanted.yz * max(chroma, HUE_LEFT);
+    return in_gamut(from_ictcp(vec3<f32>(intensity, kept)), max(mapped.r, max(mapped.g, mapped.b)));
 }
 
 // The mapped light `rgb` as shown: the vibrance, the sRGB coding, the saturation about the luma, within the display.
@@ -351,7 +366,7 @@ fn finish(rgb: vec3<f32>, saturation: f32, d: Display) -> vec3<f32> {
     let own = (high - min(rgb.r, min(rgb.g, rgb.b))) / max(high, 1e-4);
     let gain = mix(VIBRANCE * (1.0 - own), DESATURATE * (VIBRANCE_MAX - own), smoothstep(-0.1, 0.1, own - VIBRANCE_MAX));
     let c = srgb(clamp(mix(vec3<f32>(grey), rgb, 1.0 + gain), vec3<f32>(0.0), vec3<f32>(d.headroom)));
-    let luma = dot(c, vec3<f32>(0.299, 0.587, 0.114));
+    let luma = dot(c, LUMA_601);
     return clamp(mix(vec3<f32>(luma), c, saturation), vec3<f32>(0.0), vec3<f32>(d.top));
 }
 
@@ -367,7 +382,7 @@ fn tone_curve(linear: vec3<f32>, saturation: f32, d: Display) -> vec3<f32> {
         let held = smoothstep(HUE_BLEND.x, HUE_BLEND.y, max(x.r, max(x.g, x.b)) / knee);
         if (held > 0.0) {
             let kept = finish(mix(rgb, hue_held(x, rgb, d), held), saturation, d);
-            let luma = dot(kept, vec3<f32>(0.299, 0.587, 0.114));
+            let luma = dot(kept, LUMA_601);
             let over = max(kept.r, max(kept.g, kept.b)) - luma;
             let room = max(shown.r, max(shown.g, shown.b)) - luma;
             shown = luma + (kept - luma) * select(1.0, clamp(room / over, 0.0, 1.0), over > room);
@@ -385,10 +400,6 @@ struct Out {
 fn vs_full(@builtin(vertex_index) index: u32) -> Out {
     let uv = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
     return Out(vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv);
-}
-
-fn luminance(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
 // The glare's F-number (`GLARE_SHUTTER`).
@@ -430,8 +441,8 @@ fn glare_filter(uv: vec2<f32>, first: bool) -> vec4<f32> {
     return e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
 }
 
-// A tap of the glare chain: from the frame (`first`), exposed (held under `CHAIN_CAP`), and its luminance (held under
-// `BROAD_OVER_WHITE`); from a level, as it is.
+// A tap of the glare chain: from the frame (`first`), exposed (its strongest channel held under `CHAIN_CAP`), and its
+// luminance (held under `BROAD_OVER_WHITE`); from a level, as it is.
 fn glare_tap(uv: vec2<f32>, offset: vec2<f32>, first: bool) -> vec4<f32> {
     let texel = 1.0 / vec2<f32>(textureDimensions(source));
     let s = textureSampleLevel(source, linear_sampler, uv + offset * texel, 0.0);
@@ -451,7 +462,9 @@ fn glare_tap(uv: vec2<f32>, offset: vec2<f32>, first: bool) -> vec4<f32> {
             broad *= 1.0 - smoothstep(CAR_SUN.x, CAR_SUN.y, meter.to_sun.y);
         }
     }
-    return vec4<f32>(clamp(s.rgb, vec3<f32>(0.0), vec3<f32>(CHAIN_CAP)) * exposure.value, broad);
+    let light = clamp(s.rgb, vec3<f32>(0.0), vec3<f32>(65504.0));
+    let held = min(1.0, CHAIN_CAP / max(max(light.r, max(light.g, light.b)), 1e-6));
+    return vec4<f32>(light * held * exposure.value, broad);
 }
 
 // The glare chain's first level: in `rgb` the exposed light weighted by the level's glare (`glare_weight`; exposed, so
@@ -512,11 +525,18 @@ fn cs_histogram(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
         let bin = u32(clamp((log2(max(l, 1e-6)) - EV_LOW) / EV_SPAN * f32(BINS), 0.0, f32(BINS - 1u)));
         let depth = textureLoad(meter_depth, vec2<i32>(uv * vec2<f32>(textureDimensions(meter_depth))), 0);
         let in_car = meter.cabin_depth > 0.0;
-        let cabin = in_car && depth > meter.cabin_depth;
+        let car = in_car && depth > meter.fixed.y;
         let sky = depth <= 0.0;
-        let weight = select(WEIGHT, select(IN_CAR_WEIGHT.x, IN_CAR_WEIGHT.y, cabin), in_car) * select(4u, SKY_WEIGHT, sky);
-        atomicAdd(&histogram[bin], weight);
-        if (!sky && !cabin && meter.to_sun.y > 0.05) {
+        var weight = select(WEIGHT, OUTSIDE_WEIGHT, in_car);
+        if (car) {
+            let night = select(OUTSIDE_WEIGHT, OUTSIDE_WEIGHT / 5u, depth > meter.cabin_depth);
+            let daylight = smoothstep(0.0, 0.05, meter.fixed.w);
+            weight = u32(round(f32(night) * (1.0 - daylight)));
+        }
+        if (weight > 0u) {
+            atomicAdd(&histogram[bin], weight * select(4u, SKY_WEIGHT, sky));
+        }
+        if (!sky && !car && meter.to_sun.y > 0.05) {
             let clip = meter.inverse * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
             let shadow = volume_shadow(meter_clouds, linear_sampler, meter.clouds, clip.xyz / clip.w, meter.to_sun.xyz);
             atomicAdd(&ground_points, u32(SUNLIT));
@@ -538,10 +558,13 @@ fn cs_histogram(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_inv
 
 var<workgroup> counts: array<u32, BINS>;
 
-// The light `c` (cd/m2) with the rods' signal added (`LMSR`).
-fn rod_vision(c: vec3<f32>) -> vec3<f32> {
+// The light `c` (cd/m2) with the rods' signal added (`LMSR`), its gain falling with the light there or, where more, the
+// light `around` it: the rods beside a lamp are bleached with those it falls on. Their gain by the pixel's own light
+// alone turned the dim halo and haze about a warm lamp blue.
+fn rod_vision(c: vec3<f32>, around: f32) -> vec3<f32> {
     let q = max(c * ROD_RETINA, vec3<f32>(0.0)) * LMSR;
-    let gain = inverseSqrt(1.0 + 0.33 / CONE_MAX * (q.xyz + ROD_INPUT * q.w));
+    let field = max(max(c, vec3<f32>(around)) * ROD_RETINA, vec3<f32>(0.0)) * LMSR;
+    let gain = inverseSqrt(1.0 + 0.33 / CONE_MAX * (field.xyz + ROD_INPUT * field.w));
     return c + ROD_STRENGTH * ROD_SHIFT * (gain * q.w) / ROD_RETINA;
 }
 
@@ -559,6 +582,11 @@ fn metered() -> f32 {
     var total = 0.0;
     for (var bin = 0u; bin < BINS; bin++) {
         total += f32(counts[bin]);
+    }
+    // A close obstruction can fill the whole windscreen. Hold the last adaptation
+    // until the road returns. Start at 1 cd/m² if there is no history.
+    if (total == 0.0) {
+        return log2(select(1.0, meter_exposure.adapting, meter_exposure.adapting > 0.0));
     }
     let range = PERCENTILES * total;
     var below = 0.0;
@@ -612,7 +640,7 @@ fn cs_meter(@builtin(local_invocation_index) index: u32) {
         meter_exposure.adapting = exp2(mix(log2(meter_exposure.adapting), log2(held), eased));
     }
     let adapting = max(meter_exposure.adapting, 1e-6);
-    meter_exposure.white = luminance(rod_vision(vec3<f32>(adapting))) / adapting;
+    meter_exposure.white = luminance(rod_vision(vec3<f32>(adapting), adapting)) / adapting;
     let n = aperture_at(meter_exposure.adapting);
     var spread = vec3<f32>(0.0);
     for (var level = 1u; level <= u32(LEVELS); level++) {
@@ -643,30 +671,10 @@ fn volume_depth(uv: vec2<f32>, depth: f32) -> f32 {
     return distance(clip.xyz / clip.w, meter.eye.xyz);
 }
 
-// The froxel volume's range, slices and slice mapping (`volumetrics::grid`; `the_range_matches_the_shader` holds the
-// pairing, with `volume.wgsl`'s and the soft particles' copies).
-const VOLUME_NEAR: f32 = 0.5;
-const VOLUME_FAR: f32 = 800.0;
-const VOLUME_SLICES: u32 = 64u;
 // Nothing nearer than this marches, metres: the cabin's liner, frames and glass, with a margin past the
 // windscreen (the bonnet's own metre or two of haze is invisible anyway). The analytic fog ramps in over the
 // weather's near range for the same reason; a depth threshold flip-flops on the pillars.
 const CABIN_MARGIN: f32 = 3.0;
-
-// The volume's slice coordinate (0 to 1 over the slices) of a view distance `d`: the jittered middle the light
-// pass sampled, unjittered here (the jitter averages out in the history and is below the fog's frequency). As the
-// soft particles' (`volume_slice` in `particles.wgsl`).
-fn volume_slice(d: f32) -> f32 {
-    let span = log(VOLUME_FAR / VOLUME_NEAR);
-    return clamp(log(max(d, VOLUME_NEAR) / VOLUME_NEAR) / span, 0.0, 1.0);
-}
-
-// The lit map's depth coordinate of the slice coordinate `s`: the air's half or the volume's own (`volume_half` in
-// `volume.wgsl`).
-fn volume_half(s: f32, own: bool) -> f32 {
-    let c = clamp(s * f32(VOLUME_SLICES), 0.5, f32(VOLUME_SLICES) - 0.5) / f32(VOLUME_SLICES);
-    return 0.5 * (c + select(0.0, 1.0, own));
-}
 
 // The march's result: the in-scattered light (linear: the air's, the dust's and the lamps') and the transmittance.
 struct Fog {
@@ -798,7 +806,7 @@ fn fs_composite(v: Out) -> @location(0) vec4<f32> {
     // Rod vision (`rod_vision`) on the light in cd/m2, over what it adds to white at the adapting luminance: the
     // exposure meters the cones' light, the rods shift the hues and the light between colours.
     let pre = max(meter.pre_exposure, 1e-12);
-    lit = rod_vision(lit / pre) * pre / exposure.white;
+    lit = rod_vision(lit / pre, bloomed.a / LEVELS / pre) * pre / exposure.white;
     // Local exposure (`LOCAL_FROM`).
     let own = luminance(lit) * exposure.value * exp2(LOCAL_OWN);
     let broad = log2(max(min(bloomed.a / LEVELS * exposure.value, own), 1e-9) / KEY);
@@ -806,9 +814,13 @@ fn fs_composite(v: Out) -> @location(0) vec4<f32> {
     let night = 1.0 - smoothstep(LOCAL_NIGHT.x, LOCAL_NIGHT.y, ev100);
     let begin = mix(LOCAL_FROM, LOCAL_NIGHT_FROM, night);
     let give = mix(LOCAL_GIVE, LOCAL_NIGHT_GIVE, night);
-    let linear = max(lit * exposure.value * exp2(-give * max(broad - begin, 0.0)), vec3<f32>(0.0));
+    // The shadows' side (`SHADOW_FROM`).
+    let own_stops = log2(max(luminance(lit) * exposure.value, 1e-9) / KEY);
+    let dark = clamp(log2(max(bloomed.a / LEVELS * exposure.value, 1e-9) / KEY), own_stops - LOCAL_OWN, own_stops + LOCAL_OWN);
+    let lift = min(SHADOW_GIVE * max(-dark - SHADOW_FROM, 0.0), SHADOW_MOST) * (1.0 - night);
+    let linear = max(lit * exposure.value * exp2(lift - give * max(broad - begin, 0.0)), vec3<f32>(0.0));
     let d = display();
-    let shown = tone_curve(linear, meter.grade.y, d);
+    let shown = tone_curve(linear, meter.grade.y, d) * (1.0 - meter.eye.w);
     if (GRADE) {
         return vec4<f32>(quantised(graded(shown), v.clip.xy), 1.0);
     }

@@ -36,8 +36,10 @@
 //! the free-fly camera (`viewer --fov`), 30 to 120 degrees, default 50; `viewer --chase-fov` sets the chase view's, default 65. The viewer keeps
 //! the view last chosen and each car's camera nudges in the settings file's `[camera]` section (`viewer --cameras`,
 //! `rbr_render::camera_prefs`); the launcher carries that section over when it writes the file, and the Cameras row's
-//! "Reset this car's cameras" drops the selected car's nudges. The sound volume
-//! (`viewer --volume`) is linear, 0 to 4, default 1 (the game's). The Co-driver dropdown turns the pace notes off
+//! "Reset this car's cameras" drops the selected car's nudges. The volumes
+//! (`viewer --volumes`, `rbr_sound::volumes`) are seven, in percent, 100 the game's own balance; Listening on (`viewer
+//! --spatial`) is speakers or headphones, for the car's sounds from their places on it, in drives and in replays; Over the intercom (`viewer --intercom`, off by default) gives the co-driver the
+//! helmets' narrow voice. The Co-driver dropdown turns the pace notes off
 //! (`viewer --no-codriver`); the sound's rain is the viewer's, by the row's section (`--sky`). The co-driver voice,
 //! call style, distance calls and stage notes come from a co-driver pack copied into the player's folder
 //! (`codriver_packs`: `codrivers/` and `notes/`, `launcher --import-codriver SRC`) or from the RallySimFans
@@ -51,7 +53,7 @@
 //! road, replaced when a finished drive beats it, as `BeginWrite` keeps the faster run; ours: the game keeps it in
 //! memory and saves on request), or a saved `GhostCars/<name>_<map:02>.ghc` of the stage's map. The old
 //! `GhostCars/Best_<map:02>.ghc` is no longer written and lists as a saved ghost.
-//! The Graphics & sound page's Quality section sets our lighting's detail and the renderer's additions
+//! The Graphics page's Quality section sets our lighting's detail and the renderer's additions
 //! (`viewer --enhance`, `--reflections`, `--detail`, `--mirrors`, `--reflection-rate`, `--reflection-res`;
 //! `graphics_page::Graphics`, one `launcher-settings.ini` key each), by hand or by preset; the free ones are always on.
 //! The game's own quality settings are not offered: the stage's own meshes and textures always draw in full (user
@@ -66,7 +68,7 @@
 //! weather and the mud on the glass); the wiper key (I by default, in the Controls section) steps it while driving.
 //! The headlight key (L by default) switches the headlights and tail lights off and on: on from the start in the
 //! dark, off by day.
-//! NGP uses the install's `physics.rbz`. Physical drives pack and spec cars without the archive.
+//! NGP uses the install's `physics.rbz`. Physical drives pack and spec cars without the archive, and retail slots from it.
 //! The catalog includes spec cars, retail slots with NGP data (`catalog::ngp_cars`) and
 //! every pack car, raced from its pack in slot 5 as RSF installs it; the
 //! retail slot 5 is then left out (it is the RSF car last picked). The pack cars are the game folder's RSF cache
@@ -93,8 +95,8 @@
 //!
 //! The tabs follow what the player wants to do (ours, after Content Manager): Drive (car and stage, conditions, race
 //! options, the previews and Start), Circuit (laps on a circuit: `circuit_page`), Championship, School (the rally school's lessons in the Drive page's car), Car
-//! setup, Replays (saved drives, playback and video export), Controls, Graphics & sound (window, camera, HUD and pace
-//! notes, sound, the renderer's additions) and Settings (sources, advanced paths, about). The status line under
+//! setup, Replays (saved drives, playback and video export), Controls, Display (window, camera, screens), Graphics (the
+//! renderer's additions), HUD (its parts, the FPS counter, the pace notes), Sound (volumes, the car's sound) and Settings (sources, advanced paths, about). The status line under
 //! every page says what the install lacks (the programs, NGP's archive, a car NGP drives), with its fix
 //! (`Form::readiness`); the Drive page says what else blocks Start (`Form::blocker`). The pages change only where a
 //! field is shown: the settings file and the viewer command are those of the earlier pages
@@ -105,14 +107,13 @@
 //! key for each driving action. Click a binding, then move a wheel axis or press a button, or press a key; Escape cancels.
 //! The launcher opens on it when a gamepad is connected and nothing drives from one yet. They are kept in the same
 //! file's `[controls]` section, saved on every change, and the viewer reads that file (`viewer --bindings`); the
-//! viewer, not the launcher, reads the inputs while driving. The advanced H-shifter
-//! (`rbr_input::shifter`) and the four driver aids are set there too. With it on, the Drive page's Gearbox row picks
-//! each car's gearbox (sequential until picked; `[gearbox]` in the settings file): for an H-pattern one the launcher
-//! turns clutch help and the automatic gearbox off and passes the gearbox and the grind sample from RBRControls'
-//! folder in the game folder (`command::shifter_args`); a sequential car keeps its aids and the shifter stays off.
+//! viewer, not the launcher, reads the inputs while driving. How the player shifts (`rbr_input::shifter::Shifting`)
+//! is set there too. Simplified: any gear at once with the game's clutch help, the automatic gears a switch. Realistic:
+//! the gearbox the car's spec states, else the one the Drive page's Gearbox row picks (sequential until picked;
+//! `[gearbox]` in the settings file), with no driver aids. The viewer plays its built-in grind at the shifter's pitch.
 //!
 //! The menu's race options (`rbr_gameplay::race_options`): the Drive page's damage level, which also sets the
-//! outside-assistance penalty, and the Controls page's four driver aids, passed as `rbr-standalone --damage`,
+//! outside-assistance penalty, and the driver aids the Controls page's shifting gives, passed as `rbr-standalone --damage`,
 //! `--auto-gears`, `--gear-guard`, `--neutral-lock` and `--clutch-help`.
 //!
 //! The Car setup page edits the car's setup for the map's surface (`setup_page`): the values the game's setup pages edit,
@@ -129,15 +130,16 @@
 // No console window on Windows: stderr goes to the log file (`rbr_render::console`).
 #![windows_subsystem = "windows"]
 
+mod air;
 mod archive;
 mod browser;
 mod browser_state;
 mod btb;
-mod builtin_cars;
 mod capture;
 mod car_browser;
 mod car_packs;
 mod car_skins;
+mod car_sounds;
 mod cars_page;
 mod catalog;
 mod championship_page;
@@ -151,17 +153,21 @@ mod controls_page;
 mod crash;
 mod data_folder;
 mod dirt_page;
+mod display_page;
 mod drive_page;
 mod get_page;
 mod ghosts;
 mod graphics_page;
 mod gvrc;
 mod home;
+mod hud_page;
 mod install;
 mod job;
 mod kit;
 mod ngp_dll;
+mod ngp_fill;
 mod ngp_install;
+mod official;
 mod pages;
 mod physics;
 mod preview;
@@ -173,6 +179,8 @@ mod settings;
 mod settings_page;
 mod setup_page;
 mod sidebar;
+mod simhub;
+mod sound_page;
 mod sources;
 mod stage_browser;
 mod stage_wear;
@@ -189,7 +197,7 @@ mod window;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitCode};
 
-use catalog::{Catalog, TyreChoice};
+use catalog::Catalog;
 use controls_page::ControlsPage;
 use ghosts::GhostChoice;
 use pages::Page;
@@ -201,7 +209,6 @@ use rbr_gameplay::race_options::RaceOptions;
 use rbr_gameplay::weather::Season;
 use rbr_input::bindings::Bindings;
 use rbr_render::glass::model::Switch;
-use rbr_render::renderer::AntiAliasing;
 use rbr_sound::menu::MenuPlayer;
 use school_page::SchoolPage;
 use settings::{load, or_folder, read_settings, Gearboxes};
@@ -210,12 +217,14 @@ use window::App;
 use winit::event_loop::EventLoop;
 
 /// A fresh empty scratch folder for a test, unique per `name` (with the process id): names stay distinct so
-/// parallel tests never share one, and reruns start empty.
+/// parallel tests never share one. It is removed when the calling thread ends: with the test, passed or failed.
 #[cfg(test)]
 pub(crate) fn test_dir(name: &str) -> PathBuf {
+    thread_local!(static MADE: std::cell::RefCell<Vec<job::Temp>> = const { std::cell::RefCell::new(Vec::new()) });
     let dir = std::env::temp_dir().join(format!("rbr-launcher-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    MADE.with_borrow_mut(|made| made.push(job::Temp(dir.clone())));
     dir
 }
 
@@ -224,6 +233,34 @@ pub(crate) fn test_dir(name: &str) -> PathBuf {
 pub(crate) fn test_start(settings: PathBuf, data: Option<PathBuf>, patch: Option<PathBuf>) -> Start {
     let (viewer, standalone) = (PathBuf::from("/bin/viewer"), PathBuf::from("/bin/rbr-standalone"));
     Start { viewer, standalone, settings, data, patch, physics: None, read_only: false }
+}
+
+/// The form of `settings`, saved at `file`, with `cars`, one stage on map 54 and no game.
+#[cfg(test)]
+pub(crate) fn test_form(
+    file: &Path,
+    settings: &settings::Settings,
+    cars: Vec<catalog::Car>,
+    season: rbr_gameplay::weather::Season,
+) -> Form {
+    let start = test_start(file.to_path_buf(), None, None);
+    let data = file.with_file_name("data");
+    let paths = Paths {
+        data: data.clone(),
+        patch: None,
+        layers: Vec::new(),
+        rsf: None,
+        viewer: start.viewer,
+        standalone: start.standalone,
+        settings: start.settings,
+    };
+    let map = catalog::Map {
+        number: 54,
+        stages: vec![catalog::Stage { name: "track-54_O".into(), map: 54, letter: 'O' }],
+        origin: catalog::Origin::Retail,
+    };
+    let catalog = Catalog { cars, maps: vec![map], ..Default::default() };
+    Form::new(catalog, settings, paths, Data::new(data, None), season, install::Folder::default())
 }
 
 const SETTINGS_FILE: &str = "launcher-settings.ini";
@@ -241,9 +278,8 @@ physics.rbz, and their plugins and community content (rsfdata/, Maps/<id>-<name>
                             patch files)
   --viewer PATH             the viewer (default: next to the launcher)
   --standalone PATH         rbr-standalone (default: next to the launcher)
-  --physics NAME            override the saved choice for this session with ngp or physical
-                            comparison profiles include experimental, experimental-engine, ngp-brush, ngp-path,
-                            experimental-path-full and ngp-path-full
+  --physics NAME            override the saved choice for this session with ngp or physical (the retired
+                            experimental profiles are refused, naming the ngp-frozen build)
   --list                    print the startable maps and cars, the unavailable maps and cars, and what the install lacks, and exit
   --command                 print the viewer command Start runs with the saved selection (RBR_DATA= and RBR_PATCH=,
                             the program, one argument a line), and exit
@@ -256,12 +292,14 @@ physics.rbz, and their plugins and community content (rsfdata/, Maps/<id>-<name>
   --extract-test-data DISC PATCH OUT
                             write the test data (docs/development.md) to OUT (new or empty) from the disc and the
                             1.02 patch: OUT/retail-install for RBR_DATA and OUT/Main_group for RBR_PATCH, and exit
+  --pack FOLDER MANIFEST OUT
+                            pack the car or BTB stage in FOLDER as OUT/<id>-<version>.zip (docs/packs.md), and exit
   --download-ngp            download NGP 7.4.778 from gvrc.de and keep its NGP.dll and physics.rbz in your files'
                             NGP 7.4.778 folder (no game folder is changed), and exit
   --download-cars [NAME...] download the NGP cars NAME (part of a name from gvrc.de's list) from gvrc.de and add them
                             to the cars folder of your files, and exit; without names, print the list
-  --import-codriver SRC     copy a co-driver download SRC (an extracted folder, a .zip/.7z archive, or a whole
-                            RBR/RSF install to copy from, only read) into your files' codrivers/ and notes/, and exit
+  --import-codriver SRC     copy a co-driver download SRC (an extracted folder, a .zip, .7z or .rar archive, or
+                            a whole RBR/RSF install to copy from, only read) into your files' codrivers/ and notes/, and exit
   -V, --version             print the version
   -h, --help                print this text
 Your files (settings, saves, records, ghosts, setups, added cars) are kept in ~/Library/Application Support/ReRBR on
@@ -314,6 +352,7 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         Some("--extract-test-data") => return sources::import::test_data_cli(&args[1..]),
+        Some("--pack") => return official::cli(&args[1..]),
         _ => {}
     }
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
@@ -341,7 +380,10 @@ fn run() -> Result<(), String> {
     if !list && !command && screenshot.is_none() {
         // A panic of the window's is shown at the next start (`crash`).
         crash::hook(home.join(home::LOGS));
-        update::start();
+        update::start(&here);
+        if missing.is_none() {
+            official::catalogue::read(home.clone());
+        }
         // The window opens without a game too, to choose its folder.
         let mut form = match missing {
             Some(_) => None,
@@ -376,8 +418,8 @@ fn run() -> Result<(), String> {
             }
         }
         form.log_missing_programs();
-        if let Some(issue) = form.no_ngp() {
-            println!("{issue}");
+        if let Some(issue) = form.lacks() {
+            println!("{}", issue.text);
         }
         for car in &catalog.cars {
             if let Some(reason) = car.unavailable() {
@@ -445,7 +487,7 @@ struct Start {
     patch: Option<PathBuf>,
     /// `--physics NAME`: the session's physics over the saved choice (unsaved).
     physics: Option<physics::PhysicsProfile>,
-    /// `--list`, `--command` and `--screenshot`: nothing is installed for the form (the built-in cars).
+    /// `--list`, `--command` and `--screenshot`: nothing is written for the form (`ngp_fill`).
     read_only: bool,
 }
 
@@ -488,9 +530,12 @@ fn parse_args(mut args: impl Iterator<Item = String>, here: &Path, home: &Path) 
             }
             "--physics" => {
                 let name = value.to_string_lossy();
-                let wrong = || {
-                    format!("--physics {name}: ngp, physical, experimental, experimental-engine, ngp-brush, ngp-path, experimental-path-full or ngp-path-full")
-                };
+                if rbr_recording::physics::is_retired(&name) {
+                    return Err(format!(
+                        "--physics {name}: the experimental profiles were retired; use --physics physical, or the ngp-frozen build to run {name}"
+                    ));
+                }
+                let wrong = || format!("--physics {name}: ngp or physical");
                 physics = Some(physics::PhysicsProfile::from_flag(&name).ok_or_else(wrong)?);
             }
             _ => return Err(format!("unknown argument {flag}\n{USAGE}")),
@@ -524,6 +569,10 @@ struct Form {
     setup_car: Option<usize>,
     /// The Get more modal open over the Cars, Stages or Co-drivers page.
     get_more: Option<get_page::GetMore>,
+    /// The pack open in its own view over Get more.
+    pack_view: Option<official::gallery::View>,
+    /// The packs picked on the first start's step three, by id; none before the player changes what it starts with.
+    picked_packs: Option<Vec<String>>,
     /// Content > Cars and Content > Stages.
     cars_page: cars_page::CarsPage,
     stages_page: stages_page::StagesPage,
@@ -549,59 +598,35 @@ struct Form {
     favourite_maps: Vec<u32>,
     /// The skin chosen for each car (`car_skins`), and the skin import running or its result.
     skins: car_skins::Skins,
-    /// Each car's gearbox for the advanced H-shifter (`[gearbox]`).
+    /// The tyre set picked for each car (`classic_cars`, `pro_cars`).
+    car_tyres: settings::CarTyres,
+    /// Each car's gearbox for realistic shifting (`[gearbox]`).
     gearboxes: Gearboxes,
-    /// The Settings page's UDP telemetry field (`[telemetry]`'s `udp`, `rbr-standalone --telemetry-udp`): sent only
-    /// when `settings::udp_address` reads it, empty for off.
-    telemetry_udp: String,
+    /// The Settings page's addresses.
+    telemetry: settings::Telemetry,
     /// The weather preset, the damage level and the driver aids.
     options: RaceOptions,
     /// The random weather's `rand()` stream (`srand(time)` at the launcher's start).
     rand: CrtRand,
     /// The Drive page's specific season row (its `TrackSettings.ini` section); none for the preset in `options`.
     weather_row: Option<String>,
-    /// The road wetness over the weather row's (`rbr-standalone --wetness`); none takes it from the weather.
-    wetness: Option<u32>,
-    /// Our fog over the stage (`viewer --fog`); none takes it from the weather.
-    fog: Option<settings::Fog>,
-    /// Our cloud cover and our rain or snow over the stage (`viewer --clouds`, `--precipitation`); none takes them
-    /// from the weather.
-    clouds: Option<settings::Clouds>,
-    precipitation: Option<settings::Rain>,
+    custom: settings::CustomWeather,
     /// Whether the Drive page shows the Custom weather's own controls.
     weather_adjust: bool,
-    /// The road wear chosen (0 new, 1 normal, 2 worn), applied where the stage offers it (`stage_wear`); none takes
-    /// the game's: drawn by the random weather, else new.
-    wear: Option<u32>,
+    road: settings::Road,
     /// Each stage's offered wears (`stage_wear::offered`), read once.
     stage_wears: std::cell::RefCell<std::collections::HashMap<String, Vec<u32>>>,
-    tyre: TyreChoice,
-    size: (u32, u32),
+    display: display_page::Display,
     sizes: Vec<(u32, u32)>,
-    /// Every view's horizontal field of view, degrees.
-    fov: f32,
-    /// The chase view's horizontal field of view, degrees.
-    chase_fov: f32,
     /// The cockpit view's choices (`[camera]`: the head, the driver's arms, the co-driver and the car's wheel,
     /// `rbr_render::camera_prefs::Cockpit`), written when changed: the viewer owns the section.
     cockpit: rbr_render::camera_prefs::Cockpit,
-    /// The sound volume, linear (`viewer --volume`).
-    volume: f32,
-    /// The sound group volumes, linear (`viewer --volumes E,C,F,T`).
-    engine_volume: f32,
-    codriver_volume: f32,
-    effects_volume: f32,
-    tyres_volume: f32,
-    /// The co-driver calls the pace notes.
-    codriver: bool,
+    sound: sound_page::Sound,
+    codriver: codriver_page::Codriver,
     /// The co-driver mod: the active Pacenote plugin (the chosen local pack, else the game folder's; none
     /// without either), the voice chosen (none: the plugin's), the style and
     /// range set, and the stage's MyPacenotes notes.
     codriver_mods: Option<command::CodriverMods>,
-    /// The locally owned voice pack (`codriver_packs::VOICES_DIR`), or the game folder's plugin when unset.
-    codriver_pack: Option<String>,
-    /// The built-in co-driver pack's install record (`Settings::builtin_pack`: set at load, saved with the settings).
-    builtin_pack: Option<String>,
     /// The note files of every notes source (the owned packs, then the game folder's MyPacenotes), re-read by
     /// `rescan_codrivers`: the stage's notes are picked among them.
     note_sources: Vec<codriver_packs::NoteSource>,
@@ -630,26 +655,15 @@ struct Form {
     codriver_status: Option<Result<String, String>>,
     /// The shared Add (`content`): its run, its notice and the recent downloads.
     content: content::Add,
-    codriver_voice: Option<String>,
-    codriver_style: String,
     /// The quick race's ghost car.
     ghost: GhostChoice,
     /// The menus' sound, once something has played (`None` without an audio device).
     menu_sound: Option<Option<MenuPlayer>>,
-    /// The HUD shown, its speed unit, and the FPS counter.
-    hud: graphics_page::HudChoice,
-    /// The Quality section's choices.
+    hud: rbr_render::hud::options::Options,
     graphics: graphics_page::Graphics,
     /// True when none of the Quality keys were set in `launcher-settings.ini`, so the first adapter seen
     /// (`Gfx::new`) can pick an adapter-appropriate starting preset ([`graphics_page::Quality::for_device`]).
     graphics_defaulted: bool,
-    /// The render scale, percent ([`graphics_page::RENDER_SCALES`]).
-    render_scale: u32,
-    /// The frame's anti-aliasing (`viewer --anti-aliasing`): the temporal anti-aliasing, or one sample a pixel at
-    /// 100% (`graphics_page::RENDER_CHOICES`). Below 100% always the former; the Quality presets leave it as it is.
-    anti_aliasing: AntiAliasing,
-    /// The car's and the stage's textures upscaled (`viewer --upscale-textures`), when [`Form::upscaler`].
-    upscale_textures: bool,
     /// Whether the upscaler is installed ([`rbr_render::upscale::Upscaler::find`]), looked for at the start and after
     /// its download.
     upscaler: bool,
@@ -657,51 +671,15 @@ struct Form {
     upscaler_download: upscaler::Download,
     /// The upscaled textures' folder: its packing, its size and "Clear…" ([`upscaler`]).
     upscaler_cache: upscaler::Cache,
-    /// How the driving window presents its frames (`viewer --present`).
-    present: rbr_render::present::Present,
-    /// The driving window's frames a second at most (`viewer --max-fps`; 0: none), one of
-    /// [`graphics_page::FRAME_CAPS`].
-    max_fps: u32,
-    /// The driving window fills the monitor (`viewer --fullscreen`); `size` applies when off.
-    fullscreen: bool,
-    /// Fullscreen's resolution (`viewer --resolution`), one of [`graphics_page::fullscreen_sizes`]; none: native.
-    fullscreen_size: Option<(u32, u32)>,
-    /// Triple screens (`viewer --triple`); the field of view is the centre screen's.
-    triple: bool,
-    /// Each screen's diagonal (inches), frame (millimetres) and eye distance (centimetres).
-    triple_diagonal: f32,
-    triple_bezel: f32,
-    triple_distance: f32,
-    /// The side screens' turn, degrees; none faces them at the eye (`viewer --triple`'s `auto`).
-    triple_angle: Option<f32>,
-    /// The three monitors' names (left, centre, right, `viewer --triple-monitors`); none: one wide display.
-    triple_monitors: Option<[String; 3]>,
-    /// One curved panel (`viewer --curved`); off for a flat screen. Triple wins when both are on.
-    curved: bool,
-    /// The panel's diagonal (inches), curve radius (mm) and distance (cm): the flat screen shares the two it has.
-    screen_diagonal: f32,
-    screen_radius: f32,
-    screen_distance: f32,
-    /// The aspect ratio the field-of-view math uses instead of the pixels' (`screen_page`); none: Auto.
-    screen_aspect: Option<(u32, u32)>,
-    /// The distance sliders' units (`screen_page`); stored centimetres either way.
-    screen_units: screen_page::ScreenUnits,
-    /// The in-car views' field of view follows the screen (`screen_page`, `fov_from_screen`); else `fov`.
-    fov_from_screen: bool,
+    screen: screen_page::Screen,
     /// The monitor names winit sees now, for the Displays dropdowns (never saved).
     monitors: Vec<String>,
     /// The current monitor's size, for the true field of view (never saved).
     monitor: Option<(u32, u32)>,
-    /// The driving window shows the highlights past an HDR display's SDR white (`viewer --hdr`).
-    hdr: bool,
-    /// HDR10's and scRGB's paper white and peak, cd/m2 (`viewer --hdr-paper-white`, `--hdr-peak`; 0: the display's,
-    /// else HDR10's reference), one of [`graphics_page::HDR_PAPER_WHITES`] and [`graphics_page::HDR_PEAKS`].
-    hdr_paper_white: u32,
-    hdr_peak: u32,
     /// The viewer writes a performance log to the player's `logs` folder (`viewer --perf-log`).
     perf_log: bool,
-    /// The Custom weather's start time (`viewer --clock`).
-    start_time: time_of_day::StartTime,
+    /// The installed ReRBR packs, as of the load or the last car removed.
+    packs: Vec<official::Manifest>,
     /// The wiper switch at the start (`viewer --wipers`).
     wipers: Switch,
     /// The Circuit page's choices and the best laps it shows.
@@ -720,7 +698,7 @@ struct Form {
     adding: car_packs::Adding,
     /// The Settings page's downloads from gvrc.de: NGP and cars (`gvrc`).
     downloads: gvrc::Downloads,
-    /// Set when the sources changed: the window loads the form again.
+    /// Set when the content changed under the form: the window saves it and loads it again.
     reload: bool,
     /// Set by Settings' Change… of the files' folder: the window asks for it (`data_folder`).
     change_folder: bool,
@@ -731,14 +709,18 @@ struct Form {
     /// The archive's NGP revision (none: not NGP's), its name (`install::ngp_label`), and the car numbers it has NGP
     /// cars in (`catalog::ngp_cars`).
     ngp_revision: Option<u32>,
+    /// Why NGP 7 can't drive ([`Form::find_ngp_problem`]), as last looked: with one the drives run our own physics.
+    ngp_problem: Option<String>,
     ngp_label: String,
     ngp_cars: Vec<u32>,
     marker: MarkerSettings,
     child: Option<Child>,
     /// The viewer's log, and the report of a run that failed.
     crash: crash::Watch,
+    /// The newer release's popup and its install.
+    update: update::Updater,
     status: String,
-    /// Why the car started plays another sound than asked for ([`catalog::with_audio_ini`]), until the viewer exits.
+    /// Why the car started plays another sound than asked for ([`catalog::with_player_sound`]), until the viewer exits.
     sound_problem: Option<String>,
     bindings: Bindings,
     /// The wheel's force feedback in live mode (the settings file's `[ffb]` section).
@@ -754,6 +736,8 @@ struct Form {
     /// `rerbr --physics`: the session's physics over the saved one (never saved).
     session_physics: Option<physics::PhysicsProfile>,
     controls: ControlsPage,
+    /// The settings last written, or the ones the form opened with; none in its first frame ([`Form::save_changes`]).
+    saved: Option<settings::Settings>,
     /// Never writes the settings file (`--command`, `--screenshot`).
     read_only: bool,
 }
@@ -776,6 +760,7 @@ impl Form {
         let archive = self.ngp_archive();
         self.ngp_revision = install::ngp_revision(Path::new(&archive));
         self.ngp_label = install::ngp_label(self.ngp_revision);
+        self.ngp_problem = self.find_ngp_problem();
         self.ngp_cars = catalog::ngp_cars(Path::new(&archive));
         let name = self.car().map(|c| c.name.clone());
         self.catalog.offer(&self.ngp_cars);
@@ -791,9 +776,25 @@ impl Form {
         self.catalog.cars.get(self.car)
     }
 
-    /// The physics the drives run: the session's `--physics`, else the saved choice.
+    /// The physics the drives run: the session's `--physics`, else the saved choice where NGP 7 can drive, else our own;
+    /// on the car's tyre set. A lesson's verdict is for the Pro tyres, and a season keeps the set it started on.
     fn drive_physics(&self) -> physics::PhysicsProfile {
-        self.session_physics.unwrap_or(self.physics)
+        let ours = physics::PhysicsProfile::Physical;
+        let season = self.championship.run.as_ref().map(|r| &r.event.physics);
+        let set = match (self.page, season) {
+            (pages::Page::School, _) => settings::TyreSet::Pro,
+            (pages::Page::Championship, Some(season)) => physics::PhysicsProfile::season_tyres(season),
+            _ => self.car().map_or_else(Default::default, |car| self.car_tyres.of(car)),
+        };
+        self.session_physics.unwrap_or(if self.ngp_problem.is_none() { self.physics } else { ours }).with_tyres(set)
+    }
+
+    /// Why NGP 7 can't drive: it is not installed, or what is wrong with its DLL.
+    fn find_ngp_problem(&self) -> Option<String> {
+        match self.ngp_revision {
+            None => Some("Not installed.".into()),
+            Some(_) => self.ngp_dll.problem(&self.data, &self.game_root()),
+        }
     }
 
     /// NGP's `physics.rbz`: the field's, else the first source's with NGP.
@@ -863,19 +864,19 @@ impl Form {
         }
     }
 
-    /// Points the Setup page at the selected car and the map's surface.
+    /// Points the Setup page at the selected car and its setup surface.
     fn select_setup(&mut self) {
         self.select_setup_of(self.car);
     }
 
-    /// Points the Setup page at the catalog's car `index` and the map's surface.
+    /// Points the Setup page at the catalog's car `index` and its setup surface.
     fn select_setup_of(&mut self, index: usize) {
-        let surface = setup_page::SURFACES[self.catalog.maps.get(self.map).map(|m| m.surface()).unwrap_or(0) as usize];
+        let surface = setup_page::SURFACES[self.car_surface() as usize];
         let here = self.here();
         let archive = self.ngp_archive();
         let root = PathBuf::from(self.game_root());
         if let Some(car) = self.catalog.cars.get(index) {
-            let physical = self.drive_physics() == physics::PhysicsProfile::Physical;
+            let physical = self.drive_physics().is_physical();
             self.setup.select(&here, &root, car, Path::new(&archive), surface, physical);
         }
     }

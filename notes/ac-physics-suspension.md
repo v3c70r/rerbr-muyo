@@ -1,5 +1,8 @@
 # Suspension model (ours, design plan; experimental, not started)
 
+The AC car import (`rbr-ac-cars`, `notes/ac-cars.md`) was removed 2026-12-24 (`status.md`); where this note names either,
+read them at `02b0c491a`.
+
 A plan for ReRBR's own suspension: Assetto Corsa cars (strut, double wishbone, multilink, live axle, COSMIC) drive
 on their own linkage instead of an NGP strut fitted to it, and NGP's cars fit the same system. The faithful path stays
 bit-exact: the model runs only in an experimental profile, as the engine and tyre models do (`models.rs`). rustyAC
@@ -345,7 +348,7 @@ The rest of the car stays the pack's.
   - Roll centre: the swing axle's comes from its 1.06 m arms; the beam's comes from the link and Panhard height. The
     roll stiffness distribution and the jacking change.
   - Rear camber: NGP's tyre gives 1.05 of its grip between −5 and −10° and 1.0 at 0° (`tyre::inclination`,
-    `tyre-model.md`). The swing axle gains negative camber in bump; the beam stays square to the road, so rear grip in
+    `tyre-evidence.md`). The swing axle gains negative camber in bump; the beam stays square to the road, so rear grip in
     a corner may fall by up to about 5 % (inferred).
   - Driveshaft torque now lifts one rear wheel under power.
   - Setup items:

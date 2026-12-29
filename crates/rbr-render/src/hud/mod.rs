@@ -13,25 +13,29 @@
 //!
 //! Over any HUD the viewer draws the race's own screens, which are not the HUD's: a retire's tints, message boxes and
 //! FAILED page (`retire`, through [`paint_readout`]), the rally-school lesson's brief, toasts and verdict (`school`)
-//! and the pause menu (`pause`) with its Camera page (`camera_page`).
+//! and the pause menu (`pause`) with its pages, all made of `menu`.
 
 use egui::{Pos2, Rect, Vec2};
 
 use rbr_recording::splits::Splits;
 
 use crate::live::RaceHud;
+use crate::options::named;
 
 pub mod camera_page;
 pub mod ffb_page;
 pub mod hud_page;
 pub mod laps;
 pub mod layout;
+pub mod menu;
 pub mod model;
+pub mod options;
 pub mod pace;
 pub mod pause;
 pub mod results;
 pub mod retire;
 pub mod school;
+pub mod sound_page;
 pub mod splits;
 pub mod stock;
 pub mod telemetry;
@@ -162,7 +166,7 @@ impl Parts {
     /// [`Part::RETIRED`] name names nothing.
     pub fn with(mut self, list: &str, shown: bool) -> Result<Parts, String> {
         for name in list.split(',').filter(|n| !n.is_empty() && !Part::RETIRED.contains(n)) {
-            let part = Part::ALL.into_iter().find(|p| p.name() == name).ok_or(format!("no HUD part {name}"))?;
+            let part = named(&Part::ALL, Part::name, name).ok_or(format!("no HUD part {name}"))?;
             self.0[part as usize] = shown;
         }
         Ok(self)
@@ -206,7 +210,7 @@ pub struct Readout {
     pub handbrake: f32,
     pub clutch: f32,
     pub steering: f32,
-    /// The live process's race clock (HUD2 records only).
+    /// The live process's race clock (RAC1).
     pub race: Option<RaceHud>,
     /// The live process's split record, when it sends one (`splits`).
     pub splits: Option<Splits>,
@@ -230,7 +234,7 @@ impl Readout {
     pub fn clock(&self) -> Clock {
         match &self.race {
             Some(race) => Clock::race(race),
-            None => Clock { title: "drive time", time: clock_label(self.time), notes: Vec::new() },
+            None => Clock { title: "Drive time", time: clock_label(self.time), notes: Vec::new() },
         }
     }
 
@@ -259,12 +263,12 @@ impl Clock {
         let time = if !race.running && race.countdown > 0.0 { 0.0 } else { race.time };
         let mut notes = Vec::new();
         if race.penalties > 0.0 {
-            notes.push(("penalties", format!("+{:.0} s", race.penalties)));
+            notes.push(("Penalties", format!("+{:.0} s", race.penalties)));
         }
         if race.jump_start {
-            notes.push(("jump start", "+10 s".to_owned()));
+            notes.push(("Jump start", "+10 s".to_owned()));
         }
-        Clock { title: "race time", time: clock_label(f64::from(time)), notes }
+        Clock { title: "Race time", time: clock_label(f64::from(time)), notes }
     }
 }
 
@@ -303,9 +307,19 @@ pub fn countdown_call(race: &RaceHud) -> Option<String> {
     }
 }
 
+/// The screen the HUD and the menus lay out in, points, and the pixels in one: the part `region` (x, y, width and
+/// height) of a target of `size` pixels, or all of it.
+pub fn screen(region: Option<[u32; 4]>, size: (u32, u32)) -> (Rect, f32) {
+    let [x, y, width, height] = region.unwrap_or([0, 0, size.0, size.1]).map(|pixels| pixels as f32);
+    let scale = height.max(1.0) / REFERENCE_HEIGHT;
+    (Rect::from_min_size(Pos2::new(x, y) / scale, Vec2::new(width, height) / scale), scale)
+}
+
 /// egui and its wgpu renderer for one target format, with the HUD it draws.
 pub struct Overlay {
     context: egui::Context,
+    /// What the menus' selection moves by.
+    started: std::time::Instant,
     renderer: egui_wgpu::Renderer,
     hud: Box<dyn Hud>,
     /// The part of the target the HUD lays out in ([`Overlay::set_region`]), `None` all of it.
@@ -319,8 +333,11 @@ impl Overlay {
     }
 
     pub fn with_hud(device: &wgpu::Device, format: wgpu::TextureFormat, hud: Box<dyn Hud>) -> Overlay {
+        let context = egui::Context::default();
+        context.set_fonts(crate::fonts::definitions());
         Overlay {
-            context: egui::Context::default(),
+            context,
+            started: std::time::Instant::now(),
             renderer: egui_wgpu::Renderer::new(device, format, Default::default()),
             hud,
             region: None,
@@ -362,13 +379,9 @@ impl Overlay {
         size: (u32, u32),
         mut ui: impl FnMut(&egui::Context, &mut dyn Hud),
     ) {
-        let [x, y, width, height] = self.region.unwrap_or([0, 0, size.0, size.1]);
-        let scale = height.max(1) as f32 / REFERENCE_HEIGHT;
-        let region = Rect::from_min_size(Pos2::new(x as f32, y as f32), Vec2::new(width as f32, height as f32));
-        let mut input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_max(region.min / scale, region.max / scale)),
-            ..Default::default()
-        };
+        let (screen, scale) = screen(self.region, size);
+        let time = Some(self.started.elapsed().as_secs_f64());
+        let mut input = egui::RawInput { screen_rect: Some(screen), time, ..Default::default() };
         input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
         let hud = &mut *self.hud;
         let mut output = self.context.run_pass(input, |ctx| ui(ctx, hud));
@@ -431,14 +444,14 @@ mod tests {
     #[test]
     fn the_race_clock_holds_at_zero_until_the_go_then_shows_the_time_and_its_penalties() {
         let start = RaceHud { countdown: 3.24, ..Default::default() };
-        assert_eq!(Clock::race(&start), Clock { title: "race time", time: "00:00.000".to_owned(), notes: vec![] });
+        assert_eq!(Clock::race(&start), Clock { title: "Race time", time: "00:00.000".to_owned(), notes: vec![] });
         let assisted = RaceHud { time: 75.5, countdown: -60.0, penalties: 10.0, running: true, jump_start: true };
         assert_eq!(
             Clock::race(&assisted),
             Clock {
-                title: "race time",
+                title: "Race time",
                 time: "01:15.500".to_owned(),
-                notes: vec![("penalties", "+10 s".to_owned()), ("jump start", "+10 s".to_owned())]
+                notes: vec![("Penalties", "+10 s".to_owned()), ("Jump start", "+10 s".to_owned())]
             }
         );
     }

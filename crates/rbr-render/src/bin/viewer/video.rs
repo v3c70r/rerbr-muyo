@@ -14,10 +14,11 @@ use glam::Mat4;
 use rbr_formats::data::Data;
 use rbr_recording::STEP_SECONDS;
 use rbr_render::characters::scripted::Event;
+use rbr_render::hud::menu::Device;
 use rbr_render::hud::results::{self, ResultsMenu};
 use rbr_render::hud::stock::Stock;
 use rbr_render::hud::{self as hud_overlay, Overlay};
-use rbr_render::playback::ChaseLook;
+use rbr_render::playback::{ChaseLook, Drive};
 use rbr_render::renderer::{self, Renderer};
 use rbr_render::sound::Player;
 use rbr_render::views::Shown;
@@ -37,14 +38,7 @@ const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Renders the replay the live command runs (`--replay`) to `path` at `args.video_fps` frames a second, with the
 /// game's sound unless `--no-sound`.
-pub fn render(
-    scene: &mut Scene,
-    args: &Args,
-    data: &Data,
-    fmod_bank: Option<&Path>,
-    default_bank: Option<rbr_sound::fmod::FmodCar>,
-    path: &Path,
-) -> Result<(), Box<dyn Error>> {
+pub fn render(scene: &mut Scene, args: &Args, data: &Data, path: &Path) -> Result<(), Box<dyn Error>> {
     if scene.live.is_none() {
         return Err("--video needs --live (it renders a replay)".into());
     }
@@ -58,9 +52,7 @@ pub fn render(
     // The live drive's sound with no device, rendered into a WAV that is muxed in at the end (`Encoder`); a WebP
     // clip and a `--video-span` carry no sound.
     let silent = is_webp(path) || args.video_span.is_some();
-    let player = (!silent)
-        .then(|| crate::start_sound(args, data, fmod_bank, default_bank, scene.precipitation, Some(RATE)))
-        .flatten();
+    let player = (!silent).then(|| crate::start_sound(args, data, scene.precipitation, Some(RATE))).flatten();
     let wav_path =
         player.as_ref().map(|_| std::env::temp_dir().join(format!("rerbr-video-{}.wav", std::process::id())));
     let mut audio = match (player, &wav_path) {
@@ -153,8 +145,7 @@ pub fn render(
                     scene.glass.as_ref(),
                     scene.roadside.as_ref(),
                     scene.playback.as_ref().map(|p| p.sample()),
-                    scene.live.as_ref().and_then(|live| live.hud.car),
-                    &scene.people,
+                    (&scene.people, scene.actors.cheering()),
                 ));
                 audio.step(audio_scene(scene, args, shown), pending, &scene.actors.sound(&events));
                 audio.samples(periods)?;
@@ -168,7 +159,7 @@ pub fn render(
             let (_, pixels) = renderer.render_offscreen_with(size, view, sky, |encoder, target| {
                 overlay.draw_with(&gpu.device, &gpu.queue, encoder, target, size, |ctx, hud| {
                     readout.iter().for_each(|r| hud_overlay::paint_readout(ctx, hud, r));
-                    results.iter().for_each(|m| results::paint(ctx, m));
+                    results.iter().for_each(|m| results::paint(ctx, m, Device::Keys));
                 });
             })?;
             renderer.end_frame();
@@ -211,11 +202,10 @@ pub fn render(
 
 /// What one live answer does, as the window's live branch does per pump: the drive grows, the car dents and loses
 /// parts, the ghost watches, and the answer's sound records wait for the output frame's scene (`None`: dropped).
-fn take_answer(scene: &mut Scene, pending: Option<&mut Vec<rbr_sound::Inputs>>, frame: Vec<u8>) -> Result<(), String> {
+fn take_answer(scene: &mut Scene, pending: Option<&mut Vec<rbr_sound::Inputs>>, frame: Drive) -> Result<(), String> {
     let live = scene.live.as_mut().ok_or("the live process ended")?;
-    let drive = live.parse(&frame)?;
     let playback = scene.playback.as_mut().ok_or("the live process ended")?;
-    playback.push(drive);
+    playback.push(frame);
     let sounds = live.take_sounds();
     take_live(scene, true);
     if let Some(pending) = pending {
@@ -263,6 +253,9 @@ fn draw_frame(
         None => views(scene, args, *shown, size),
     };
     draw_world(scene, renderer, &[view_projection], 0, *shown, None, false);
+    if camera.is_some() {
+        renderer.set_meter_mount(None, None);
+    }
     update_dials(scene, renderer, Some(1.0 / args.video_fps));
     renderer.set_start_clock(scene.live.as_ref().and_then(|l| l.hud_model.view().start_clock));
     renderer.set_start_lamps(scene.live.as_ref().and_then(|l| l.hud.race.as_ref()));

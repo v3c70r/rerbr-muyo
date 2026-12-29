@@ -72,7 +72,12 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
         );
     let probe = rbr_render::stage_probe::StageProbe::load(data, &stage_name).map(std::sync::Arc::new);
     let winter = args.stage_place.3 || stage.snow_ground;
-    let options = rbr_render::characters::load::Options { birdstrike: args.birdstrike, seed: args.seed, winter };
+    let options = rbr_render::characters::load::Options {
+        birdstrike: args.birdstrike,
+        seed: args.seed,
+        winter,
+        recovery: args.recovery_at,
+    };
     let mut characters =
         match rbr_render::characters::Characters::load_with(data, &stage_name, &mut stage, options, probe) {
             Ok(characters) => {
@@ -151,7 +156,6 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
     let opened = Instant::now();
     let deadline = args.quit_after.map(|(seconds, _)| seconds);
     let mut frames = 0u64;
-    let mut skinned_frames = 0u64;
     loop {
         if let Some(seconds) = deadline {
             if opened.elapsed().as_secs_f32() >= seconds {
@@ -173,7 +177,6 @@ pub fn run(args: &Args, data: &Data) -> Result<(), String> {
                 }
                 session.set_mesh_positions(mesh.id, &xyz)?;
             }
-            skinned_frames += 1;
         }
         if !session.present_frame()? {
             break;

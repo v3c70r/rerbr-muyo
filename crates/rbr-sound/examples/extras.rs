@@ -1,6 +1,6 @@
 //! Renders the extras alone (`rbr_sound::extras`, `rbr_sound::cues`) to stereo WAVs, offline, for listening:
 //! `extras OUT_DIR`. Each file is a scripted scene run through the real cues and our set's mixer with nothing else
-//! playing, heard in the car and (where it differs) from a camera outside. `RBR_DATA` (and `RBR_PATCH`).
+//! playing, heard in the car and (where it differs) from a camera outside.
 //!
 //! - `car-inside`, `car-outside`: two handbrake pulls, a stop from 45 km/h on the brakes, then the standstill the
 //!   fan comes on in;
@@ -14,10 +14,9 @@
 
 use std::path::Path;
 
-use rbr_formats::data::Data;
+use rbr_recording::car::{CarState, Contact, Wheel};
 use rbr_recording::particles::CarDamage;
-use rbr_recording::sound::Sound;
-use rbr_sound::context::{Context, Controls, Damage, Group, Role};
+use rbr_sound::context::{Context, Group, Role};
 use rbr_sound::cues::{Cues, Step};
 use rbr_sound::data::CarBank;
 use rbr_sound::mixer::Mixer;
@@ -27,22 +26,27 @@ use rbr_sound::{Scene, Sky};
 const RATE: u32 = 44100;
 const DT: f32 = 0.01;
 
-/// One step of a scene: the car's speed (m/s) and place along x, what the cues read, and the step's impacts.
+/// One step of a scene: the car's speed (m/s) and place along x, what the cues read, the step's impacts, and the front right
+/// tyre's share of air lost and its rim's load.
 #[derive(Default)]
 struct Moment {
     speed: f32,
     x: f32,
+    brake: f32,
+    handbrake: f32,
+    bodywork: f32,
     context: Context,
     sky: Sky,
     rough: f32,
     tarmac: bool,
     impacts: Vec<CarDamage>,
+    flat: [f32; 2],
 }
 
 /// Renders `seconds` of `scene` (a moment per step, by its time) to `out`, heard `inside` the car or from a camera
 /// 6 m behind and 2 m over it.
 fn render(bank: &CarBank, out: &Path, seconds: f32, inside: bool, scene: impl Fn(f32) -> Moment) -> Result<(), String> {
-    let mut mixer = Mixer::new(bank, RATE, 1.0);
+    let mut mixer = Mixer::new(bank, RATE, rbr_sound::Volumes::default());
     let mut cues = Cues::default();
     let spec =
         hound::WavSpec { channels: 2, sample_rate: RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
@@ -54,14 +58,15 @@ fn render(bank: &CarBank, out: &Path, seconds: f32, inside: bool, scene: impl Fn
     let steps = (seconds / DT) as usize;
     for k in 0..steps {
         let m = scene(k as f32 * DT);
-        let mut sound = Sound { speed: m.speed, strut_velocity: [m.rough; 4], ..Sound::default() };
-        for block in &mut sound.tyres {
-            (block[0x14], block[0x17], block[9]) = (surface(m.tarmac), 1, m.speed.to_bits());
-        }
-        let car = [m.x, 0.0, 0.0];
+        let contact = Some(Contact { surfaces: [surface(m.tarmac), 0], speed: m.speed, ..Contact::default() });
+        let mut wheels = [Wheel { contact, strut_velocity: m.rough, ..Wheel::default() }; 4];
+        [wheels[1].air_lost, wheels[1].rim_load] = m.flat;
+        let Moment { speed, brake, handbrake, bodywork, .. } = m;
+        let car = CarState { speed, wheels, brake, handbrake, bodywork, ..CarState::default() };
         let listener = if inside { [m.x, 0.0, 1.0] } else { [m.x - 6.0, 0.0, 2.0] };
-        let view = Scene { listener, car, inside, velocity: [m.speed, 0.0, 0.0], ..Scene::default() };
-        let at = Step { sound: &sound, impacts: &m.impacts, scene: &view, context: &m.context, sky: m.sky, dt: DT };
+        let view = Scene { listener, car: [m.x, 0.0, 0.0], inside, velocity: [m.speed, 0.0, 0.0], ..Scene::default() };
+        let (impacts, context) = (&m.impacts[..], &m.context);
+        let at = Step { car: &car, impacts, scene: &view, context, sky: m.sky, dt: DT };
         let distance = if inside { 1.0 } else { 6.3 };
         mixer.apply(&[
             Command::Inside(inside),
@@ -97,11 +102,7 @@ fn car(t: f32) -> Moment {
     };
     let handbrake = if (1.0..1.6).contains(&t) || (3.0..3.6).contains(&t) { 1.0 } else { 0.0 };
     let brake = if (6.0..11.5).contains(&t) { 0.35 } else { 0.0 };
-    Moment {
-        speed,
-        context: Context { controls: Controls { brake, handbrake }, ..Context::default() },
-        ..Moment::default()
-    }
+    Moment { speed, brake, handbrake, ..Moment::default() }
 }
 
 fn damage(t: f32) -> Moment {
@@ -114,11 +115,10 @@ fn damage(t: f32) -> Moment {
     } else {
         Vec::new()
     };
-    let body = if (4.0..9.0).contains(&t) { 0.75 } else { 0.0 };
-    let tyres = [0, if t >= 10.0 { 4 } else { 0 }, 0, 0];
+    let bodywork = if (4.0..9.0).contains(&t) { 0.75 } else { 0.0 };
+    let flat = if t >= 10.0 { [1.0, 2000.0] } else { [0.0; 2] };
     let speed = if t < 15.0 { 25.0 } else { (25.0 - (t - 15.0) * 6.0).max(0.0) };
-    let context = Context { damage: Some(Damage { body, tyres }), ..Context::default() };
-    Moment { speed, context, rough: 0.2, tarmac: true, impacts, ..Moment::default() }
+    Moment { speed, bodywork, rough: 0.2, tarmac: true, impacts, flat, ..Moment::default() }
 }
 
 fn weather(t: f32) -> Moment {
@@ -143,8 +143,7 @@ fn main() -> Result<(), String> {
     let [out] = &args[..] else { return Err("usage: extras OUT_DIR".into()) };
     let out = Path::new(out);
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    let data = Data::from_env().ok_or("RBR_DATA is not set")?;
-    let bank = CarBank::load_with(&data, 0, true)?;
+    let bank = CarBank::embedded()?;
     let people: Vec<Group> = (0..12)
         .map(|k| {
             let (role, count) = match k % 6 {

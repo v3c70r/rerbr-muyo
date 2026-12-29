@@ -26,10 +26,20 @@ pub fn ground_friction(class: u32, on_soil: bool) -> f32 {
 /// A point behind a ground face counts as touching only this shallow (m), unless it crossed the face since the last
 /// step: deeper is the other side of the ground mesh, not a contact.
 pub(crate) const SHALLOW: f32 = 0.25;
-/// A point keeps the side it was pushed out by at the last step: a face or plane within this angle's cosine of its
-/// last normal is taken before a less deep one that is not (the solver's setting: a point inside a thin wall past its
-/// middle would otherwise be pushed on through it, and the car pinned between the wall's two sides).
+/// A ground face looking up more than this (its normal's z) is a floor: what is above it is outside, whichever way a point
+/// came to be under it. A guess, the 60 degrees past which the wheels take a face for a wall.
+const FLOOR: f32 = 0.5;
+/// A point keeps the side it was met at ([`held`]): a face or plane within this angle's cosine of that normal is taken
+/// before a less deep one that is not (the solver's setting: a point inside a thin wall past its middle would otherwise be
+/// pushed on through it, and the car pinned between the wall's two sides).
 const HELD_COS: f32 = 0.7;
+/// A point no deeper than this slides along what it touches, and its side goes with it, m (the solver's setting).
+const MET_DEPTH: f32 = 0.03;
+/// A solid's side the body reaches past by no more than this is only grazed, m ([`slide_off`]): sheet metal folds or slides
+/// off so little of an edge (a car's corners are rounded over some 0.2 m, so what meets it there faces mostly aside) and
+/// cannot carry the car's momentum through it. G: between the centimetre or two two wall panels stand off each other and
+/// an overlap that holds the car.
+const GRAZE: f32 = 0.05;
 /// How far below a ground ceiling a floor looking back up still makes the pair one road sheet (a gap no wider than a
 /// coin), m. A guess; the pair seen is 1.6 cm.
 const SHEET_GAP: f32 = 0.05;
@@ -55,27 +65,37 @@ pub struct Contact {
     /// The body's sample point it is at (its index in the template's samples), for [`held`]; none for the stage's
     /// corners and edges inside the body and for the props' own contacts.
     pub lattice: Option<u32>,
+    /// The most it pushes along the normal in this step, N s: infinite for a rigid one ([`crate::Give::limit`]).
+    pub most: f32,
+    /// The speed it was met at, while the body still gives to that hit, m/s; else 0.
+    pub met: f32,
+    /// The body only grazes the solid and is pushed off its side ([`slide_off`]): the point is held there from now on.
+    pub slid: bool,
 }
 
-/// The normal each of the body's sample points was pushed along at the last step (none: not in contact; a point
-/// past the end: none).
+/// The side each of the body's sample points is held to: the normal it was pushed along when it was last shallow
+/// ([`MET_DEPTH`]; none: not in contact; a point past the end: none).
 pub type Held = Vec<Option<Vec3>>;
 
-/// The normals `contacts` (one step's [`find_held`]) pushed the sample points along, for the next step.
-pub fn held(contacts: &[Contact]) -> Held {
+/// The sides `contacts` (one step's [`find_held`], made with `last`) hold the sample points to, for the next step. A point
+/// sunk past [`MET_DEPTH`] keeps the side it was met at: by its last normal alone, a point beside a pole would go from face
+/// to face round it and be pushed out at its back, the car drawn into the pole.
+pub fn held(contacts: &[Contact], last: &[Option<Vec3>]) -> Held {
     let mut out: Held = Vec::new();
     for c in contacts {
         if let (Some(k), None) = (c.lattice, c.body) {
-            if out.len() <= k as usize {
-                out.resize(k as usize + 1, None);
+            let k = k as usize;
+            if out.len() <= k {
+                out.resize(k + 1, None);
             }
-            out[k as usize] = Some(c.normal);
+            let met = last.get(k).copied().flatten().filter(|_| c.depth > MET_DEPTH && !c.slid);
+            out[k] = Some(met.unwrap_or(c.normal));
         }
     }
     out
 }
 
-/// How a candidate face or plane ranks for a point last pushed along `held` (smaller first): one within
+/// How a candidate face or plane ranks for a point held to the side `held` (smaller first): one within
 /// [`HELD_COS`] of it before one that is not, then the least deep.
 fn rank(normal: Vec3, depth: f32, held: Option<Vec3>) -> (bool, f32) {
     (held.is_some_and(|h| normal.dot(h) < HELD_COS), depth)
@@ -100,7 +120,8 @@ impl Contact {
             Source::Ground(_) => ground_friction(2, false),
             Source::Hull(_) | Source::Prop(_) => SCENERY_FRICTION,
         };
-        Contact { point, normal, depth, source, friction, body: None, lattice: None }
+        let (most, met) = (f32::INFINITY, 0.0);
+        Contact { point, normal, depth, source, friction, body: None, lattice: None, most, met, slid: false }
     }
 }
 
@@ -144,7 +165,7 @@ pub fn find(
     find_held(now, prev, &[], ground, scenery, props)
 }
 
-/// [`find`] with the normals the lattice points were pushed along at the last step ([`held`]): each point keeps its
+/// [`find`] with the sides the sample points are held to since the last step ([`held`]): each point keeps its
 /// side of a face or plane ([`HELD_COS`]).
 pub fn find_held(
     now: &BodyShape,
@@ -172,7 +193,7 @@ pub fn find_held(
         let p = now.point(k);
         let was = prev.filter(|b| b.samples() == now.samples()).map(|b| b.point(k));
         let h = held.get(k).copied().flatten();
-        let mut best = scan(p, was, &tris, Some(&reach), SHALLOW, h);
+        let mut best = scan(p, was, &tris, Some(&reach), SHALLOW, h, was.filter(|_| h.is_none()));
         // ... and against the hulls: the face it is least deep behind (its held side first), or the face it crossed.
         let better = |best: &Option<Contact>, n: Vec3, depth: f32| {
             best.is_none_or(|q| before(rank(n, depth, h), rank(q.normal, q.depth, h)))
@@ -184,12 +205,15 @@ pub fn find_held(
                 }
             } else if let Some(w) = was {
                 if let Some((n, depth)) = crossed_hull(hull, w, p) {
-                    if better(&best, n, depth) {
+                    if better(&best, n, depth) && !past_the_edge(now, hull, p, n) {
                         best = Some(Contact::new(p, n, depth, source));
                     }
                 }
             }
         }
+        let hull = |c: &Contact| hulls.iter().find(|(s, _)| *s == c.source).map(|(_, h)| *h);
+        let way = was.map_or(Vec3::ZERO, |w| p - w);
+        let best = best.map(|c| slide_off(now, &c, way, hull(&c), &tris).unwrap_or(c));
         out.extend(best.map(|c| Contact { lattice: Some(k as u32), ..c }));
     }
     // A ground feature inside the body can only push along a supporting normal of the terrain.
@@ -270,7 +294,7 @@ pub(crate) fn ground_contact(
     shallow: f32,
     held: Option<Vec3>,
 ) -> Option<Contact> {
-    scan(p, was, tris, None, shallow, held)
+    scan(p, was, tris, None, shallow, held, None)
 }
 
 /// Each face's bounds grown by `shallow` and a margin for the float error of the tests below: where a point behind the
@@ -281,7 +305,9 @@ pub(crate) fn reaches(tris: &[Face], shallow: f32) -> Vec<(Vec3, Vec3)> {
 }
 
 /// [`ground_contact`] over `tris`, those whose `reach` box (`reaches`) the point's and its last place's bounds miss
-/// skipped: they could not have been a hit (a miss changes nothing), so the result is the same, found faster.
+/// skipped: they could not have been a hit (a miss changes nothing), so the result is the same, found faster. `free` is where
+/// the point was at the last step if it touched nothing there: a steep face or a ceiling it was behind then is one it comes at
+/// from its back (a sheet wound the other way, the road's underside), which does not take it.
 fn scan(
     p: Vec3,
     was: Option<Vec3>,
@@ -289,6 +315,7 @@ fn scan(
     reach: Option<&[(Vec3, Vec3)]>,
     shallow: f32,
     held: Option<Vec3>,
+    free: Option<Vec3>,
 ) -> Option<Contact> {
     let (low, high) = was.map_or((p, p), |w| (p.min(w), p.max(w)));
     let mut best: Option<Contact> = None;
@@ -309,7 +336,12 @@ fn scan(
         // A crossing counts even through a thin wall; not up through a ceiling over its own floor (the road's sheet).
         let hit = match crossed {
             true => n.z >= 0.0 || !shielded(p, n, -d, tris),
-            false => -d < shallow && in_triangle(p, a, b, c, n) && !shielded(p, n, -d, tris),
+            false => {
+                -d < shallow
+                    && (n.z > FLOOR || free.is_none_or(|w| n.dot(w - a) >= 0.0))
+                    && in_triangle(p, a, b, c, n)
+                    && !shielded(p, n, -d, tris)
+            }
         };
         if hit {
             best = Some(Contact::new(p, n, -d, source));
@@ -355,8 +387,63 @@ pub(crate) fn inside_hull(hull: &Hull, p: Vec3, held: Option<Vec3>) -> Option<(V
     best
 }
 
+/// Whether two sides of a solid meet at an edge a point could be on either side of: neither the same side ([`HELD_COS`])
+/// nor its back.
+fn across(n: Vec3, m: Vec3) -> bool {
+    (-0.5..HELD_COS).contains(&n.dot(m))
+}
+
+/// Whether the body only grazes the side `n` of a solid that its point `p` is `depth` past, having come in by the side
+/// `met`: at the point, and over the little of the body that follows it in, it reaches no further than [`GRAZE`].
+fn grazes(body: &BodyShape, p: Vec3, (n, depth): (Vec3, f32), met: Vec3) -> bool {
+    const FOLLOWS: [f32; 4] = [0.0, 0.05, 0.1, 0.15];
+    let reach = |back: &f32| body.goes_on(p + met * *back, -n).map(|on| depth + on - back * met.dot(n));
+    depth <= GRAZE && FOLLOWS.iter().filter_map(reach).all(|r| r <= GRAZE)
+}
+
+/// The contact `c` of a point of `body` turned to the side of the solid the body only grazes ([`grazes`]), where there is one
+/// round the edge from the side it was found at: a corner of the car that meets the end of a wall panel standing a
+/// centimetre proud of the one before it slides along the panel and does not stop at its end. `way` is the point's since
+/// the last step: a side it moves into faster than the one it was found at is the one it is meeting, not one it grazes.
+/// `hull` is the solid, or it is one of the ground's `tris`.
+fn slide_off(body: &BodyShape, c: &Contact, way: Vec3, hull: Option<&Hull>, tris: &[Face]) -> Option<Contact> {
+    let p = c.point;
+    let turned = |n: Vec3, depth: f32, source: Source| Contact { slid: true, ..Contact::new(p, n, depth, source) };
+    let grazed = |n: Vec3, depth: f32| {
+        depth > 0.0
+            && depth < c.depth
+            && across(n, c.normal)
+            && way.dot(n) >= way.dot(c.normal)
+            && grazes(body, p, (n, depth), c.normal)
+    };
+    let least = |a: &Contact, b: &Contact| a.depth.total_cmp(&b.depth);
+    if let Some(hull) = hull {
+        let sides = hull.planes.iter().map(|&(n, d)| (n, d - n.dot(p)));
+        return sides.filter(|&(n, depth)| grazed(n, depth)).map(|(n, depth)| turned(n, depth, c.source)).min_by(least);
+    }
+    let Source::Ground(_) = c.source else { return None };
+    tris.iter()
+        .filter_map(|&(a, b, d, n, source)| {
+            let depth = n.dot(a - p);
+            if !grazed(n, depth) || !in_triangle(p, a, b, d, n) {
+                return None;
+            }
+            // Round an edge that stands out: the way out by that side leads out of the ground (at a wall's foot it does not).
+            let out = p + n * (depth + 0.005);
+            ground_contact(out, None, tris, c.depth + 0.01, None).is_none().then(|| turned(n, depth, source))
+        })
+        .min_by(least)
+}
+
+/// Whether the point `p` of `body`, which went into `hull` by its side `n` and out again in one step, only cut an edge the
+/// body grazes ([`grazes`]).
+fn past_the_edge(body: &BodyShape, hull: &Hull, p: Vec3, n: Vec3) -> bool {
+    let out = |&(m, d): &(Vec3, f32)| across(n, m) && m.dot(p) >= d && grazes(body, p, (m, d - m.dot(p)), n);
+    hull.planes.iter().any(out)
+}
+
 /// Whether `p` (on or near the plane of `a b c`, normal `n`) projects inside the triangle.
-fn in_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3, n: Vec3) -> bool {
+pub(crate) fn in_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3, n: Vec3) -> bool {
     let side = |u: Vec3, v: Vec3| (v - u).cross(p - u).dot(n);
     let (s0, s1, s2) = (side(a, b), side(b, c), side(c, a));
     (s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0) || (s0 <= 0.0 && s1 <= 0.0 && s2 <= 0.0)
@@ -437,8 +524,9 @@ mod tests {
                 let p = Vec3::new(next(10.0), next(10.0), next(1.5));
                 let was = (k % 2 == 0).then(|| p + Vec3::new(next(0.6), next(0.6), next(0.6)));
                 let held = (k % 3 == 0).then_some(Vec3::Z);
-                let plain = scan(p, was, &tris, None, SHALLOW, held);
-                assert_eq!(scan(p, was, &tris, Some(&reach), SHALLOW, held), plain, "{p:?} {was:?}");
+                let free = was.filter(|_| k % 4 == 0);
+                let plain = scan(p, was, &tris, None, SHALLOW, held, free);
+                assert_eq!(scan(p, was, &tris, Some(&reach), SHALLOW, held, free), plain, "{p:?} {was:?}");
                 found += usize::from(plain.is_some());
             }
         }
@@ -525,13 +613,72 @@ mod tests {
         assert!(!contacts.is_empty() && contacts.iter().all(|c| c.normal.x < -0.99), "{contacts:?}");
         // On, 7 cm in (past the wall's middle): the far side is the nearer way out, but the points keep the side they
         // were pushed out by. Without that the car went on through, pinned by both sides (RSF 504's wall by prop 198).
-        let held = super::held(&contacts);
+        let held = super::held(&contacts, &[]);
         let now = boxed(Vec3::new(-1.93, 0.0, 0.5), Vec3::new(2.0, 1.0, 0.5));
         let fresh = find(&now, None, &g, &Scenery::default(), &[]);
         assert!(fresh.iter().any(|c| c.lattice.is_some() && c.normal.x > 0.99), "the far side, unheld: {fresh:?}");
         let kept = find_held(&now, None, &held, &g, &Scenery::default(), &[]);
         let points: Vec<&Contact> = kept.iter().filter(|c| c.lattice.is_some()).collect();
         assert!(!points.is_empty() && points.iter().all(|c| c.normal.x < -0.99), "{kept:?}");
+    }
+
+    /// The back of a sheet of the ground mesh (AC's walls, a wall of one side only) does not take a point that comes at it
+    /// from behind or passes by; its front stops one, on which the point then stays.
+    #[test]
+    fn a_ground_sheet_does_not_pull_in_what_comes_from_behind_it() {
+        // At x = 0, looking along +x (the box comes from -x) or back at the box.
+        let sheet = |out: f32| {
+            let v = [[0.0, -10.0, -10.0], [0.0, 10.0, -10.0], [0.0, 0.0, 20.0]];
+            let [p, q, r] = v.map(Vec3::from_array);
+            if (r - p).cross(q - p).x * out > 0.0 {
+                [v]
+            } else {
+                [[v[0], v[2], v[1]]]
+            }
+        };
+        let box_at = |x: f32| boxed(Vec3::new(x - 2.0, 0.0, 0.5), Vec3::new(2.0, 1.0, 0.5));
+        let mut met = [0, 0];
+        for (k, out) in [1.0, -1.0].into_iter().enumerate() {
+            let ground = sheet(out);
+            let (mut prev, mut held) = (box_at(-0.4), Vec::new());
+            for step in 1..60 {
+                let now = box_at(-0.4 + 0.01 * step as f32);
+                let contacts = find_held(&now, Some(&prev), &held, &ground, &Scenery::default(), &[]);
+                assert!(contacts.iter().all(|c| c.normal.x < 0.0), "facing {out}, step {step}: {contacts:?}");
+                met[k] += usize::from(!contacts.is_empty());
+                held = super::held(&contacts, &held);
+                prev = now;
+            }
+        }
+        assert!(met[0] == 0 && met[1] > 15, "{met:?}");
+    }
+
+    /// A car's front sinking onto a pole past its middle: the points beside the pole are pushed aside or back, none on
+    /// round it and out at its far side.
+    #[test]
+    fn a_point_sunk_beside_a_pole_keeps_the_side_it_was_met_at() {
+        let v: Vec<[f32; 3]> = (0..12)
+            .map(|k| (k as f32 * std::f32::consts::TAU / 12.0).sin_cos())
+            .flat_map(|(s, c)| [-2.0, 2.0].map(|z| [0.15 * c, 0.15 * s, z]))
+            .collect();
+        let pole =
+            Scenery::of([Placement { key: 1, vertices: &v, orientation: [0.0, 0.0, 0.0, 1.0], position: [0.0; 3] }]);
+        let template = frustum();
+        let (mut held, mut beside) = (Vec::new(), 0);
+        for aside in [0.05, 0.08, 0.11, 0.13] {
+            held.clear();
+            for step in 0..25 {
+                // The sample at the front's left corner, `aside` of the pole's middle, from its near side on.
+                let now = hull_at(&template, Vec3::new(-0.9 - 0.15 + 0.01 * step as f32, 2.0 - aside, 0.5));
+                let contacts = find_held(&now, None, &held, &[], &pole, &[]);
+                held = super::held(&contacts, &held);
+                for c in contacts.iter().filter(|c| c.lattice.is_some() && c.depth > MET_DEPTH) {
+                    beside += 1;
+                    assert!(c.normal.x < 0.3, "{aside} m aside, step {step}: {c:?}");
+                }
+            }
+        }
+        assert!(beside > 20, "{beside}");
     }
 
     /// A road built twice with opposite windings, the down-facing copy 1.6 cm above the up-facing one (TM_spa26_chevron):

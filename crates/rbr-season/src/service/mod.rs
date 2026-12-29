@@ -95,15 +95,16 @@ pub fn repair_parts(data: &rbr_formats::data::Data, car: usize) -> Result<Vec<Re
 /// the game mounted).
 pub fn repair_parts_in(archive: &std::path::Path, car: usize) -> Result<Vec<RepairPart>, String> {
     let folder = rbr_gameplay::setup::CAR_FOLDERS.get(car).ok_or(format!("car {car}: not a retail car"))?;
-    let mut zip = rbr_formats::rbz::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
     let name = format!("{folder}repair.ini");
-    let mut text = String::new();
-    std::io::Read::read_to_string(
-        &mut rbr_formats::rbz::by_name_in(archive, &mut zip, &name).map_err(|e| format!("{name}: {e}"))?,
-        &mut text,
-    )
-    .map_err(|e| format!("{name}: {e}"))?;
+    let text = String::from_utf8(rbr_formats::rbz::read_from(archive, &name)?).map_err(|e| format!("{name}: {e}"))?;
     rbr_formats::repair::parse(&text).map_err(|e| format!("{name}: {e}"))
+}
+
+/// The built-in repair tree, for a car with none of its own and no archive to read one from: the retail file of seven of
+/// the eight cars (`base/Physics/s_i2003/repair.ini`).
+pub fn built_in_repair_parts() -> Vec<RepairPart> {
+    let text = rbr_formats::embedded::file("Physics/s_i2003/repair.ini").expect("base/ holds the repair tree");
+    rbr_formats::repair::parse(&String::from_utf8_lossy(text)).expect("the built-in repair tree reads")
 }
 
 /// The repair tree of an RSF car's `pack`: its own `repair.ini` (RSF copies the pack into the slot it runs in, so the
@@ -759,6 +760,7 @@ mod tests {
     fn retail_repair_tree() {
         let Some(data) = rbr_formats::data::Data::from_env() else { return };
         let parts = repair_parts(&data, 6).unwrap();
+        assert_eq!(parts, built_in_repair_parts());
         assert_eq!(rbr_formats::repair::node_count(&parts), 76);
         let park = open(&parts, Crew::default(), Rules::V102);
         // The wheels and tyres take no time (the file's times are 0).

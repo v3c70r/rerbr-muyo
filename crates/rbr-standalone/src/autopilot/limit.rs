@@ -1,7 +1,7 @@
 //! `--circle`'s hold at the limit: the pure pursuit stops adding steering once more steering stops buying lateral
 //! acceleration, as a driver holding a steady circle would, and the speed ramp then runs the car wide (the hold's
 //! end). Without it the pursuit winds the steering on past the front tyres' peak (0.25 → 0.77 on the flat tarmac
-//! circle, fronts at 22-24°) and the circle reads the sliding grip (`notes/tyre-model.md`, "Car-level grip").
+//! circle, fronts at 22-24°) and the circle reads the sliding grip (`notes/tyre-evidence.md`, "Car-level grip").
 //!
 //! The rule reads only what a driver feels: the lateral acceleration (the ground velocity's turn rate times the
 //! speed) and the steering held, both low-passed over `TAU`. Over the last `WINDOW` seconds it compares their
@@ -55,12 +55,12 @@ impl LimitHold {
     /// lock, positive into the counter-clockwise circle); `armed` once the car has settled onto the circle. Returns
     /// the cap on the inward steering, and whether it was set by this step.
     pub(super) fn observe(&mut self, velocity: [f32; 3], inward: f32, dt: f32, armed: bool) -> (Option<f32>, bool) {
-        let speed = velocity[0].hypot(velocity[1]);
+        let speed = libm::hypotf(velocity[0], velocity[1]);
         if speed < MOVING {
             self.heading = None;
             return (self.cap, false);
         }
-        let heading = velocity[1].atan2(velocity[0]);
+        let heading = libm::atan2f(velocity[1], velocity[0]);
         let Some(before) = self.heading.replace(heading) else {
             return (self.cap, false);
         };

@@ -1,11 +1,8 @@
 // The froxel volume's light and integration passes (renderer addition, `volumetrics`, ours). After Wronski's
 // "Volumetric Fog" (AC4, SIGGRAPH 2014): exponential depth slices over `VOLUME_NEAR`..`VOLUME_FAR`, lit per froxel
 // and integrated front-to-back. `lamps.wgsl` gives the lamps' beams; the height fog's medium is the same atmosphere
-// `height_fog.rs` uses. `VOLUME_*` mirror `volumetrics::grid` (`grid::the_range_matches_the_shader`).
+// `height_fog.rs` uses. The grid is `froxels.wgsl`'s.
 
-const VOLUME_NEAR: f32 = 0.5;
-const VOLUME_FAR: f32 = 800.0;
-const VOLUME_SLICES: u32 = 64u;
 // The screen tiles the dust is read through (`volumetrics::dust`, `TILES`, `TILE_BLOBS`).
 const TILE_X: u32 = 16u;
 const TILE_Y: u32 = 9u;
@@ -72,15 +69,6 @@ fn slice_span(i: u32) -> f32 {
     let lo = VOLUME_NEAR * pow(step, f32(i) / f32(VOLUME_SLICES));
     let hi = VOLUME_NEAR * pow(step, f32(i + 1u) / f32(VOLUME_SLICES));
     return hi - lo;
-}
-
-// The lit map's depth coordinate of the slice coordinate `s` (0 to 1 over the slices): the map stacks the air's
-// slices (`own` false) under the dust's and the lamps' (`own` true), each held to its own half so the filtering never
-// blends the two. Both hold linear light; they stay apart because a sky pixel takes the second alone (`volume_march`
-// in `post.wgsl`: the sky carries its own mist).
-fn volume_half(s: f32, own: bool) -> f32 {
-    let c = clamp(s * f32(VOLUME_SLICES), 0.5, f32(VOLUME_SLICES) - 0.5) / f32(VOLUME_SLICES);
-    return 0.5 * (c + select(0.0, 1.0, own));
 }
 
 // The view ray through froxel `(x, y)`: from the eye along the unprojected direction.
@@ -328,6 +316,14 @@ fn lamp_light(world: vec3<f32>, ray: vec3<f32>, air: f32, extinction: f32) -> ve
 @group(0) @binding(10) var sky_aerial_table: texture_3d<f32>;
 @group(0) @binding(11) var sky_aerial_shade: texture_3d<f32>;
 
+// `c` as the lit map keeps it: within a half float, and 0 where it is not a finite number (by its bits: compilers may
+// drop `x != x`). The map is the next frame's history, where one froxel's NaN stayed and the filtering spread it over
+// the whole view (black, issue 38).
+fn kept(c: vec4<f32>) -> vec4<f32> {
+    let exponent = vec4<u32>(0x7f800000u);
+    return min(select(c, vec4<f32>(0.0), (bitcast<vec4<u32>>(c) & exponent) == exponent), vec4<f32>(65504.0));
+}
+
 // Lights one froxel: the height fog's medium and the dust in it, by the sun through its shadows, the sky's ambient
 // and the lamps, blended with the reprojected history against the jittered slices' banding.
 @compute @workgroup_size(4, 4, 4)
@@ -347,8 +343,8 @@ fn cs_light(@builtin(global_invocation_id) id: vec3<u32>) {
     let fog_air = fog_density(world);
     let table = table_air(world);
     let air = max(fog_air, table);
-    // The share of the air that is the mist (the rest the table's air): it lights the air with the mist's share.
-    let mist = select(min(fog_air / table, 1.0), 1.0, table <= 0.0);
+    // The share of the air that is the mist: what is thicker than the table's own air.
+    let mist = clamp(1.0 - table / max(fog_air, 1e-9), 0.0, 1.0);
     let dust = dust_at(world, row * TILE_X + col);
     let extinction = air + dust;
     // The in-scatter per metre (the lobe over the mist's, as `height_fog_light`): the haze's light over the air,
@@ -358,27 +354,26 @@ fn cs_light(@builtin(global_invocation_id) id: vec3<u32>) {
     let seen = select(0.0, sun_seen(world), v.sun.w > 0.0);
     // The sky's light the air scatters, with the shadowed sun's lobe over it. Where the tables hold the day's sky
     // (`v.haze.w`) it is the haze's linear colour along this froxel's ray (under a clear sky the aerial haze's at
-    // its depth, under a fog volume the sky's table, as `fogged` lights the mist) times the sun's share and the
-    // air's: all of the table's light where the air is the table's own, the mist's share (`height_fog_light`) where
-    // it is the height fog's; else the fitted uniform (`v.haze.rgb`), which already carries the
+    // its depth, under a fog volume the sky's table, as `fogged` lights the mist): all of it and no more where the air
+    // is the table's own, whose light holds the sun's already, the mist's share with its sun lobe (`height_fog_light`)
+    // where it is the height fog's; else the fitted uniform (`v.haze.rgb`), which already carries the
     // mist's share while the lobe scatters the whole horizon's light. The dust's scatter rides its extinction, as its transmittance does: raw
     // density is not per metre.
     let lobe = v.sun.w * seen * SUN_SHARE * sun_phase;
-    var base: vec3<f32>;
-    if (v.mist_sky < 0.99) {
-        base = haze_aerial(ray, max(depth, AERIAL_MIN), v.sun.w * (1.0 - seen));
-    } else {
-        base = haze_table(ray);
-    }
     // The shares were set on the display colour (`display_gain` in `shader.wgsl`): the mist keeps the colour it showed.
-    let share = mix(1.0, v.mist_sky, mist);
-    var table_sky = base * pow(share + lobe, 2.2);
+    let mist_gain = pow(v.mist_sky + lobe, 2.2);
+    var table_sky: vec3<f32>;
+    if (v.mist_sky < 0.99) {
+        table_sky = haze_aerial(ray, max(depth, AERIAL_MIN), v.sun.w * (1.0 - seen)) * mix(1.0, mist_gain, mist);
+    } else {
+        table_sky = haze_table(ray) * mist_gain;
+    }
     if (v.mist_sky == 1.0 && v.haze.w > 0.5) {
         table_sky = fog_light(table_sky, v.haze.rgb, v.fog, -v.sun.y);
     }
     let whole = v.haze.rgb / max(v.mist_sky, 1e-3);
     let air_sun = whole * lobe;
-    let fitted_sky = air_sun + whole * share;
+    let fitted_sky = air_sun + whole * mix(1.0, v.mist_sky, mist);
     let sky = select(fitted_sky, table_sky, v.haze.w > 0.5);
     // The air's in-scatter, linear (its colour times its density): the composite takes `scene * transmittance + light`
     // (`fs_pre_fog` in `post.wgsl`), as `fogged` takes the height fog. The dust and the lamps are the volume's own.
@@ -404,8 +399,8 @@ fn cs_light(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    textureStore(lit_map, id, air_lit);
-    textureStore(lit_map, vec3<u32>(id.xy, id.z + VOLUME_SLICES), own_lit);
+    textureStore(lit_map, id, kept(air_lit));
+    textureStore(lit_map, vec3<u32>(id.xy, id.z + VOLUME_SLICES), kept(own_lit));
 }
 
 // The composite and the soft particles integrate these lit froxels front-to-back themselves, each to its own

@@ -8,11 +8,12 @@
 //! occlusion, sky direction and bounce go into one storage buffer ([`Ambient::records`], 16 bytes a placed vertex
 //! against the expanded vertex's 88), which `instanced` in `shader.wgsl` reads by the placement's [`Header`]. That holds
 //! for the models whose placed vertices fit in [`EXACT_VERTICES`] ([`exact_models`]: a stage's tree cards, not a DiRT
-//! Rally forest's whole trees); the others' placements take one record each, of a probe at the middle of the placed box,
+//! Rally forest's whole trees); the others' placements take one record each, of probes in and over the placed box,
 //! and their crowns in their own space ([`prepared_model`]).
 
 use super::meshes::{GpuDraw, GpuMesh, MeshBuffers, MeshSlot, Packing};
 use crate::foliage;
+use crate::gpu_util;
 use crate::parallel::in_parallel;
 use crate::relight::Ground;
 use crate::stage::placed::{Group, Instance, Placed};
@@ -38,15 +39,7 @@ fn model_meshes(placed: &Placed) -> Vec<Mesh> {
                     draws.push(draw);
                 }
             }
-            Mesh {
-                layer: crate::stage::Layer::Solid,
-                bounds: None,
-                cell: None,
-                vertices: m.vertices.clone(),
-                indices: m.indices.clone(),
-                draws,
-                sun_cascades: true,
-            }
+            Mesh { vertices: m.vertices.clone(), indices: m.indices.clone(), draws, ..Default::default() }
         })
         .collect()
 }
@@ -205,7 +198,7 @@ fn crown_words(crowns: &[Option<foliage::Crown>]) -> Vec<[[f32; 4]; 3]> {
 /// vertices' ambient records start less its model's first vertex (wrapping, so that `x + vertex_index` is the record),
 /// or its probe's record; the ground's normal under it, packed as the sky's directions are (0: none); its crown's in
 /// [`crown_words`], plus 1 (0: none); how the records are baked: 0 not, 1 a record a vertex (an exact model's), 2 one
-/// ([`probe`]).
+/// ([`probes`]).
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub(crate) struct Header {
@@ -261,18 +254,25 @@ fn record_count(placed: &Placed, exact: &[bool]) -> usize {
     instance_models(placed).iter().map(|&m| if exact[m] { placed.models[m].vertices.len() } else { 1 }).sum()
 }
 
-/// A vertex at the middle of `instance`'s placed box of a model's `vertices`, facing up: where a placement that is not
-/// exact takes its ambient ([`Header::baked`] 2).
-fn probe(vertices: &[Vertex], instance: &Instance) -> Vertex {
+/// `Vertex::wet` of a [`probes`] pair's second.
+const OVER: f32 = 7.0;
+
+/// Vertices facing up in the middle of `instance`'s placed box of a model's `vertices` and over it at its top, where a
+/// placement that is not exact takes its ambient, the mean of the two ([`Header::baked`] 2, [`records`]). The middle
+/// alone lies in a tree's own crown: the whole tree, trunk and all, was as dark as its darkest leaves. The top alone
+/// sees the open sky.
+fn probes(vertices: &[Vertex], instance: &Instance) -> [Vertex; 2] {
     let (low, high) = vertices.iter().fold((Vec3::MAX, Vec3::MIN), |(low, high), v| {
         (low.min(Vec3::from(v.position)), high.max(Vec3::from(v.position)))
     });
     let corners = (0..8).map(|i| Vec3::select(glam::BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), high, low));
     let (min, max) = corners.fold((Vec3::MAX, Vec3::MIN), |(min, max), corner| {
-        let p = Vec3::from(instance.place(&Vertex { position: corner.to_array(), ..Vertex::zeroed() }).position);
+        let p = Vec3::from(instance.place(&Vertex { position: corner.to_array(), ..Default::default() }).position);
         (min.min(p), max.max(p))
     });
-    Vertex { position: ((min + max) / 2.0).to_array(), normal: [0.0, 1.0, 0.0], ..Vertex::zeroed() }
+    let middle = (min + max) / 2.0;
+    let up = |p: Vec3, wet: f32| Vertex { position: p.to_array(), normal: [0.0, 1.0, 0.0], wet, ..Default::default() };
+    [up(middle, 0.0), up(middle.with_y(max.y), OVER)]
 }
 
 /// The instanced meshes' storage buffers, bound with the frame (bindings 21 and 22): the ambient records
@@ -294,12 +294,12 @@ impl Storage {
             eprintln!("instanced: {} models, {exact_count} exact; {records} ambient records", exact.len());
         }
         let buffer = |label, count: usize, size: usize| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: (count.max(1) * size) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+            gpu_util::buffer(
+                device,
+                label,
+                (count.max(1) * size) as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
         };
         Storage {
             records: buffer("instanced ambient", if bakes { record_count(placed, &exact) } else { 0 }, 16),
@@ -396,33 +396,19 @@ impl Models {
     /// The mesh of `group` with its `draws` (of its model's indices at [`Models::first_index`]): its slot is in the
     /// model packs, to be moved on by [`Models::finish`].
     pub(super) fn mesh(&self, group: &Group, draws: Vec<GpuDraw>) -> GpuMesh {
-        let (shade, close, far) = super::meshes::mesh_flags(&draws);
         let b = |b: crate::stage::Bounds| (b.center, b.half_extent);
         GpuMesh {
             bounds: Some(b(group.bounds)),
             cell: group.cell.map(b),
-            visible: true,
-            outside: None,
-            layer: group.layer,
-            slot: self.at[group.model].0,
-            draws,
-            interactive: None,
-            in_car: None,
-            part: 0,
-            car: false,
-            sky_dome: false,
-            backdrop_bounds: None,
             cull_bounds: Some(b(group.cull)),
             sun_cascades: group.sun_cascades,
             instances: Some(group.instances.clone()),
-            shade,
-            close,
-            far,
+            ..GpuMesh::new(group.layer, self.at[group.model].0, draws)
         }
     }
 
     /// Puts the model packs after the stage's `buffers`, moving the slots of the instanced `meshes` to them; when the
-    /// `storage`'s records are baked, every placement expanded into packs after them (an exact model's, a probe of each
+    /// `storage`'s records are baked, every placement expanded into packs after them (an exact model's, two probes of each
     /// other's), for [`Ambient::apply`].
     pub(super) fn finish(
         self,
@@ -453,7 +439,7 @@ impl Models {
             let expanded: Vec<Vertex> = if storage.exact[model] {
                 vertices.iter().map(|v| placed_vertex(v, instance, ground, crown)).collect()
             } else {
-                vec![probe(vertices, instance)]
+                probes(vertices, instance).to_vec()
             };
             packing.add(device, &expanded, &[], false);
         }
@@ -482,11 +468,25 @@ impl Ambient {
             let Some(vertices) = read_vertices(device, queue, &pack.vertices, u64::from(pack.vertex_count)) else {
                 return;
             };
-            let words: Vec<[u32; 4]> = vertices.iter().map(record).collect();
+            let words = records(&vertices);
             queue.write_buffer(&self.records, at, bytemuck::cast_slice(&words));
             at += (words.len() * size_of::<[u32; 4]>()) as u64;
         }
     }
+}
+
+/// The baked `vertices`' records: one each, and one for each pair of [`probes`], the middle's with the mean occlusion.
+fn records(vertices: &[Vertex]) -> Vec<[u32; 4]> {
+    let mut out: Vec<[u32; 4]> = Vec::with_capacity(vertices.len());
+    for v in vertices {
+        match out.last_mut() {
+            Some(middle) if v.wet == OVER => {
+                middle[0] = ((f32::from_bits(middle[0]) + v.occlusion) / 2.0).to_bits();
+            }
+            _ => out.push(record(v)),
+        }
+    }
+    out
 }
 
 /// A baked vertex's ambient record (`placed_ambient` in `shader.wgsl`).
@@ -497,23 +497,13 @@ fn record(v: &Vertex) -> [u32; 4] {
 /// The first `count` vertices of `buffer`, read back; `None` when the read fails.
 fn read_vertices(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer, count: u64) -> Option<Vec<Vertex>> {
     let size = count.max(1) * size_of::<Vertex>() as u64;
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("instanced ambient"),
-        size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    let readback = gpu_util::readback_buffer(device, "instanced ambient", size);
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.copy_buffer_to_buffer(buffer, 0, &readback, 0, size);
     queue.submit([encoder.finish()]);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    device.poll(wgpu::PollType::wait_indefinitely()).ok().and_then(|_| receiver.recv().ok()?.ok())?;
-    let vertices = bytemuck::pod_collect_to_vec(&readback.slice(..).get_mapped_range().ok()?);
-    readback.unmap();
-    Some(vertices)
+    gpu_util::read_buffer(device, &readback, bytemuck::pod_collect_to_vec)
+        .inspect_err(|e| eprintln!("the instanced models' ambient: {e}"))
+        .ok()
 }
 
 /// `d` packed as `sky_occlusion.wgsl`'s `packed_direction` (octahedral about y, two snorms; never 0), which
@@ -539,6 +529,19 @@ mod tests {
         assert_eq!(exact_sizes(&sizes, 15), [false, true, true]);
         assert_eq!(exact_sizes(&sizes, 24), [true, true, true]);
         assert_eq!(exact_sizes(&sizes, 7), [false, true, false]);
+    }
+
+    #[test]
+    fn a_pair_of_probes_leaves_one_record_between_them() {
+        let model = [[0.0, 0.0, 0.0], [2.0, 8.0, 2.0]].map(|position| Vertex { position, ..Default::default() });
+        let rows = [[1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let [middle, over] = probes(&model, &Instance { rows, ..Instance::zeroed() });
+        assert_eq!((middle.position, over.position), ([11.0, 4.0, 1.0], [11.0, 8.0, 1.0]));
+        let baked = |v: Vertex, occlusion: f32, sky_dir: u32| Vertex { occlusion, sky_dir, ..v };
+        let own = baked(model[1], 0.3, 5);
+        let found = records(&[own, baked(middle, 0.9, 6), baked(over, 0.1, 7), own]);
+        let of = |occlusion: f32, sky: u32| [occlusion.to_bits(), sky, 0, 0];
+        assert_eq!(found, [of(0.3, 5), of(0.5, 6), of(0.3, 5)]);
     }
 
     #[test]

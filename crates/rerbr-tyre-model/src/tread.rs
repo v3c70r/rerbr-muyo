@@ -20,21 +20,31 @@ use serde::Deserialize;
 /// (`notes/tyre-catalogue.md`, "Tyre temperature"). Off, the temperatures are tracked and reported and the factor is 1.
 pub const GRIP_FROM_TEMPERATURE: bool = true;
 
-/// The abrasion coefficient, m³ of tread rubber worn per J of frictional work in the patch: Archard's law as Schallamach
-/// and Grosch have it for rubber, the volume lost proportional to the energy dissipated (Heinz & Grosch, Rubber Chem.
-/// Technol. 80 (2007) 580, eqs. 1-4: abrasion per distance a power law of the energy, taken at exponent 1 here). The
-/// coefficient is the compound's and the surface's; no figure is published for a rally tyre's. Set to match Hankook's
-/// WRC figure, "tire wear is usually around 13 to 14 percent per stage" on Rally Italia Sardegna's abrasive gravel
-/// (Steven Cho, Messe Frankfurt Automotive 2025; Sardinia 2025's stages average 20.0 km, 320.24 km in 16): 13.5 % of the
-/// tread over 20 km, the mean of the four tyres of the Fiesta Rally2 under the physical autopilot (0.5 g plan) over RSF
-/// 345 on the hard gravel type: 1.9e-10 gives 14.5 / 12.5 % per 20 km front / rear (`notes/tyre-catalogue.md` "Tyre
-/// wear"). One value for every surface and type (G: the world carries no abrasivity of the surface, and Pirelli and
-/// Michelin only rate surfaces smooth, medium or abrasive).
-pub const ABRASION: f64 = 1.9e-10;
+/// The share of the abrasion a wet road takes away, at wetness 1: friction lost in a water film wears little (Persson,
+/// arXiv 2503.19494), and about 30 % less tread wear is quoted for wet roads (an excerpt of Tribology International
+/// S0301679X25002476, not read whole; G).
+const WET_WEAR_RELIEF: f64 = 0.3;
 
-/// The air's temperature, K: the contract carries none (a guess, as the brakes' 20 °C: a mild stage day).
+/// The abrasion a tread over its window's top gains per kelvin: about 2 % per °C of rubber temperature is quoted (an
+/// excerpt of the same paper, not read whole; G). Counted from the window's top because the types' coefficients hold
+/// inside it; the paper also quotes studies with the least wear at a middle temperature.
+const HOT_WEAR: f64 = 0.02;
+
+/// The grip a tread worn out has lost of a new one's ([`wear_grip`]), a guess (G): no source gives a rally tyre's grip
+/// against its wear. A tenth, as the square, so one stage's wear (about 14 %) costs 0.2 %, a loop of three 1.8 %.
+const WEAR_GRIP_LOSS: f64 = 0.10;
+
+/// The grip factor of a tread worn by `worn` (0 new to 1): 1 new, falling as the square of the wear (the blocks' edges
+/// round off slowly and the tread goes off at its end). Not a summer road tyre's, whose dry
+/// grip rises as it wears (`notes/tyre-catalogue.md` "Tyre wear").
+pub fn wear_grip(worn: f64) -> f64 {
+    1.0 - WEAR_GRIP_LOSS * worn * worn
+}
+
+/// The air's temperature where a stage gives none ([`Params::on_stage`]), K (a guess, as the brakes' 20 °C: a mild stage
+/// day).
 pub const AMBIENT: f64 = 293.15;
-/// The road's temperature over the air's, K: West & Limebeer's 35 °C track in 25 °C air (VSD 2022, Table 2).
+/// The road's temperature over the air's where a stage gives none, K: West & Limebeer's 35 °C track in 25 °C air (VSD 2022, Table 2).
 pub const ROAD_OVER_AIR: f64 = 10.0;
 
 /// The tread rubber's density, kg/m³: a carbon-black filled NR/SBR tread compound 1052 (Polymers 15 (2023) 4503,
@@ -88,7 +98,7 @@ const TREAD_TAN_DELTA: f64 = 0.25;
 /// `R = exp(-π tan δ)` (a lightly damped body's energy over a half cycle; the rebound test is the tread's other
 /// rolling-resistance indicator): 0.54 at [`TREAD_TAN_DELTA`].
 pub fn deformation_loss() -> f64 {
-    1.0 - (-std::f64::consts::PI * TREAD_TAN_DELTA).exp()
+    1.0 - libm::exp(-std::f64::consts::PI * TREAD_TAN_DELTA)
 }
 
 /// The heat the tread keeps of the patch's slip power `slip` (W): [`deformation_loss`] of the tread blocks' elastic
@@ -125,6 +135,13 @@ pub struct Data {
     pub floor: f64,
     /// The tread's depth, m.
     pub depth: f64,
+    /// The abrasion coefficient, m³ of tread rubber worn per J of frictional work in the patch: Archard's law as
+    /// Schallamach and Grosch have it for rubber (Heinz & Grosch, Rubber Chem. Technol. 80 (2007) 580, eqs. 1-4, at
+    /// exponent 1). The hard types' is set so a person's gravel drives in 4WD rally cars wear Hankook's WRC figure, 13
+    /// to 14 % of the tread a stage; the soft ones' is 1.5 times that, a guess (`data/tyres/SOURCES.md` "Tyre wear").
+    /// The surface's abrasivity is not in it: the world carries none. It holds up to the window's top; a hotter tread
+    /// wears faster ([`HOT_WEAR`]).
+    pub abrasion: f64,
 }
 
 /// The compound's grip at the tread temperature `temp_c` (°C): 1 in the window, falling linearly outside it to the floor.
@@ -144,6 +161,12 @@ pub fn grip_factor(d: &Data, temp_c: f64) -> f64 {
 #[derive(Clone, Copy, Debug)]
 pub struct Params {
     pub data: Data,
+    /// The temperature the tyre starts at, through, the air's and the road's, K.
+    start: f64,
+    air: f64,
+    road: f64,
+    /// The share of the tread's depth worn off at the start (0 new).
+    worn: f64,
     /// Heat capacities, J/K.
     skin_capacity: f64,
     tread_capacity: f64,
@@ -164,6 +187,10 @@ impl Params {
         let carcass = (BAND_DENSITY * tread_area + SIDEWALL_DENSITY * sidewall_area - rubber).max(0.0);
         Params {
             data,
+            start: data.reference_c + 273.15,
+            air: AMBIENT,
+            road: AMBIENT + ROAD_OVER_AIR,
+            worn: 0.0,
             skin_capacity: rubber * TREAD_SPECIFIC_HEAT * SKIN / data.depth,
             tread_capacity: rubber * TREAD_SPECIFIC_HEAT * (1.0 - SKIN / data.depth),
             carcass_capacity: carcass * CARCASS_SPECIFIC_HEAT,
@@ -176,6 +203,17 @@ impl Params {
 }
 
 impl Params {
+    /// The same tyre on a stage in air of `air_c` on a road of `road_c`, started at `start_c` (°C); a tyre never starts
+    /// colder than the air.
+    pub fn on_stage(self, start_c: f64, air_c: f64, road_c: f64) -> Params {
+        Params { start: start_c.max(air_c) + 273.15, air: air_c + 273.15, road: road_c + 273.15, ..self }
+    }
+
+    /// The same tyre started with `share` of its tread worn off (0 new to 1: the stages since the last service).
+    pub fn worn(self, share: f64) -> Params {
+        Params { worn: share.clamp(0.0, 1.0), ..self }
+    }
+
     /// The patch's area, m², for a contact half length `half_length` (m).
     pub fn patch_area(&self, half_length: f64) -> f64 {
         2.0 * half_length * self.tread_width
@@ -222,6 +260,10 @@ pub struct Input {
     pub rolling_power: f64,
     /// The brake disc's radiation onto the rim, W.
     pub rim_power: f64,
+    /// The share of the surface friction's return to the tyre (the rest is dissipated in or on the ground: the
+    /// shear plane in a loose layer is in the soil, not at the rubber, 0.1.21 gravel-heat review); 1 on a hard
+    /// surface.
+    pub surface_share: f64,
     /// The patch (m², 0 off the ground) and the road's wetness (0-1).
     pub contact_area: f64,
     pub wetness: f64,
@@ -244,13 +286,17 @@ pub struct Report {
 }
 
 impl Tread {
-    /// A tyre at a stage start: preheated through to the temperature its type's levels stand for (`d.reference_c`,
-    /// grip factor 1). Pirelli's rally tables run tyres "preheated or used cold" (`pirelli-ra-asphalt-pdf`,
-    /// `pirelli-rally-2016-ivalto`), Michelin's heaters to 80 °C at most, 45 minutes to stabilise
-    /// (`michelin-pressure-2024`); every reference is under 80. A setup choice; the liaison's cooling is not modelled.
-    pub fn start(d: &Data) -> Tread {
-        let t = d.reference_c + 273.15;
-        Tread { temps: Temperatures { surface: t, bulk: t }, carcass: t, budget: Budget::default(), worn: 0.0 }
+    /// A tyre at a stage start, at one temperature through: the stage's ([`Params::on_stage`]), or with none given the
+    /// one its type's levels stand for (`data.reference_c`, grip factor 1); new, or as worn as the stage starts it
+    /// ([`Params::worn`]). The liaison's cooling is not modelled.
+    pub fn start(p: &Params) -> Tread {
+        let t = p.start;
+        Tread {
+            temps: Temperatures { surface: t, bulk: t },
+            carcass: t,
+            budget: Budget::default(),
+            worn: p.worn * p.data.depth,
+        }
     }
 
     /// The share of the tread's depth worn off, 0 new to 1.
@@ -285,14 +331,14 @@ impl Tread {
         let into_tread = conduction / (p.data.depth / 2.0) * (s - b);
         let to_carcass = TREAD_CARCASS_CONDUCTION * p.tread_area * (b - c);
         let h = convection(x.speed, p.diameter, p.tread_width) * wet;
-        let to_air = h * (p.tread_area - x.contact_area) * (s - AMBIENT);
-        let to_road = ROAD_CONDUCTION * wet * ROAD_SHARE * x.contact_area * (s - (AMBIENT + ROAD_OVER_AIR));
-        let sidewalls = h * p.sidewall_area * (c - AMBIENT);
+        let to_air = h * (p.tread_area - x.contact_area) * (s - p.air);
+        let to_road = ROAD_CONDUCTION * wet * ROAD_SHARE * x.contact_area * (s - p.road);
+        let sidewalls = h * p.sidewall_area * (c - p.air);
         let tread_share = p.tread_capacity / (p.tread_capacity + p.carcass_capacity);
         let rim = RIM_SHARE * x.rim_power;
         let slip = x.slip_long + x.slip_lat;
         let kept = deformation_heat(x.deformation, slip);
-        let friction = TYRE_SHARE * (slip - kept);
+        let friction = TYRE_SHARE * x.surface_share * (slip - kept);
         let surface = s + (friction - into_tread - to_air - to_road) * x.dt / p.skin_capacity;
         let bulk = b + (kept + x.rolling_power * tread_share + into_tread - to_carcass) * x.dt / p.tread_capacity;
         let carcass =
@@ -309,9 +355,11 @@ impl Tread {
             road: self.budget.road + to_road * x.dt,
             sidewalls: self.budget.sidewalls + sidewalls * x.dt,
         };
-        // Abrasion: the volume worn is `ABRASION` times the frictional work of the patch (all the slip power, the
-        // brush's whole dissipation), spread over the tread band.
-        let worn = (self.worn + ABRASION * slip * x.dt / p.tread_area).min(p.data.depth);
+        // Abrasion: the volume worn is the compound's coefficient times the frictional work of the patch (all the slip
+        // power, the brush's whole dissipation), less in the wet, more on a tread over its window, spread over the band.
+        let over = (self.grip_temperature() - p.data.window_c[1]).max(0.0);
+        let abrasion = p.data.abrasion * (1.0 - WET_WEAR_RELIEF * x.wetness.clamp(0.0, 1.0)) * (1.0 + HOT_WEAR * over);
+        let worn = (self.worn + abrasion * slip * x.dt / p.tread_area).min(p.data.depth);
         Tread { temps: Temperatures { surface, bulk }, carcass, budget: b, worn }
     }
 }
@@ -327,6 +375,7 @@ mod tests {
         hot_slope: 0.003,
         floor: 0.6,
         depth: 0.008,
+        abrasion: 0.6e-10,
     };
 
     fn params() -> Params {
@@ -341,6 +390,7 @@ mod tests {
             deformation: 0.0,
             rolling_power: 0.0,
             rim_power: 0.0,
+            surface_share: 1.0,
             contact_area: 0.028,
             wetness: 0.0,
             speed,
@@ -356,7 +406,7 @@ mod tests {
 
     /// A tyre 10 K over the air, through (the heat flows' tests are of a cold tyre).
     fn cold() -> Tread {
-        Tread::start(&Data { reference_c: AMBIENT - 273.15 + 10.0, ..MEDIUM })
+        Tread::start(&params().on_stage(30.0, 20.0, 30.0))
     }
 
     #[test]
@@ -385,8 +435,10 @@ mod tests {
             worn: 0.0,
         };
         let x = Input { contact_area: 0.0, ..input(0.0, 20.0) };
-        let t = run(hot, &p, &x, 7200.0);
-        assert!((t.temps.surface - AMBIENT).abs() < 1.0 && (t.carcass - AMBIENT).abs() < 1.0, "{t:?}");
+        for (p, air) in [(p, AMBIENT), (p.on_stage(35.0, -5.0, 5.0), 268.15)] {
+            let t = run(hot, &p, &x, 7200.0);
+            assert!((t.temps.surface - air).abs() < 1.0 && (t.carcass - air).abs() < 1.0, "{t:?}");
+        }
     }
 
     #[test]
@@ -410,7 +462,9 @@ mod tests {
             + h * p.sidewall_area * (t.carcass - AMBIENT);
         let slip = x.slip_long + x.slip_lat;
         let kept = deformation_heat(x.deformation, slip);
-        let net = (kept + TYRE_SHARE * (slip - kept) + x.rolling_power + RIM_SHARE * x.rim_power - out) * x.dt;
+        let net = (kept + TYRE_SHARE * x.surface_share * (slip - kept) + x.rolling_power + RIM_SHARE * x.rim_power
+            - out)
+            * x.dt;
         assert!((stored - net).abs() < 1e-9 * net.abs().max(1.0), "{stored} {net}");
     }
 
@@ -462,6 +516,48 @@ mod tests {
     }
 
     #[test]
+    fn a_wet_road_cools_the_preheated_scorecard_tyre_by_the_measured_margin_at_equilibrium() {
+        // The lab rig's reading (`physical_scorecard::thermal`): the catalogue tarmac size (0.645 m across, 0.235 m
+        // wide, half-length 60 mm), from the preheated start (75 °C), 80 km/h free rolling. At 600 s the wet tyre is
+        // still cooling faster than the dry and the difference reads 8.3 K; Ejsmont's 6-7 K is the equilibrium
+        // difference, reached by 1800 s (0.1.21 review).
+        let p = Params::new(MEDIUM, 0.3226, 0.2286, 0.235);
+        let contact = p.patch_area(0.06);
+        let dry = Input { rolling_power: 0.012 * 4000.0 * 22.2, contact_area: contact, ..input(0.0, 22.2) };
+        let wet = Input { wetness: 1.0, ..dry };
+        let start = Tread::start(&p);
+        let (d, w) = (run(start, &p, &dry, 1800.0), run(start, &p, &wet, 1800.0));
+        let cooler = d.temps.bulk - w.temps.bulk;
+        assert!((5.0..8.0).contains(&cooler), "{cooler} {d:?} {w:?}");
+    }
+
+    #[test]
+    fn the_soil_takes_the_surface_friction_where_the_patch_slides_in_it() {
+        // On a loose surface the failure plane is in the soil: the surface friction's return to the tyre falls to
+        // the rubber share (0 on a full loose layer), while the blocks' kept deformation heat stays (the force
+        // still passes through the blocks). Energy still balances, with the soil's share simply not entering.
+        let p = params();
+        let base = Input { deformation: 4000.0, ..input(9000.0, 20.0) };
+        let soil = Input { surface_share: 0.0, ..base };
+        let t = Tread {
+            temps: Temperatures { surface: 340.0, bulk: 330.0 },
+            carcass: 320.0,
+            budget: Budget::default(),
+            worn: 0.0,
+        };
+        let n = t.step(&p, &soil);
+        assert_eq!(n.budget.friction, 0.0);
+        assert!(n.budget.deformation > 0.0);
+        let kept = deformation_heat(base.deformation, 9000.0);
+        assert!((n.budget.deformation - kept * base.dt).abs() < 1e-9);
+        // Half the return: half the surface heat of the whole-return step, the bulk's kept heat unchanged.
+        let half = t.step(&p, &Input { surface_share: 0.5, ..base });
+        let whole = t.step(&p, &base);
+        assert!((half.budget.friction * 2.0 - whole.budget.friction).abs() < 1e-9);
+        assert_eq!(half.budget.deformation, whole.budget.deformation);
+    }
+
+    #[test]
     fn wear_is_the_abrasion_times_the_frictional_work_and_nil_when_rolling_freely() {
         let p = params();
         let free = run(cold(), &p, &input(0.0, 20.0), 10.0);
@@ -470,13 +566,30 @@ mod tests {
         let slide = run(cold(), &p, &input(5_000.0, 20.0), 10.0);
         let twice = run(cold(), &p, &input(10_000.0, 20.0), 10.0);
         let work = 5_000.0 * 10.0;
-        assert!((slide.worn - ABRASION * work / p.tread_area).abs() < 1e-6 * slide.worn, "{}", slide.worn);
+        assert!((slide.worn - MEDIUM.abrasion * work / p.tread_area).abs() < 1e-6 * slide.worn, "{}", slide.worn);
         assert!((twice.worn / slide.worn - 2.0).abs() < 1e-6, "{} {}", twice.worn, slide.worn);
         assert!(slide.worn > 0.0 && slide.report(&p).worn == slide.worn / MEDIUM.depth);
         // The slip power of either axis counts, and the tread cannot wear past its depth.
         let along = Input { slip_long: 5_000.0, slip_lat: 0.0, ..input(0.0, 20.0) };
         assert!((run(cold(), &p, &along, 10.0).worn / slide.worn - 1.0).abs() < 1e-6);
+        // Less in the wet; and a tyre started worn wears on from there.
+        let wet = run(cold(), &p, &Input { wetness: 1.0, ..along }, 10.0);
+        assert!((wet.worn / slide.worn - 0.7).abs() < 1e-6, "{} {}", wet.worn, slide.worn);
+        let kept = run(Tread::start(&p.worn(0.25)), &p, &along, 10.0);
+        assert!((kept.worn - slide.worn - 0.25 * MEDIUM.depth).abs() < 1e-9, "{} {}", kept.worn, slide.worn);
         let gone = Tread { worn: MEDIUM.depth, ..cold() }.step(&p, &input(1e9, 20.0));
         assert_eq!(gone.report(&p).worn, 1.0);
+    }
+
+    #[test]
+    fn a_tread_over_its_window_wears_faster_and_one_inside_it_as_a_cold_one() {
+        let p = params();
+        let worn = |c: f64| {
+            let k = c + 273.15;
+            let t = Tread { temps: Temperatures { surface: k, bulk: k }, ..cold() };
+            t.step(&p, &input(5_000.0, 20.0)).worn
+        };
+        assert_eq!(worn(20.0), worn(90.0));
+        assert!((worn(100.0) / worn(90.0) - 1.2).abs() < 1e-9, "{}", worn(100.0) / worn(90.0));
     }
 }

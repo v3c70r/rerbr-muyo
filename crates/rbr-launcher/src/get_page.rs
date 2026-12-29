@@ -16,8 +16,6 @@ const RSF_URL: &str = "https://www.rallysimfans.hu/rbr/download.php?download=rsf
 const BTB_URL: &str = "http://btbfin.blogspot.com/";
 /// Assetto Corsa Rally Central's list of rally tracks, each with its author's download.
 const AC_RALLY_URL: &str = "https://acrallycentral.com/tracks_all_rally/";
-/// Assetto Corsa Rally Central's cars page, each car with its author's download.
-const AC_CARS_URL: &str = "https://acrallycentral.com/cars/";
 /// assettocorsa.club's track mods.
 const AC_CLUB_URL: &str = "https://assettocorsa.club/mods/tracks/";
 /// RBR Czech's stage downloads, in English.
@@ -41,13 +39,13 @@ const STAGE_SITES: [Site; 7] = [
         title: "Richard Burns Rally disc",
         host: "archive.org",
         what: "The retail stages, cars and rally school, from the game's DVD image. Download the .iso, then drop it \
-               on Import or choose it with Import disc image… under Sources in Settings > General.",
+               on Import or choose it with Import disc image… in Settings > General.",
         url: DISC_URL,
     },
     Site {
         title: "RallySimFans",
         host: "rallysimfans.hu",
-        what: "The full set of stages. Install it, then add its folder with Add folder… under Sources in Settings > General.",
+        what: "The full set of stages. Install it, then add its folder with Add folder… in Settings > General.",
         url: RSF_URL,
     },
     Site {
@@ -84,14 +82,6 @@ const STAGE_SITES: [Site; 7] = [
         url: KOFI_CORTO_URL,
     },
 ];
-
-const CAR_SITES: [Site; 1] = [Site {
-    title: "AC Rally Central",
-    host: "acrallycentral.com",
-    what: "Assetto Corsa rally cars. The downloads are their authors' own: download one, then add it on Import. It is \
-           converted on your machine to an added car.",
-    url: AC_CARS_URL,
-}];
 
 const CODRIVER_SITES: [Site; 2] = [
     Site {
@@ -166,12 +156,20 @@ fn sites_ui(ui: &mut egui::Ui, sites: &[Site]) {
     });
 }
 
+/// The heading of what is not ours, under our own packs, and what to do with it.
+fn community(ui: &mut egui::Ui, about: &str) {
+    ui.add_space(8.0);
+    kit::group_label(ui, "From the community", None);
+    kit::hint(ui, about);
+    ui.add_space(8.0);
+}
+
 impl Form {
     /// Opens the Get more modal over its page (Cars, Stages or Co-drivers).
     pub fn open_get_more(&mut self, what: GetMore) {
         // Over the first start's last step, it stays.
         self.page = match what {
-            _ if self.page == Page::Welcome => Page::Welcome,
+            _ if self.page.first_start() => self.page,
             GetMore::Cars | GetMore::Skins => Page::Cars,
             GetMore::Stages => Page::Stages,
             GetMore::Codrivers => Page::Codrivers,
@@ -189,18 +187,26 @@ impl Form {
         let result = match what {
             GetMore::Cars => {
                 self.open_car_list();
-                let subtitle = self.cars_subtitle();
+                let about = self.cars_subtitle();
                 let foot = self.cars_footer();
                 let mut action = None;
                 let result = kit::modal(
                     ctx,
                     "get more",
                     what.title(),
-                    Some(&subtitle),
+                    None,
                     |ui| {
-                        sites_ui(ui, &CAR_SITES);
-                        ui.add_space(12.0);
-                        self.cars_body(ui, &mut import)
+                        kit::group_label(ui, "From ReRBR", None);
+                        self.gallery_ui(ui, crate::official::Kind::Car);
+                        community(ui, &about);
+                        self.cars_body(ui);
+                        ui.add_space(8.0);
+                        kit::hint(
+                            ui,
+                            "ReRBR downloads each car's physics, model and sounds into your cars folder; the game \
+                             folder isn't changed. Have the files already?",
+                        );
+                        import = kit::link(ui, "Import them").clicked();
                     },
                     |ui| action = crate::gvrc::cars_footer_ui(&foot, ui),
                 );
@@ -211,21 +217,24 @@ impl Form {
             }
             GetMore::Skins | GetMore::Stages | GetMore::Codrivers => {
                 let (subtitle, sites): (_, &[Site]) = match what {
-                    GetMore::Skins => (SKINS_WHAT, &SKIN_SITES),
-                    GetMore::Stages => (STAGES_WHAT, &STAGE_SITES),
-                    _ => (CODRIVERS_WHAT, &CODRIVER_SITES),
+                    GetMore::Skins => (Some(SKINS_WHAT), &SKIN_SITES),
+                    GetMore::Stages => (None, &STAGE_SITES),
+                    _ => (Some(CODRIVERS_WHAT), &CODRIVER_SITES),
                 };
                 kit::modal(
                     ctx,
                     "get more",
                     what.title(),
-                    Some(subtitle),
+                    subtitle,
                     |ui| {
                         if what == GetMore::Codrivers {
                             self.codriver_catalog_ui(ui);
                             ui.add_space(12.0);
                         }
                         if what == GetMore::Stages {
+                            kit::group_label(ui, "From ReRBR", None);
+                            self.gallery_ui(ui, crate::official::Kind::Stage);
+                            community(ui, STAGES_WHAT);
                             dirt = self.dirt_card_ui(ui);
                             ui.add_space(12.0);
                         }
@@ -248,6 +257,7 @@ impl Form {
         let dirt = dirt && self.open_dirt();
         if close || import || dirt || result.closed() {
             self.get_more = None;
+            self.gallery_closed(what);
             self.codriver_focus.clear();
             if what == GetMore::Cars {
                 self.close_car_list();

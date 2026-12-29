@@ -2,8 +2,8 @@
 //! through the car and back, and its spec's init trees against its own parsed files.
 
 use rbr_car_spec::car::Car;
-use rbr_formats::lsp::{parse as lsp_parse, Node};
-use rbr_ngp_car::scan::{atof, is_number};
+use rbr_formats::lsp::{atof, parse as lsp_parse, Node};
+use rbr_ngp_car::scan::is_number;
 use rbr_ngp_car::{export, import, init_nodes, read_dir, PackFile, SURFACES};
 
 /// Every pack under `RBR_CAR_PACKS`: `(folder name, files)` per pack folder and per zip, sorted by name.
@@ -150,7 +150,7 @@ fn every_pack_round_trips() {
     );
 }
 
-/// Spec v5: the strut-rate factors (`k_element = k_ngp x MR / c`) are sane on every surface, the hub offset puts the
+/// The strut-rate factors (`k_element = k_ngp x MR / c`) are sane on every surface, the hub offset puts the
 /// wheel centre where NGP's hub position is (`at_init.hub + hub_offset x spin_axis`, the axle pointing out on both
 /// sides), and the knuckle points the import derives close the linkage (the tie rod's length, the strut length from
 /// the ball joint along the slide axis being the rest length).
@@ -198,73 +198,73 @@ fn strut_rate_factors_hub_offsets_and_knuckle_points() {
     eprintln!("strut-rate factors {lo:.4}..{hi:.4}, largest left/right difference {asym:.2e}, strut length at rest within {worst_len:.2e} m");
 }
 
-/// A version 4 file of an import (the strut rates NGP's figures) upgrades to exactly the version 5 import.
+/// Every surface's rest pose is its own files': the tie rod and the strut's length at rest close on the core's figures
+/// for that surface, not on tarmac's.
 #[test]
-fn a_version_4_import_upgrades_to_the_version_5_import() {
+fn every_surface_s_rest_pose_closes_on_its_own_links_and_stops() {
     let Some(packs) = pack_folders() else {
         eprintln!("RBR_CAR_PACKS unset: skipped");
         return;
     };
-    for (name, pack) in packs.iter().filter(|p| !p.0.ends_with(".zip")).take(6) {
+    for (name, pack) in &packs {
         let car = import(name, pack).unwrap().car;
-        let mut old = rbr_ngp_car::ngp_meaning(&car).unwrap();
-        old.version = 4;
-        let text = old.to_json();
-        assert!(Car::from_json(&text).is_err(), "{name}: a version 4 NGP car must not read as version 5");
-        let up = rbr_ngp_car::upgrade(&text).unwrap();
-        // The same car: the same pack files (the import reads some setup figures in f64 that the files carry
-        // as f32, so the cars themselves can differ in the last digits, as any re-import's do).
-        let files =
-            |c: &Car| rbr_ngp_car::export(c).unwrap().into_iter().map(|f| (f.name, f.bytes)).collect::<Vec<_>>();
-        assert!(files(&up) == files(&car), "{name}: the upgrade's pack differs from the import's");
-        assert_eq!(up.version, 5, "{name}");
+        for surface in SURFACES {
+            let car = car.resolve(car.variant_for(surface), car.default_setup_for(surface)).unwrap();
+            for (w, (s, c)) in car.suspension.iter().zip(&car.corners).enumerate() {
+                let p = s.at_init.as_ref().unwrap();
+                let (b, z, r) = (p.lower_ball_joint.unwrap(), p.strut_slide_axis.unwrap(), p.tie_rod_outer.unwrap());
+                let rack = s.rack_end.unwrap();
+                let rod = (0..3).map(|i| (r[i] - rack[i]).powi(2)).sum::<f64>().sqrt();
+                assert!((rod - s.tie_rod_length.unwrap()).abs() < 1e-4, "{name} {surface} {w}: tie rod {rod}");
+                let top = s.top_mounts[s.top_mount_choice.unwrap_or(0.0) as usize];
+                let along: f64 = (0..3).map(|i| (top[i] - b[i]) * z[i]).sum();
+                let rest = s.platform_height.unwrap()
+                    + 0.67 * c.droop_stop_length.unwrap()
+                    + 0.33 * c.bump_stop_length.unwrap();
+                assert!((along - rest).abs() < 1e-3, "{name} {surface} {w}: strut {along} against rest {rest}");
+            }
+        }
     }
 }
 
-/// Filled specs written before version 5 (`RBR_CAR_SPECS`: a folder of `*.json`, copies; AC conversions filled
-/// with an NGP namespace): each upgrades, reads back as version 5, and its AC rates become the strut's element
-/// rates (times the ratio squared) while its reference-pack rates take the factor.
+/// The tilt and the tie rod of a wheel in a saved setup move its rest pose as the same change in the pack's own setup
+/// file does, that wheel's alone; a saved setup that already carries the pose gives it once.
 #[test]
-fn filled_specs_before_version_5_upgrade() {
-    let Some(dir) = std::env::var_os("RBR_CAR_SPECS") else {
-        eprintln!("RBR_CAR_SPECS unset: skipped");
+fn an_edited_link_moves_its_wheel_s_rest_pose_as_the_pack_s_file_does() {
+    use rbr_ngp_car::player::{with_spec_setup, PLAYER};
+    let Some(packs) = pack_folders() else {
+        eprintln!("RBR_CAR_PACKS unset: skipped");
         return;
     };
-    let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).collect();
-    paths.retain(|p| p.extension().is_some_and(|e| e == "json"));
-    paths.sort();
-    assert!(!paths.is_empty(), "no specs");
-    for path in paths {
-        let text = std::fs::read_to_string(&path).unwrap();
-        let (old, ngp_rates) = Car::from_json_keeping_strut_rates(&text).unwrap();
-        let up = rbr_ngp_car::read_car(&path).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(up.version, 5);
-        assert_eq!(Car::from_json(&up.to_json()).unwrap(), up, "{}: reads back", path.display());
-        if !ngp_rates {
-            continue;
+    let surface = "gravel";
+    for (name, pack) in packs.iter().step_by(packs.len().div_ceil(8)) {
+        let car = import(name, pack).unwrap().car;
+        let resolved = |car: &Car, setup: &str| car.resolve(car.variant_for(surface), Some(setup)).unwrap();
+        let own = resolved(&car, "default-gravel");
+        let mut edited = pack.clone();
+        let file = edited.iter_mut().find(|f| f.name.eq_ignore_ascii_case("setups/d_gravel.lsp")).unwrap();
+        let mut lsp = rbr_ngp_car::lsp_patch::Lsp::new(String::from_utf8_lossy(&file.bytes).into_owned());
+        for (key, by) in [("WheelAxisInclination", 0.01), ("SteeringRodLength", 0.001)] {
+            let value = atof(&lsp.get(&["WheelLF"], key).unwrap()) + by;
+            lsp.set(&["WheelLF"], key, &value.to_string()).unwrap();
         }
-        let pack = rbr_ngp_car::export(&up).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let f = rbr_ngp_car::strut_rates::factors(&pack)["tarmac"];
-        let r = rbr_ngp_car::strut_rates::motion_ratios(&pack)["tarmac"];
-        for w in 0..4 {
-            let (o, u) = (old.corners[w].spring_rate.unwrap(), up.corners[w].spring_rate.unwrap());
-            let ac = old.provenance.get(&format!("corners.{}.spring_rate", ["LF", "RF", "LR", "RR"][w]))
-                == Some(&rbr_car_spec::car::Source::Ac);
-            let want = if ac { o * r[w] * r[w] } else { o * f[w] };
-            assert!((u / want - 1.0).abs() < 1e-9, "{} {w}: spring {u} against {want}", path.display());
-            eprintln!(
-                "{} {w}: spring {o:.0} ({}) -> core {u:.0}, NGP figure {o:.0} -> {:.0} (x {:.4})",
-                path.file_name().unwrap().to_string_lossy(),
-                if ac { "AC wheel" } else { "NGP" },
-                u / f[w],
-                u / f[w] / o
-            );
-        }
-        // The pack's own files are the namespace's with the new figures: the export reads back the same car.
-        let back = rbr_ngp_car::import(&up.name, &pack).unwrap().car;
-        for w in 0..4 {
-            let (a, b) = (up.corners[w].spring_rate.unwrap(), back.corners[w].spring_rate.unwrap());
-            assert!((a / b - 1.0).abs() < 1e-6, "{} {w}: spring {a} re-imports as {b}", path.display());
+        file.bytes = lsp.text.into_bytes();
+        let want = resolved(&import(name, &edited).unwrap().car, "default-gravel");
+        let pose = |car: &Car, w: usize| car.suspension[w].at_init.clone().unwrap();
+        let edit = |field: &str, v: f64| (format!("suspension.LF.{field}"), serde_json::json!(v));
+        let links = [
+            edit("axle_inclination", want.suspension[0].axle_inclination.unwrap()),
+            edit("tie_rod_length", want.suspension[0].tie_rod_length.unwrap()),
+        ];
+        let posed = [edit("at_init.camber", pose(&want, 0).camber), edit("at_init.toe", pose(&want, 0).toe)];
+        for edits in [links.to_vec(), [links.to_vec(), posed.to_vec()].concat()] {
+            let setup = car.setup_over_default(surface, edits.into_iter().collect());
+            let got = resolved(&with_spec_setup(&car, surface, &setup).unwrap(), PLAYER);
+            let (a, b, was) = (pose(&got, 0), pose(&want, 0), pose(&own, 0));
+            assert!((a.camber - b.camber).abs() < 1e-6 && (a.toe - b.toe).abs() < 1e-6, "{name}: {a:?} against {b:?}");
+            assert!((a.camber - was.camber).abs() > 0.005, "{name}: the camber stayed at {}", was.camber);
+            assert!((a.toe - was.toe).abs() > 0.002, "{name}: the toe stayed at {}", was.toe);
+            assert!((1..4).all(|w| pose(&got, w) == pose(&own, w)), "{name}: another wheel moved");
         }
     }
 }

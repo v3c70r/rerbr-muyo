@@ -1,5 +1,7 @@
 //! The frames of the entity tree: the link to the parent frame and the depth below the root. The construction is layout.
 
+pub use rbr_world::entities::frame::EntityFrame;
+
 /// A frame's parent (its address, 0 for none) and its depth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame {
@@ -13,15 +15,6 @@ impl Frame {
         let depth = parent_depth.map_or(0, |d| d.wrapping_add(1));
         Frame { parent, depth }
     }
-}
-
-/// A frame of the entity tree (a frame and an old frame share the layout): the base frame's parent and depth, and the owner
-/// entity its hooks forward to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EntityFrame {
-    pub parent: u32,
-    pub depth: u32,
-    pub owner: u32,
 }
 
 /// The owner's hooks, numbered in the order of the frame's forwarding slots (the first is `One`, the last `Six`). What they do
@@ -60,21 +53,6 @@ pub trait Owner {
 pub fn entity_hook(frame: &EntityFrame, hook: Hook, a: u32, b: u32, owner: &mut impl Owner) -> u32 {
     if frame.depth != 0 {
         owner.hook(frame.owner, hook, Form::X, a, b);
-    }
-    a
-}
-
-/// Three entity slots that return their first argument.
-pub fn entity_result(_this: u32, a: u32, _b: u32) -> u32 {
-    a
-}
-
-/// An old frame's hook: with depth 0 nothing; else the owner's gate picks the hook's form (`X` for gate 0, `Y` otherwise).
-/// Returns `a`.
-pub fn old_hook(frame: &EntityFrame, hook: Hook, a: u32, b: u32, owner: &mut impl Owner) -> u32 {
-    if frame.depth != 0 {
-        let form = if owner.gate(frame.owner) == 0 { Form::X } else { Form::Y };
-        owner.hook(frame.owner, hook, form, a, b);
     }
     a
 }

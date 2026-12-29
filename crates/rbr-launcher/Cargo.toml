@@ -1,6 +1,6 @@
 [package]
 name = "rbr-launcher"
-version = "0.1.0-alpha.11"
+version = "0.1.0-alpha.13"
 edition = "2021"
 description = "Launcher window: pick a car, stage, weather and resolution, then start the viewer in live mode on rbr-standalone"
 license = "GPL-3.0-or-later"
@@ -10,7 +10,6 @@ name = "rerbr"
 path = "src/main.rs"
 
 [dependencies]
-rbr-ac-cars = { path = "../rbr-ac-cars" }
 rbr-ac-tracks = { path = "../rbr-ac-tracks" }
 rbr-btb = { path = "../rbr-btb" }
 rbr-btb-writer = { path = "../rbr-btb-writer" }
@@ -21,6 +20,7 @@ rbr-ngp-car = { path = "../rbr-ngp-car" }
 rerbr-car-physics = { path = "../rerbr-car-physics" }
 rbr-season = { path = "../rbr-season" }
 rbr-gameplay = { path = "../rbr-gameplay" }
+rbr-image = { path = "../rbr-image" }
 rbr-input = { path = "../rbr-input" }
 rbr-render = { path = "../rbr-render" }
 rbr-school = { path = "../rbr-school" }
@@ -39,15 +39,20 @@ sha2 = "0.10"
 sevenz-rust2 = { version = "0.24", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 lzma-rust2 = { version = "0.23", default-features = false, features = ["std"] }
-# The update check's release list.
+# The packs' manifests.
+serde = { version = "1", features = ["derive"] }
+# The pack list's signature; `ureq`'s TLS has it already.
+ring = "0.17"
+# The update check's release list too.
 serde_json = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-# A stage's texture archives are copied entry by entry under new names, without recompressing.
-zip = { version = "9.0.1", default-features = false }
+# A stage's texture archives are copied entry by entry under new names, without recompressing; `--pack` deflates.
+zip = { version = "9.0.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # RAR archives, read only: no writing, repair, encryption or threads.
 rars = { version = "0.13", default-features = false }
 
 [dev-dependencies]
+rbr-car-spec = { path = "../rbr-car-spec", features = ["fixture"] }
 rbr-formats = { path = "../rbr-formats", features = ["fixture"] }
 rars = { version = "0.13", default-features = false, features = ["write"] }
 rbr-ac-tracks = { path = "../rbr-ac-tracks", features = ["fixture"] }
@@ -55,13 +60,15 @@ sevenz-rust2 = { version = "0.24", default-features = false, features = ["compre
 lzma-rust2 = { version = "0.23", default-features = false, features = ["std", "encoder"] }
 
 [build-dependencies]
-# The built-in co-driver pack, zipped from rbr-sound's sources (stored, the OGGs are already compressed), and the
-# built-in cars (deflated, with their versions hashed).
-zip = { version = "9.0.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-sha2 = "0.10"
+# The built-in co-driver pack, zipped from rbr-sound's sources (stored, the OGGs are already compressed).
+zip = { version = "9.0.1", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+# The thread's CPU time, for the timing tests.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["time"] }

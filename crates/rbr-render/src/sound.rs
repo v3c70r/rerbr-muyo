@@ -1,77 +1,65 @@
 //! The live drive's sound (`rbr_sound::Player`): the car's `Cars.ini` index from its folder name, the player the
-//! viewer feeds each step's SND1 record (`rbr_recording::sound`), and the camera and car it hears them from.
+//! viewer feeds each answer (`rbr_recording::sound`), and the camera and car it hears them from.
 
 use glam::Vec3;
 use rbr_formats::cars;
 use rbr_formats::data::Data;
 use rbr_recording::pose::CarPose;
-pub use rbr_sound::context::{Controls, Damage, Group, Role};
+pub use rbr_sound::context::{Group, Role};
 pub use rbr_sound::custom_codriver::Choice;
 use rbr_sound::custom_codriver::CustomCoDriver;
-pub use rbr_sound::data::Wave;
-pub use rbr_sound::mixer::Volumes;
-pub use rbr_sound::{Context, Events, Player, Scene, Sky};
+use rbr_sound::places::Points;
+pub use rbr_sound::{Context, Events, Player, Scene, Sky, Volumes};
 
 use crate::camera::Lens;
 use crate::characters::scripted::Event;
 use crate::glass::{self, model::Kind as Lying};
-use crate::hud::model::{CarStatus, BODYWORK};
 use crate::hud::school::{self, State as SchoolState};
 use crate::particles::wheel_spray::{self, ground::Kind};
 use crate::particles::Particles;
 use crate::playback::Sample;
 use crate::roadside::Roadside;
 
-/// The `Cars/Cars.ini` index of the car in folder `name` (`COROLLA`), or `None`.
-pub fn car_index(data: &Data, name: &str) -> Option<u32> {
+/// The `Cars/Cars.ini` entry of the car in folder `name` (`COROLLA`), or `None`.
+fn car_entry(data: &Data, name: &str) -> Option<cars::CarEntry> {
     let text = data.read("Cars\\Cars.ini")?;
     let entries = data.car_slots(cars::parse(&String::from_utf8_lossy(&text)).ok()?);
     let folder = format!("cars\\{}\\", name.to_ascii_lowercase());
-    entries
-        .iter()
-        .find(|e| e.ini_file.to_ascii_lowercase().replace('/', "\\").contains(&folder))
-        .map(|e| e.index as u32)
+    entries.into_iter().find(|e| e.ini_file.to_ascii_lowercase().replace('/', "\\").contains(&folder))
 }
 
-/// The car's sound at `volume` under `sky`, with the co-driver's pace notes or not and the player's group
-/// volumes (`rbr_sound::mixer::Volumes`), on the audio device or, with `offline`'s sample rate, rendered by the caller;
+/// The `Cars/Cars.ini` index of the car in folder `name`, or `None`.
+pub fn car_index(data: &Data, name: &str) -> Option<u32> {
+    car_entry(data, name).map(|e| e.index as u32)
+}
+
+/// The car's sound under `sky`, with the co-driver's pace notes or not, at the player's `volumes`, on the audio device or, with `offline`'s sample rate, rendered by the caller;
 /// or `None` (with the reason on stderr) when the data or the audio device is missing.
 pub fn start(
     data: &Data,
     car: &str,
-    volume: f32,
+    flags: &rbr_formats::car_pack::Flags,
     sky: Sky,
     codriver: bool,
     volumes: Volumes,
     offline: Option<u32>,
 ) -> Option<Player> {
-    let index = car_index(data, car).unwrap_or_else(|| {
-        eprintln!("viewer: sound: {car} is not in Cars.ini; car 0's sound");
-        0
+    let entry = car_entry(data, car);
+    let index = entry.as_ref().map_or(0, |e| e.index as u32);
+    let points = entry.and_then(|e| data.read(&e.ini_file)).map(|ini| Points::read(&String::from_utf8_lossy(&ini)));
+    let player = rbr_sound::default_bank::for_car(flags, index).and_then(|engine| match offline {
+        Some(rate) => Player::offline(engine, rate, sky, codriver, volumes),
+        None => Player::start(engine, sky, codriver, volumes),
     });
-    let player = match offline {
-        Some(rate) => Player::offline(data, index, rate, volume, sky, codriver, volumes),
-        None => Player::start(data, index, volume, sky, codriver, volumes),
-    };
     match player {
-        Ok(player) => Some(player),
+        Ok(mut player) => {
+            player.set_points(points.unwrap_or_default());
+            Some(player)
+        }
         Err(e) => {
             eprintln!("viewer: no sound: {e}");
             None
         }
-    }
-}
-
-/// Plays the community car's FMOD bank at `path` (`rbr_sound::fmod`) at the player's `volumes` (`AudioFMOD.ini`)
-/// instead of its slot's 1.02 engine, turbo and transmission sounds; without it (the reason on stderr) those stay.
-pub fn use_fmod(player: &mut Player, path: &std::path::Path, volumes: rbr_formats::fmod_ini::Volumes) {
-    match rbr_sound::fmod::FmodCar::load(path) {
-        Ok(mut car) => {
-            eprintln!("viewer: sound: {} ({} recordings)", path.display(), car.waves.len());
-            car.set_volumes(volumes);
-            player.use_fmod(car);
-        }
-        Err(e) => eprintln!("viewer: sound: no FMOD bank: {e}"),
     }
 }
 
@@ -104,8 +92,11 @@ pub fn scene(lens: &Lens, car: &CarPose, inside: bool, replay: bool, roadside: O
     Scene {
         listener: swap(lens.eye),
         right: swap(right),
+        up: swap(lens.up),
         car: car.position,
         velocity: car.velocity,
+        // The physics' car drives along its -y, z up.
+        body: [[-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]].map(|axis| car.rotate(axis)),
         inside,
         replay,
         roadside,
@@ -115,25 +106,24 @@ pub fn scene(lens: &Lens, car: &CarPose, inside: bool, replay: bool, roadside: O
 
 /// The frame's context for the sound (`rbr_sound::Context`, ours), everything it hears besides the steps' records,
 /// read from what the frame shows and never written: the water under the wheels ([`water`]), the
-/// windscreen ([`glass`]), the verge ([`verge`]) and the woods about the car ([`Roadside::woods`]), the drive's
-/// `sample` for the brake and handbrake controls, the HUD's car `status` for the damage, and the stage's `people`.
+/// windscreen ([`glass`]), the verge ([`verge`]) and the woods about the car of the drive's `sample`
+/// ([`Roadside::woods`]), and the stage's `people` with those `cheering` at the car.
 /// Each part is left at its default without its source, which plays as 1.02 does.
 pub fn context(
     particles: Option<&Particles>,
     glass: Option<&glass::Drawn>,
     roadside: Option<&Roadside>,
     sample: Option<&Sample>,
-    status: Option<CarStatus>,
-    people: &std::sync::Arc<[Group]>,
+    (people, cheering): (&std::sync::Arc<[Group]>, Option<Group>),
 ) -> Context {
     Context {
         water: particles.map(water),
         glass: glass.map(self::glass),
         verge: sample.and_then(|s| verge(particles, roadside, &s.car)),
-        controls: sample.map_or_else(Controls::default, |s| Controls { brake: s.control[1], handbrake: s.control[2] }),
-        damage: status.map(|s| Damage { body: f32::from(s.systems[BODYWORK]) / 4.0, tyres: s.tyres }),
         woods: roadside.zip(sample).map_or(0.0, |(r, s)| r.woods(Vec3::from(s.car.position).truncate())),
+        birdless: roadside.is_some_and(|r| r.birdless),
         people: people.clone(),
+        cheering,
     }
 }
 
@@ -279,6 +269,7 @@ pub fn events(events: &[Event], helicopter: Option<Vec3>) -> Events {
             .iter()
             .filter_map(|e| if let Event::Birdstrike(p) = e { Some(physics(*p)) } else { None })
             .collect(),
+        landed: events.iter().find_map(|e| if let Event::RecoveryLanded(p) = e { Some(physics(*p)) } else { None }),
         rescue_called: events.iter().any(|e| matches!(e, Event::RescueCalled(_))),
     }
 }
@@ -295,5 +286,25 @@ mod tests {
         // The car faces +y: its right is +x.
         assert_eq!(heard(car, Vec3::Y, Vec3::X), car);
         assert_eq!(heard(car, Vec3::Y, Vec3::NEG_X).sides, [Side::default(), left]);
+    }
+
+    /// The cockpit's lens and the car's pose agree on left, up and ahead, so the driver hears the car's places where they
+    /// are, and turned round (looking back) the other way about.
+    #[test]
+    fn the_driver_hears_the_cars_places_where_they_are() {
+        use rbr_sound::places::{Placer, Source};
+        // The car at rest at 30 m along x, its nose along the physics' -y (stage -z): its left is +x.
+        let car = CarPose { position: [30.0, 0.0, 1.0], orientation: [0.0, 0.0, 0.0, 1.0], velocity: [0.0; 3] };
+        // The eye 0.35 m to its left, 0.55 m up and 0.3 m back, stage frame.
+        let eye = Vec3::new(30.35, 1.55, 0.3);
+        let at = |forward: Vec3| {
+            let lens = Lens { eye, forward, up: Vec3::Y, fov: 1.0, near: 0.1 };
+            Placer::default().step(&scene(&lens, &car, true, false, None), &[])
+        };
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+        let (ahead, back) = (at(Vec3::NEG_Z), at(Vec3::Z));
+        assert!(close(ahead[Source::Wheel(0).index()], [-0.4, -1.0, 1.39]), "{ahead:?}");
+        assert!(close(ahead[Source::Roof.index()], [0.35, 0.4, 0.0]), "{ahead:?}");
+        assert!(close(back[Source::Wheel(0).index()], [0.4, -1.0, -1.39]), "{back:?}");
     }
 }

@@ -7,6 +7,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use egui::RichText;
 use rbr_recording::physics::PhysicsId;
+use rbr_recording::replay;
 
 use crate::browser;
 use crate::kit;
@@ -287,7 +288,7 @@ impl Form {
         let (job, names, ctx) = (Arc::new(Mutex::new(None)), log::Names::of(&self.catalog), ctx.clone());
         self.times.building = Some((home.clone(), job.clone()));
         std::thread::spawn(move || {
-            let runs = log::backfill(&home, &names, None).unwrap_or_default();
+            let runs = log::backfill(&home, &names, &[]).unwrap_or_default();
             *job.lock().unwrap_or_else(|e| e.into_inner()) = Some(runs);
             ctx.request_repaint();
         });
@@ -295,22 +296,27 @@ impl Form {
 
     /// A drive's start, with its arguments: its replay and the physics it steps, to log at its exit.
     pub(crate) fn times_drive_started(&mut self, args: &[String]) {
-        let replay = args.windows(2).find(|pair| pair[0] == "--save-replay").map(|pair| PathBuf::from(&pair[1]));
-        let physics = self.drive_physics();
-        self.times.pending = replay.map(|path| (path, physics.id()));
+        let replay = replay::value(args, "--save-replay").map(PathBuf::from);
+        // The physics the drive was started on, by its arguments.
+        let named = replay::value(args, "--physics").unwrap_or("ngp");
+        self.times.pending = replay.zip(PhysicsId::current(named));
     }
 
-    /// The viewer's exit: logs the drive's run when it finished.
+    /// The viewer's exit: logs the drive's finished runs, each in its own replay (`replay::of_drive`).
     pub(crate) fn times_drive_closed(&mut self) {
         let Some((path, physics)) = self.times.pending.take().filter(|_| self.times.building.is_none()) else {
             return;
         };
         let names = log::Names::of(&self.catalog);
-        let Some(run) = Run::from_replay(&path, &names, Some(&physics)) else { return };
+        let runs = rbr_recording::replay::of_drive(&path);
+        let runs: Vec<Run> = runs.iter().filter_map(|p| Run::from_replay(p, &names, Some(&physics))).collect();
+        if runs.is_empty() {
+            return;
+        }
         let home = self.here();
-        match log::append(&home, &names, &run) {
+        match log::append(&home, &names, &runs) {
             // Read again when the page is next used if the log was just built from the replays.
-            Ok(()) if self.times.loaded.as_ref() == Some(&home) => self.times.runs.push(run),
+            Ok(()) if self.times.loaded.as_ref() == Some(&home) => self.times.runs.extend(runs),
             Ok(()) => {}
             Err(e) => self.status = format!("Cannot save the time: {e}"),
         }
@@ -324,7 +330,7 @@ impl Form {
         let class = times::class_of(self.catalog.cars.get(self.car)?.group.as_deref());
         let known = self.options.weather != rbr_gameplay::weather::Preset::Random
             || self.weather_row.is_some()
-            || self.clouds.is_some();
+            || self.custom.clouds.is_some();
         let road =
             known.then(|| self.selection().ok()).flatten().and_then(|(_, weather)| Road::parse(weather.mat_words().1));
         let best = query::best_for(&self.times.runs, &self.drive_physics().id(), stage, &class, road)?;

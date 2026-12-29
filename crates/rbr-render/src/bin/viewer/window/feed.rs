@@ -10,9 +10,11 @@
 
 use crate::latency::Script;
 use rbr_input::bindings::{Bindings, ACTIONS};
-use rbr_input::controls::Controls;
+use rbr_input::controls::{Controls, GEAR_DOWN, GEAR_UP};
 use rbr_input::devices::{keyboard_state, Input};
 use rbr_input::ffb::Wheel;
+use rbr_input::nav::Down;
+use rbr_input::shifter::Takes;
 use rbr_input::soft_lock::SoftLock;
 use rbr_render::live::Sender;
 use std::collections::HashSet;
@@ -43,12 +45,17 @@ struct State {
     flags: u32,
     /// The held keys as the keyboard's device state.
     keys: Option<Box<[u8; 256]>>,
-    /// The advanced H-shifter: no direct gear actions, as its shifter selects (an H-pattern car) or the gear up and down
-    /// actions shift (a sequential one).
-    advanced: bool,
+    /// The gear actions the drive takes, and whether a menu is over it: the gear presses are the menu's then.
+    takes: Takes,
+    menu_open: bool,
     /// The last poll: each action's device input and the controls.
     pads: [f32; ACTIONS],
     polled: Controls,
+    /// The menus' moves the wheel holds down, and whether there is a wheel for them.
+    menu: Down,
+    wheel_menu: bool,
+    /// The devices that stopped answering, by name.
+    lost: Vec<String>,
     /// Each send (when, the input's number, its steering), for `RBR_LATENCY`.
     sends: Option<Vec<(Instant, u32, f32)>>,
 }
@@ -79,11 +86,17 @@ impl Feed {
         self.shared.lock().unwrap().sender = Some(sender);
     }
 
+    /// Whether a menu is over the drive: the devices' gear up and down are not sent then, which a paused live process
+    /// would keep for when it goes on.
+    pub fn set_menu_open(&self, open: bool) {
+        self.shared.lock().unwrap().menu_open = open;
+    }
+
     /// The frame's controls: their flags are sent once (and cleared here), the rest stand until the next post.
-    pub fn post(&self, controls: &mut Controls, held: &HashSet<KeyCode>, advanced: bool) {
+    pub fn post(&self, controls: &mut Controls, held: &HashSet<KeyCode>, takes: Takes) {
         let mut state = self.shared.lock().unwrap();
         state.flags |= std::mem::take(&mut controls.flags);
-        (state.base, state.advanced) = (*controls, advanced);
+        (state.base, state.takes) = (*controls, takes);
         if let Some(keys) = state.keys.as_mut() {
             keyboard_state(held, keys);
         }
@@ -93,6 +106,21 @@ impl Feed {
     pub fn polled(&self) -> ([f32; ACTIONS], Controls) {
         let state = self.shared.lock().unwrap();
         (state.pads, state.polled)
+    }
+
+    /// The menus' moves the wheel holds down as of the last poll ([`Input::menu`]).
+    pub fn menu(&self) -> Down {
+        self.shared.lock().unwrap().menu
+    }
+
+    /// Whether a wheel moves through the menus ([`Input::wheel_menu`]).
+    pub fn wheel_menu(&self) -> bool {
+        self.shared.lock().unwrap().wheel_menu
+    }
+
+    /// The bound devices that stopped answering and are not back yet, by name.
+    pub fn lost(&self) -> Vec<String> {
+        self.shared.lock().unwrap().lost.clone()
     }
 
     /// The sends since the last call.
@@ -134,18 +162,19 @@ fn run(
     let mut pads = [0.0; ACTIONS];
     while !stop.load(Ordering::Relaxed) {
         let start = Instant::now();
-        let (sender, base, advanced) = {
+        let (sender, base, takes, menu_open) = {
             let mut state = shared.lock().unwrap();
             let flags = std::mem::take(&mut state.flags);
             keys.copy_from_slice(state.keys.as_deref().unwrap_or(&[0; 256]));
-            (state.sender.clone(), Controls { flags, ..state.base }, state.advanced)
+            (state.sender.clone(), Controls { flags, ..state.base }, state.takes, state.menu_open)
         };
         let mut controls = input.controls(&keys, base, &mut pads);
         if let Some(wheel) = &wheel {
             wheel.set_past_lock(input.past_lock);
         }
-        if advanced {
-            (controls.gears_held, controls.gears_bound) = (0, 0);
+        takes.keep(&mut controls);
+        if menu_open {
+            controls.flags &= !(GEAR_UP | GEAR_DOWN);
         }
         let now = Instant::now();
         if let Some(script) = script {
@@ -163,7 +192,8 @@ fn run(
         }
         {
             let mut state = shared.lock().unwrap();
-            (state.pads, state.polled) = (pads, controls);
+            (state.pads, state.polled, state.lost) = (pads, controls, input.lost());
+            (state.menu, state.wheel_menu) = (input.menu(&pads), input.wheel_menu());
             if let (Some(sends), Some(send)) = (state.sends.as_mut(), send) {
                 sends.push(send);
             }

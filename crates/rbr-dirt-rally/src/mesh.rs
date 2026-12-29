@@ -218,25 +218,6 @@ fn visit<'a>(
     Ok(())
 }
 
-/// Each scene node's accumulated transform under the file's roots, by id (render nodes and plain ones, such as the
-/// interior's `int_needle_tach_max`).
-pub fn node_worlds(pssg: &Pssg) -> BTreeMap<String, Mat> {
-    fn walk(node: Node<'_>, m: &Mat, out: &mut BTreeMap<String, Mat>) {
-        for child in node.children().filter(|c| SCENE.contains(&c.name())) {
-            let world = mul(&child.transform(), m);
-            if let Some(id) = child.id() {
-                out.entry(id.to_owned()).or_insert(world);
-            }
-            walk(child, &world, out);
-        }
-    }
-    let mut out = BTreeMap::new();
-    for root in pssg.find("ROOTNODE") {
-        walk(root, &root.transform(), &mut out);
-    }
-    out
-}
-
 /// The tile tier of a node id: `SHADOWCASTING_9_9` is `SHADOWCASTING`.
 fn tier(id: &str) -> &str {
     id.split('_').next().unwrap_or(id)
@@ -393,6 +374,7 @@ fn index_nodes(node: Node, at: usize, index: &mut BTreeMap<String, usize>) {
 mod tests {
     use super::*;
     use crate::pssg::tests::sample_areas;
+    use rbr_btb_writer::geometry::{dot, face_normal};
 
     #[test]
     fn halves_decode() {
@@ -474,16 +456,9 @@ mod tests {
                 let (mut facing, mut total) = (0usize, 0usize);
                 for m in meshes.iter().filter(|m| !m.normals.is_empty()).step_by(7) {
                     for t in &m.triangles {
-                        let [a, b, c] = t.map(|i| m.positions[i as usize]);
-                        let (u, v) = (
-                            std::array::from_fn::<f32, 3, _>(|k| b[k] - a[k]),
-                            std::array::from_fn::<f32, 3, _>(|k| c[k] - a[k]),
-                        );
-                        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-                        let vn = m.normals[t[0] as usize];
-                        let dot: f32 = (0..3).map(|k| n[k] * vn[k]).sum();
+                        let n = face_normal(t.map(|i| m.positions[i as usize]));
                         total += 1;
-                        facing += usize::from(dot >= 0.);
+                        facing += usize::from(dot(n, m.normals[t[0] as usize]) >= 0.);
                     }
                 }
                 assert!(facing as f64 > 0.99 * total as f64, "{facing}/{total} faces follow their normals");

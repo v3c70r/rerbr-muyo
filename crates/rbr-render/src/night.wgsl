@@ -161,7 +161,7 @@ const NIGHT_ALBEDO: f32 = 0.25;
 
 fn night_albedo(surface: vec3<f32>, v: VertexOut) -> vec3<f32> {
     if (frame.night.w == 0.0) {
-        return surface * dot(v.color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        return surface * luminance(v.color.rgb);
     }
     return surface * NIGHT_ALBEDO * max(sky_share(v), NIGHT_SHADE);
 }
@@ -188,7 +188,7 @@ fn night_lit(surface: vec3<f32>, v: VertexOut, front: bool, lamps: vec3<f32>) ->
     let has_normal = dot(v.normal, v.normal) > 1e-8;
     let n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(v.normal) * select(-1.0, 1.0, front), has_normal);
     let albedo = night_albedo(surface, v);
-    let grey = vec3<f32>(dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    let grey = vec3<f32>(luminance(albedo));
     let moon = mix(grey, albedo, MOON_SATURATION) * frame.moon.rgb * moon_lit(v.world, n, has_normal);
     // The backdrop: moonlit only.
     if (distance(v.world, frame.eye.xyz) > 400.0) {
@@ -297,7 +297,7 @@ fn moon_up() -> bool {
 fn night_sky_light(dir: vec3<f32>) -> vec3<f32> {
     let up = clamp(dir.y, 0.0, 1.0);
     if (frame.sun.w == 0.0) {
-        return graded(frame.fog_color.rgb * (1.0 + 0.1 * sqrt(up)));
+        return to_linear(frame.fog_color.rgb * (1.0 + 0.1 * sqrt(up)));
     }
     // With the day's light the tables' night sky (`moonlit` in `skylight.wgsl`).
     if (day_on()) {
@@ -305,7 +305,7 @@ fn night_sky_light(dir: vec3<f32>) -> vec3<f32> {
     }
     let toward = max(dot(dir, -frame.sun.xyz), 0.0);
     let halo = 0.05 * pow(toward, 8.0) + 0.02 * pow(toward, 2.0);
-    return graded((mix(NIGHT_HORIZON, NIGHT_ZENITH, pow(up, 0.5)) + halo * vec3<f32>(0.6, 0.7, 1.0)) * frame.moon.w);
+    return to_linear((mix(NIGHT_HORIZON, NIGHT_ZENITH, pow(up, 0.5)) + halo * vec3<f32>(0.6, 0.7, 1.0)) * frame.moon.w);
 }
 
 fn night_sky(dir: vec3<f32>) -> vec3<f32> {
@@ -319,7 +319,8 @@ fn night_sky(dir: vec3<f32>) -> vec3<f32> {
 // `colour` with the stars: one at a hashed spot in some cells of a grid over the directions, fading toward the
 // horizon, twinkling. Each is a point, blurred to `STAR_PIXELS` (its spread, pixels) whatever the view's size (was a
 // disc a third of a cell across, 4 to 6 pixels at 1080p). With the day's light they are `STAR_LUMINANCE` cd/m2 a unit of brightness, added in linear
-// light, so that they come out as the twilight sky darkens.
+// light, so that they come out as the twilight sky darkens. None in a cube (`frame.haze.y`): its texels are some 40 times
+// a pixel of the view, a star filled one, and the paint and the glass showed it as a white swirl.
 const STAR_LUMINANCE: f32 = 4.0;
 const STAR_PIXELS: f32 = 0.6;
 
@@ -329,7 +330,7 @@ fn starry(dir: vec3<f32>, colour: vec3<f32>) -> vec3<f32> {
     let pixel = max(length(dpdx(p)), length(dpdy(p)));
     let cell = floor(p);
     let h = hash(cell);
-    if (h >= STAR_SHARE) {
+    if (h >= STAR_SHARE || frame.haze.y != 0.0) {
         return colour;
     }
     let spot = cell + 0.5 + 0.35 * (vec3<f32>(hash(cell + 17.0), hash(cell + 31.0), hash(cell + 53.0)) - 0.5);
@@ -341,7 +342,7 @@ fn starry(dir: vec3<f32>, colour: vec3<f32>) -> vec3<f32> {
     if (day_on()) {
         return colour + star * STAR_LUMINANCE * frame.day_sun.w;
     }
-    return graded(ungraded(colour) + star);
+    return to_linear(to_display(colour) + star);
 }
 
 // With the day's light, `colour` (the tables' night sky) brighter around the moon while it is up: its aureole, the
@@ -360,7 +361,7 @@ fn moon_aureole(dir: vec3<f32>, colour: vec3<f32>) -> vec3<f32> {
 const MOON_RADIUS: f32 = 0.0179;
 
 // `colour` with the moon's disc (toward `-frame.sun` once the sun is down), about two degrees across, with darker seas,
-// lit on the side toward the sun (`frame.moon_disc`): the phase.
+// lit on the side toward the sun (`frame.moon_disc`): the phase. Not in the probes (`frame.haze.y` 2), as the sun's.
 fn moon_shown(dir: vec3<f32>, colour: vec3<f32>) -> vec3<f32> {
     let m = -frame.sun.xyz;
     let c = dot(dir, m);
@@ -369,7 +370,7 @@ fn moon_shown(dir: vec3<f32>, colour: vec3<f32>) -> vec3<f32> {
     let q = (dir - m * c) / MOON_RADIUS;
     let n = q - m * sqrt(max(1.0 - dot(q, q), 0.0));
     let disc = edge * smoothstep(-0.03, 0.03, dot(n, frame.moon_disc.xyz));
-    if (disc <= 0.0) {
+    if (disc <= 0.0 || frame.haze.y > 1.0) {
         return colour;
     }
     let seas = 0.8 + 0.2 * value_noise(dir * 3000.0);

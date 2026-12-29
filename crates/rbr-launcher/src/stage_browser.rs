@@ -117,6 +117,8 @@ pub struct StageRow {
     /// Added by the player to `<files>/tracks/` and a circuit by its files: set by the Stages page, which has
     /// collections for them.
     pub added: bool,
+    /// Of the added ones, a ReRBR pack's (`official`).
+    pub pack: bool,
     pub circuit: bool,
     /// What the search matches, lower case.
     haystack: String,
@@ -150,8 +152,11 @@ impl StageRow {
             Origin::Retail => "retail 1.02",
         };
         let place = country.as_deref().map(|c| format!("{c} {}", country_name(c))).unwrap_or_default();
-        let haystack =
+        let mut haystack =
             format!("{name} {} {place} {} {origin}", map.number, author.as_deref().unwrap_or("")).to_lowercase();
+        if map.free_roam() {
+            haystack.push_str(" free roam freeroam");
+        }
         StageRow {
             index,
             number: map.number,
@@ -167,6 +172,7 @@ impl StageRow {
             candidate: false,
             folder,
             added: false,
+            pack: false,
             circuit: false,
             haystack,
         }
@@ -249,12 +255,15 @@ pub enum Source {
     RallySimFans,
     RallySimFansBtb,
     Added,
+    /// A ReRBR pack's (`official`).
+    Pack,
     AssettoCorsa,
     DirtRally,
 }
 
 impl Source {
-    const ALL: [Source; 6] = [
+    const ALL: [Source; 7] = [
+        Source::Pack,
         Source::Retail,
         Source::RallySimFans,
         Source::RallySimFansBtb,
@@ -269,6 +278,7 @@ impl Source {
             Source::Retail => "RBR 1.02",
             Source::RallySimFans => "RallySimFans",
             Source::RallySimFansBtb => "RallySimFans · BTB",
+            Source::Pack => crate::official::SOURCE,
             Source::Added => "Added by you",
             Source::AssettoCorsa => "Assetto Corsa import",
             Source::DirtRally => "DiRT Rally import",
@@ -283,6 +293,7 @@ impl Source {
     pub fn of(row: &StageRow) -> Source {
         match (row.retail, row.btb, row.added) {
             (true, ..) => Source::Retail,
+            _ if row.pack => Source::Pack,
             _ if row.import == Some(Import::AssettoCorsa) => Source::AssettoCorsa,
             _ if row.import == Some(Import::DirtRally) => Source::DirtRally,
             (_, _, true) => Source::Added,
@@ -990,7 +1001,12 @@ fn inspect(
 ) {
     previews.stage_ui(ui, map);
     let length = row.km.map_or("unknown length".to_owned(), |km| format!("{km:.1} km"));
-    browser::title(ui, &row.name, &format!("{length} · {}", SURFACES[row.surface as usize]));
+    let detail = if map.free_roam() {
+        "Free roam".to_owned()
+    } else {
+        format!("{length} · {}", SURFACES[row.surface as usize])
+    };
+    browser::title(ui, &row.name, &detail);
     kit::panel(ui, |rows| {
         // A BTB stage's number is ours, made up from its folder: not shown.
         if !row.btb {
@@ -1137,7 +1153,7 @@ mod tests {
     use crate::catalog::Stage;
     use egui::{Key, Modifiers};
     use rbr_formats::rsf;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const COUNTRIES: [&str; 8] = ["FI", "CZ", "FR", "PL", "SK", "ES", "GB", "DE"];
 
@@ -1207,6 +1223,7 @@ mod tests {
             km: None,
             surface: "gravel",
             circuit: false,
+            free_roam: false,
             problem: None,
             import: None,
             weather: Default::default(),
@@ -1281,6 +1298,20 @@ mod tests {
         // Sorting by recently driven puts the others after them.
         let all = lines(&rows, &Collection::All, &Filter::default(), Sort::Recent, &[], &recent);
         assert_eq!(names(&rows, &all), ["Synthetic 8 Forest", "Tanner", "Synthetic 5 Hills", "Synthetic 10 Pass"]);
+    }
+
+    #[test]
+    fn rally_finds_free_roam_by_session_type() {
+        let mut map = btb_map(1040, "Playground", None);
+        let Origin::Btb(track) = &mut map.origin else { unreachable!() };
+        track.circuit = true;
+        track.free_roam = true;
+        let rows = rows_of(&[map, btb_map(1041, "Other", None)]);
+        for query in ["free roam", "freeroam", "playground"] {
+            let filter = Filter { query: query.into(), ..Filter::default() };
+            let found = lines(&rows, &Collection::All, &filter, Sort::Name, &[], &[]);
+            assert_eq!(names(&rows, &found), ["[Finland]", "Playground"]);
+        }
     }
 
     #[test]
@@ -1360,6 +1391,7 @@ mod tests {
                 km: Some(7.0),
                 surface: "gravel",
                 circuit: false,
+                free_roam: false,
                 problem: None,
                 import,
                 weather: [None, None],
@@ -1514,6 +1546,24 @@ mod tests {
         assert_eq!(restored.sort, Sort::Newest);
     }
 
+    /// What `work` gives and the time it took this thread: its CPU time where the system tells it, so its waits on a
+    /// busy machine do not count.
+    fn timed<T>(work: impl FnOnce() -> T) -> (T, Duration) {
+        #[cfg(unix)]
+        let now = || {
+            let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+            Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+        };
+        #[cfg(not(unix))]
+        let now = {
+            let start = std::time::Instant::now();
+            move || start.elapsed()
+        };
+        let start = now();
+        let made = work();
+        (made, now() - start)
+    }
+
     /// Draws the browser open in a window-sized frame, without a GPU; the time it took.
     fn frame(ctx: &egui::Context, browser: &mut StageBrowser, maps: &[Map], previews: &mut Previews) -> Duration {
         let input = egui::RawInput {
@@ -1521,19 +1571,25 @@ mod tests {
             ..Default::default()
         };
         let facts = |_: &StageRow| vec![("Weather", "dry".to_owned())];
-        let start = Instant::now();
-        ctx.run_pass(input, |ctx| {
-            ctx.root_ui(|root| {
-                egui::CentralPanel::default().show(root, |ui| {
-                    let env =
-                        Env { maps, favourites: &[105, 110], recent: &[120], previews: &mut *previews, facts: &facts };
-                    browser.ui(ui, env)
-                })
-            });
+        timed(|| {
+            ctx.run_pass(input, |ctx| {
+                ctx.root_ui(|root| {
+                    egui::CentralPanel::default().show(root, |ui| {
+                        let env = Env {
+                            maps,
+                            favourites: &[105, 110],
+                            recent: &[120],
+                            previews: &mut *previews,
+                            facts: &facts,
+                        };
+                        browser.ui(ui, env)
+                    })
+                });
+            })
+            .textures_delta
+            .clear()
         })
-        .textures_delta
-        .clear();
-        start.elapsed()
+        .1
     }
 
     #[test]
@@ -1561,16 +1617,15 @@ mod tests {
     }
 
     /// The scale of a full RallySimFans install, and more: 500 stages open, list and filter within a frame. The
-    /// fastest of a few runs is timed, so a busy CI runner's stall does not fail it and a slowdown still does.
+    /// fastest of a few runs is timed, in CPU time ([`timed`]), so a busy machine does not fail it and a slowdown still does.
     #[test]
     fn a_big_catalog_opens_and_filters_at_once() {
         let maps: Vec<Map> = (0..500).map(rsf_map).collect();
         let (mut built, mut slowest) = (Duration::MAX, Duration::MAX);
         let mut browser = StageBrowser::default();
         for _ in 0..3 {
-            let start = Instant::now();
-            let rows = rows_of(&maps);
-            built = built.min(start.elapsed());
+            let (rows, took) = timed(|| rows_of(&maps));
+            built = built.min(took);
             browser = StageBrowser::default();
             browser.set_rows(rows);
             let mut previews = Previews::new(rbr_formats::data::Data::new("/nonexistent", None));

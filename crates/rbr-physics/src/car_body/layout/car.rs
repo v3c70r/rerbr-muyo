@@ -4,16 +4,11 @@
 
 use super::car_parts::{wheel_list_at, TimeKeeperDiff};
 use super::typed::{cell_dirty_slot, cell_value_slot, slot, CarFields, STEP_MARK_STEERING};
-use crate::car_body::helpers::{self, SurfaceBlend};
-use crate::car_body::links::{Link, LinkRef, Links, List, ListRef};
 use crate::car_body::store::{CarStore, Cell};
-use crate::math::quat::Quat;
 use crate::math::vec::{Vec3, Vec4};
-use crate::mem::Mem;
 use crate::physics_core::layout::typed::slot as core_slot;
 pub use crate::physics_core::layout::PHYSICS_GLOBAL as WORLD;
 use crate::rigid_body::layout::SolidWords;
-use crate::store::Raw;
 
 /// The vector of four words at `at` through the solids' store: a held solid's where its table names them.
 pub(super) fn solid_vec4<S: SolidWords + ?Sized>(s: &S, at: u32) -> Vec4 {
@@ -38,17 +33,6 @@ pub struct Real {
     pub value: f32,
 }
 
-impl Real {
-    pub fn load<R: Raw + ?Sized>(mem: &R, at: u32) -> Self {
-        Real { dirty: mem.u32(at + 0x08), value: mem.f32(at + 0x0c) }
-    }
-
-    pub fn store<R: Raw + ?Sized>(&self, mem: &mut R, at: u32) {
-        mem.set_u32(at + 0x08, self.dirty);
-        mem.set_f32(at + 0x0c, self.value);
-    }
-}
-
 /// Offset of the state object (`CCar::CState`, 0xc70 bytes) in the car: `CCar::StateAtb` returns it.
 pub const STATE: u32 = 0xa00;
 
@@ -67,7 +51,6 @@ pub const ANGULAR_VELOCITY: u32 = 0x190;
 pub const VELOCITY: u32 = 0x1c0;
 pub const STEER_TARGET_RATE: u32 = 0xb1c;
 pub const SPEED: u32 = 0x15fc;
-pub const SPEED_PRE: u32 = 0x1600;
 pub const OVERLOAD_FLAG: u32 = 0x1668;
 pub const WALL_PENETRATION: u32 = 0x166c;
 pub const OVERRIDE_TIMER: u32 = 0x1670;
@@ -82,11 +65,11 @@ pub fn solid_scratch_at(car: u32) -> u32 {
 }
 
 /// The global `E60Flow::M5666b0` answers with when the flow's host object is not uniform.
-pub const DAMAGE_SELECT: u32 = 0x0166_084C;
+pub use rbr_world::exe_view::DAMAGE_SELECT;
 
 /// The season daemon's pointer (`g_79host28`), whose +0x8e84 word, the season's skill, is the flow's mode when the
 /// host object is not tagged 0x7b.
-pub const SEASON_DAEMON: u32 = 0x007D_6128;
+pub use rbr_world::exe_view::SEASON_DAEMON;
 
 /// Where `roll_bar_cell(i, j)` lives.
 pub fn roll_bar_cell_at(car: u32, i: u32, j: u32) -> u32 {
@@ -122,53 +105,6 @@ pub fn attach_lights<S: CarStore>(mem: &mut S, flags: u32) {
     }
 }
 
-/// The link words: next at +0, prev at +4, owner at +8 (`CBodyLink`); zero is no pointer.
-fn optional(word: u32) -> Option<u32> {
-    (word != 0).then_some(word)
-}
-
-impl Links for Mem {
-    fn link(&self, at: LinkRef) -> Link {
-        let at = at.addr();
-        Link {
-            next: optional(self.u32(at)).map(LinkRef::new),
-            prev: optional(self.u32(at + 4)).map(LinkRef::new),
-            owner: optional(self.u32(at + 8)).map(ListRef::new),
-        }
-    }
-
-    fn set_link(&mut self, at: LinkRef, link: Link) {
-        self.set_next(at, link.next);
-        self.set_prev(at, link.prev);
-        self.set_u32(at.addr() + 8, link.owner.map_or(0, ListRef::addr));
-    }
-
-    fn set_next(&mut self, at: LinkRef, next: Option<LinkRef>) {
-        self.set_u32(at.addr(), next.map_or(0, LinkRef::addr));
-    }
-
-    fn set_prev(&mut self, at: LinkRef, prev: Option<LinkRef>) {
-        self.set_u32(at.addr() + 4, prev.map_or(0, LinkRef::addr));
-    }
-
-    /// The list head words: first at +0, last at +4, count at +8 (`E34LinkList10`).
-    fn list(&self, at: ListRef) -> List {
-        let at = at.addr();
-        List {
-            first: optional(self.u32(at)).map(LinkRef::new),
-            last: optional(self.u32(at + 4)).map(LinkRef::new),
-            count: self.u32(at + 8),
-        }
-    }
-
-    fn set_list(&mut self, at: ListRef, list: List) {
-        let at = at.addr();
-        self.set_u32(at, list.first.map_or(0, LinkRef::addr));
-        self.set_u32(at + 4, list.last.map_or(0, LinkRef::addr));
-        self.set_u32(at + 8, list.count);
-    }
-}
-
 /// Where the CReal of `cell` lives (its dirty flag at `+0x8`, its value at `+0xc`).
 pub fn cell_at(car: u32, cell: Cell) -> u32 {
     match cell {
@@ -184,10 +120,6 @@ pub fn cell_at(car: u32, cell: Cell) -> u32 {
 
 /// The store: the bodies are the layout's reads and writes, the car's typed fields through `CarFields`.
 impl<S: CarFields> CarStore for S {
-    fn physics_keeper(&self) -> u32 {
-        CarFields::physics_keeper(self)
-    }
-
     fn timer_keeper(&self) -> u32 {
         self.core_field(CarFields::world_addr(self), crate::physics_core::layout::typed::slot::timer_keeper)
     }
@@ -324,11 +256,6 @@ impl<S: CarFields> CarStore for S {
     /// The word at +0xb0c (`CCar::GetB0C`): the steering rack position (`notes/ngp.md` "Force feedback").
     fn steer_target(&self, car: u32) -> f32 {
         self.field(car, slot::steer_target)
-    }
-
-    /// The word at +0xb1c (`CCar::GetB1C`): the rate of `steer_target`, by `notes/physics.md` "Car body".
-    fn steer_target_rate(&self, car: u32) -> f32 {
-        self.field(car, slot::steer_target_rate)
     }
 
     /// The target the slew moves toward (`m_steerInput`, +0x16a4).
@@ -483,12 +410,6 @@ impl<S: CarFields> CarStore for S {
         self.set_u32(car + 0x4a0, wheel);
     }
 
-    /// `E19IsState2` (0x499900, fastcall on the replay object at the global 0x893634): 1 when its state word (+0x10) is 2,
-    /// else 0.
-    fn replay_is_state2(&self, replay: u32) -> u32 {
-        u32::from(self.u32(replay + 0x10) == 2)
-    }
-
     /// The world's timer card (`*(world + 0x20)`, the timers' owner).
     fn timer_card(&self) -> u32 {
         self.timer_state()
@@ -530,13 +451,6 @@ impl<S: CarFields> CarStore for S {
     fn hinged_state_word(&self, wheel: u32, k: u32) -> u32 {
         let at = self.word(wheel + 0x650) + 4 * k;
         CarFields::link_target_word(self, at).unwrap_or_else(|| self.word(at))
-    }
-
-    /// The wheel at +0x470 + 4 i (`CCar::m_wheels`), or None when the slot is empty (`GetDir` reads wheels 0 and 1):
-    /// the held slots while held, else the image's.
-    fn wheel(&self, car: u32, i: u32) -> Option<u32> {
-        let wheel = self.word(wheel_list_at(car, i));
-        (wheel != 0).then_some(wheel)
     }
 
     /// The wheel's attach flags (+0x60): the bits `Vf150x` tests.
@@ -728,31 +642,9 @@ impl<S: CarFields> CarStore for S {
         CarFields::wheel_travel(self, wheel)
     }
 
-    /// The wheels' rim speeds (|ωR|, m/s): each wheel's speed scale (+0xaa0) times its spin rate (+0xa50).
-    fn wheel_speeds(&self, car: u32) -> [f32; 4] {
-        use crate::wheel::layout::{SPEED_SCALE, SPIN_RATE};
-        std::array::from_fn(|i| {
-            let wheel = self.word(wheel_list_at(car, i as u32));
-            if wheel == 0 {
-                0.0
-            } else {
-                self.f32(wheel + SPEED_SCALE) * self.f32(wheel + SPIN_RATE)
-            }
-        })
-    }
-
     /// The object the seed's frame words land in (the car's +0x34).
     fn setup_target(&self, car: u32) -> u32 {
         self.u32(car + 0x34)
-    }
-
-    /// The body gate of the point scatters (`CCarBody::Vf9Cx` and `VfA0x`): bit 0x1000 of the keeper's word at +0x160f4 or
-    /// of the world's word at +0x38. The keeper is the world's pointer at +0x24, as in `drag_pre_step_gate`.
-    fn body_pre_step_gate(&self) -> bool {
-        let world = self.world_addr();
-        let keeper_word =
-            self.keeper_log_flags().unwrap_or_else(|| self.u32(CarFields::physics_keeper(self) + 0x160f4));
-        (keeper_word | self.core_field(world, core_slot::drag_flags)) & 0x1000 != 0
     }
 
     /// The base the scatters add or subtract: the lanes at +0x130 of the object at `body + 0x34`. None when that object's
@@ -763,42 +655,9 @@ impl<S: CarFields> CarStore for S {
         (solid.inertia_gate != 0).then_some(Vec3 { x: lanes.x, y: lanes.y, z: lanes.z })
     }
 
-    /// The `n` points at `out` (sixteen bytes each, lanes 0 to 3).
-    fn load_points(&self, out: u32, n: u32) -> Vec<Vec4> {
-        (0..n).map(|i| Vec4::load(self, out + 16 * i)).collect()
-    }
-
-    /// Stores lanes 0 to 2 of each point at `out` (lane 3 is not written, as the original).
-    fn store_points(&mut self, out: u32, points: &[Vec4]) {
-        for (i, p) in points.iter().enumerate() {
-            let at = out + 16 * i as u32;
-            self.set_f32(at, p.x);
-            self.set_f32(at + 4, p.y);
-            self.set_f32(at + 8, p.z);
-        }
-    }
-
     /// The drive line index at +0x17c, the word the drive line's thunk (`0x50a4f0`) takes.
     fn drive_line_word(&self, car: u32) -> u32 {
         self.word(car + 0x17C)
-    }
-
-    /// `E36Triple::MinPick` (0x4f3ec0) on the triple at `at`: the int pair and the float.
-    fn dominant_surface(&self, at: u32) -> i32 {
-        helpers::dominant_surface(SurfaceBlend {
-            first: self.u32(at) as i32,
-            second: self.u32(at + 4) as i32,
-            weight: self.f32(at + 8),
-        })
-    }
-
-    fn load_quat(&self, at: u32) -> Quat {
-        let Vec4 { x, y, z, w } = solid_vec4(self, at);
-        Quat { x, y, z, w }
-    }
-
-    fn store_quat(&mut self, at: u32, q: Quat) {
-        store_solid_vec4(self, at, Vec4 { x: q.x, y: q.y, z: q.z, w: q.w });
     }
 
     fn zero_vec4(&mut self, at: u32) {

@@ -86,6 +86,8 @@ pub struct MeshDamage {
     pub crack: Option<Crack>,
     /// A lamp's part: drawn only in its lamp's state ([`crate::lights::Switch`]).
     pub lamp: Option<Switch>,
+    /// The headlight a part lit with other lamps shows ([`Switch::extra`]).
+    pub extra: Option<u32>,
     /// The detachable part this mesh is, by its node name (`rbr_recording::detach::PARTS`).
     pub detach: Option<u32>,
     /// The door hinge this mesh hangs on: the exterior door's hinge point (its node translation) and the side
@@ -109,6 +111,9 @@ pub struct MeshDamage {
     pub steering: bool,
     /// The needle (its index in the model's gauges file, `crate::needles`) this mesh is, by its node name.
     pub needle: Option<usize>,
+    /// An interior wiper ([`crate::glass`]), by its node name: outside the glass and moving, so it shades nothing in the
+    /// cabin's bake.
+    pub wiper: bool,
 }
 
 /// A scrape amount as the vertex colour's alpha byte.

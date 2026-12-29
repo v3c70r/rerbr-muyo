@@ -1,15 +1,6 @@
-//! The disc-less bank (`CarBank::without_audio_dat`, phase 4c and the ElevenLabs set): every filled
-//! voice plays. Needs no install: the
-//! `Data` sits on an empty dir, so `audio.dat` is missing.
+//! Every embedded world and effect voice plays without an install.
 
-use rbr_formats::data::Data;
 use rbr_sound::data::{CarBank, Wave};
-
-fn empty_data() -> Data {
-    let dir = std::env::temp_dir().join("rbr-sound-discless-world-test");
-    std::fs::create_dir_all(&dir).unwrap();
-    Data::new(dir, None)
-}
 
 fn sounding(w: &Wave) -> bool {
     w.rate == 44100 && w.samples.iter().any(|s| *s != 0.0)
@@ -23,7 +14,7 @@ fn dbfs(w: &Wave) -> f32 {
 
 #[test]
 fn the_discless_bank_plays_the_world_and_effects() {
-    let bank = CarBank::load(&empty_data(), 0).expect("disc-less bank");
+    let bank = CarBank::embedded().expect("disc-less bank");
     // World and ambience: wind, birds, siren, helicopter, bird hit.
     assert!(sounding(&bank.wind));
     assert_eq!(bank.birds.len(), 7);
@@ -31,14 +22,13 @@ fn the_discless_bank_plays_the_world_and_effects() {
     assert!(sounding(&bank.siren));
     assert!(sounding(&bank.helicopter));
     assert!(sounding(&bank.bird_hit));
-    // Effects: go, ignition, gear changes, transmission, turbo, blow-off.
-    assert!(sounding(&bank.go));
+    // Effects: ignition, gear changes, transmission, turbo, blow-off.
     assert!(sounding(&bank.ignition));
     assert_eq!(bank.gear_changes.len(), 3);
     assert!(bank.gear_changes.iter().all(sounding));
     assert!(sounding(&bank.transmission));
     assert!(sounding(&bank.turbo));
-    assert!(sounding(&bank.blow_off));
+    assert!(bank.blow_off.len() == 3 && bank.blow_off.iter().all(sounding));
     // Damage and wear: driveshafts, dog rings, pops, bangs, fire, cooler, grus, squeaks.
     assert_eq!(bank.drive_shafts.len(), 13);
     assert!(bank.drive_shafts.iter().all(sounding));
@@ -61,17 +51,16 @@ fn the_discless_bank_plays_the_world_and_effects() {
     assert!(bank.squeaks.iter().all(sounding));
     // The 1.02 wiper timer path reads the bank's array (the glass path has its own).
     assert!(bank.wiper.iter().all(sounding));
-    // Screams grunt; the ranged crashes play, light to heavy.
-    assert_eq!(bank.screams.len(), 3);
-    assert!(bank.screams.iter().all(sounding));
+    // The ranged crashes play, light to heavy.
     assert_eq!(bank.ranged.len(), 20);
     assert!(bank.ranged.iter().all(sounding));
     // Every filled voice sits in a sane level band (retail voices measure -24 to -6 dBFS).
-    let filled: Vec<&Wave> = [&bank.wind, &bank.siren, &bank.helicopter, &bank.bird_hit, &bank.go]
+    let filled: Vec<&Wave> = [&bank.wind, &bank.siren, &bank.helicopter, &bank.bird_hit]
         .into_iter()
         .chain(&bank.birds)
         .chain(&bank.gear_changes)
-        .chain([&bank.transmission, &bank.turbo, &bank.blow_off])
+        .chain([&bank.transmission, &bank.turbo])
+        .chain(&bank.blow_off)
         .chain(&bank.drive_shafts)
         .chain(&bank.dog_rings)
         .chain(&bank.exhaust_pops)
@@ -81,11 +70,10 @@ fn the_discless_bank_plays_the_world_and_effects() {
         .chain(&bank.grus)
         .chain(&bank.grus_inside)
         .chain(&bank.squeaks)
-        .chain(&bank.screams)
         .chain(&bank.ranged)
         .chain(&bank.wiper)
         .collect();
-    assert_eq!(filled.len(), 5 + 7 + 3 + 3 + 13 + 8 + 11 + 11 + 6 + 3 + 20 + 20 + 18 + 3 + 20 + 3);
+    assert_eq!(filled.len(), 4 + 7 + 3 + 2 + 3 + 13 + 8 + 11 + 11 + 6 + 3 + 20 + 20 + 18 + 20 + 3);
     for w in filled {
         let level = dbfs(w);
         assert!((-30.0..-3.0).contains(&level), "level {level:.1} dBFS");

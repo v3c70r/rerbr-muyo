@@ -6,7 +6,7 @@ unless stated. Gameplay timing: [gameplay.md](gameplay.md). Detail dropped here:
 ## Cameras
 
 Chase builder, settings and start orbit in `rbr_render::game_camera`; car views in `rbr_render::views` (modes 1, 3,
-4, 5, 8, 10, 13, CH_CAM, seat shake); the helicam in `rbr_render::rescue` (ours), the flip camera in `rbr_render::characters::scripted`; the go in
+4, 5, 8, 10, 13, CH_CAM, seat shake); the helicam in `rbr_render::rescue` (ours), a recovery's in `rbr_render::recovery::camera` (ours, for mode 13); the go in
 [gameplay.md](gameplay.md). Mode numbers are the game's.
 
 - One camera host (`E15CamHost`, app +0x70): mode +0x00, matrix +0xcc, FOV in degrees +0x2c0, near +0x290, far +0x294 (300.0).
@@ -17,8 +17,8 @@ Chase builder, settings and start orbit in `rbr_render::game_camera`; car views 
 - Track cameras (mode 7, `.dls` table 3, builder 0x489f70; formats parsing in `rbr_formats::markers`): look-at,
   FOV, flag, mode word, znear; look-at -15/-16 give mode 4, -14 mode 1 (not in render code).
 - Mode 11 (`M8690` 0x488690) is the fly-in; no code sets it, so 1.02 has no fly-in. Modes 2, 6, 9 are replay payload
-  only. Mode 0 covers states 1 (with `m_unk10`) and 7. The mode-13 flip camera uses FOV 75 (not in render code).
-- The car-flip camera port is not checked against a capture.
+  only. Mode 0 covers states 1 (with `m_unk10`) and 7. The mode-13 flip camera uses FOV 75 (not in render code;
+  ours replaces it: [renderer.md](renderer.md), "Recovery").
 
 ### Ours: the viewer's views
 
@@ -46,23 +46,43 @@ Ours views, nudges and FOV rules in `rbr_render::views`; the chase's field of vi
 - The X-key adjust mode is gone; an old `camera adjust` line is ignored (not in code).
 - Field of view on the pause menu's Camera page (ours, 2026-11-08): the shown view's, in 1-degree steps over 30 to 120;
   the cockpit, bonnet and bumper share one (`--fov`), the chase has its own (`--chase-fov`). Written at once to the
-  launcher's `[launcher] fov` / `chase_fov` (one setting with the Graphics page's sliders; the launcher rereads it
+  launcher's `[launcher] fov` / `chase_fov` (one setting with the Display page's sliders; the launcher rereads it
   when the viewer exits). Reset leaves it.
 - Triple screens (ours, 2026-11-08, [renderer.md](renderer.md#triple-screens-ours-2026-11-08)): `--fov` and
   `--chase-fov` set the centre screen's field of view; every camera, the start orbit and the helicam included, draws
   the three; the HUD and the menus go on the centre.
 - Curved panels (ours, 2026-11-23, [renderer.md](renderer.md#curved-panels-ours-2026-11-23)): `--fov`, `--chase-fov`
   and the Camera page set the whole panel's field of view, converted to the centre segment's in `Screens::screens`
-  only; the HUD, menus and loading screen go in the middle, at most 16:9 wide.
-- In-car head (ours, `rbr_render::head`): over the game's seat shake, the view keeps the horizon steadier, on the
-  physics clock (same at any frame rate, in replays and videos); a look into corners and slides was dropped (user,
-  2026-11-01: motion sickness). On by default;
-  `[camera] head = off`, from the pause menu's Camera page (cockpit) or the launcher's Graphics page, gives the
-  car-fixed view. Tuning constants are game feel, not measured.
-- Cockpit choices (ours, `camera_prefs::Cockpit`): besides the head, `[camera] driver = on` draws the driver's arms in
+  only; the HUD and the loading screen go in the middle, at most 16:9 wide, the pause menu over the whole panel
+  (`Running::layout`).
+- Lock to horizon (ours, `rbr_render::head`, 2026-12-28, replacing the "Head motion" switch): how level the cockpit,
+  bonnet and bumper views stay, 0 (Off: fixed to the car) to 100 % in steps of 5, one setting for the three and for
+  every car, on the physics clock (same at any frame rate, in replays and videos). 15 % is the default: the cockpit's
+  feel since 2026-11-01, which the bonnet and bumper had not. The lock's share of the roll is levelled; the quick
+  pitch and roll go sooner (60 % of them at the default, all at 100 %), against an up that follows the car's in 0.25 s
+  (default) to 1 s (100 %), so on a hill the view still looks along the road. At most 6 to 30 degrees from the car, and
+  less from 30 degrees of lean to none at 120: in a rollover the view goes with the car, at most 2.7 times as fast
+  (modelled at 60 to 300 degrees/s; the tests hold 120). Tuning constants are game feel, not measured. A look into
+  corners and slides was dropped (user, 2026-11-01: motion sickness).
+- Camera shake (ours, 2026-12-28): how much of the seat shake moves the cockpit's eye, 0 to 100 % (the default, the
+  game's); the crew still leans by all of it.
+- Both are rows of the pause menu's Camera page above the car's own (Reset leaves them) and of the launcher's Display
+  page, kept as `[camera] lock_to_horizon` and `camera_shake` in percent; an old `head = off` reads as a lock of 0.
+- Cockpit choices (ours, `camera_prefs::Cockpit`): `[camera] driver = on` draws the driver's arms in
   the cockpit view (off by default, user's call 2026-11-10), `codriver = off` and `wheel = off` leave the co-driver and
   the car's steering wheel out of it (each on by default), from the same two pages. The launcher's `hide_wheel` of before is read as `wheel = off` and no longer
   written; `viewer --hide-wheel` still hides the wheel whatever the file says.
+
+### Ours: the stage edits (`viewer <track folder>/track-1_M --edit FILE --serve SOCKET`)
+
+The editing window (a free camera with tools, panels and an asset browser) and the old review mode (`--review`) were
+removed (7 Dec 2026): no one used the window, scripts use the socket. `--edit` without `--serve` is an error. What
+stays is the serve commands over the stage's edits file (`rbr_stage_edits::Edits`; `rbr-track-maker build --edits FILE`
+applies it): `edit` (add, move, set, remove, undo, redo, save), `map`, `objects`, `where`, and the library models
+drawn in `shot` (rerbr-tracks' `notes/track-maker.md` "Editor map", "Model preview"). Presentation only: it reads the stage's
+collision (for the models' footing) and writes FILE, never the stage or the physics. Code: `bin/viewer/edit/` (`geo`
+frames and the ground probe, `state` the edits with undo, `library` the props index, `preview` the models, `map*`,
+`objects`), `serve/edit.rs` the commands, `line.rs` the driveline for `goto` and the map.
 
 ## HUD
 
@@ -101,8 +121,8 @@ Model and rules in `rbr_render::hud::model`, sprites in `hud::pace`, layout in `
   --hud-show tyres,trace`, the launcher's HUD parts, kept as `[launcher] hud_show` beside `hud_hide`.
   - `tyres` (live drives): each tyre's 0.6 surface + 0.4 tread temperature, the tyre step's weights, green at full
     grip, towards blue below and red above the tyre's best `RubMyFct` temperature as its temperature grip falls to
-    0.85, with the tread worn under it (the mean of its eight sectors' wear, percent). From TYR1
-    (`rbr_recording::tyre`), which `rbr-standalone` reads from the tyre frames after the step; under `--physics physical` from our tyre (`Physical::tyres`: the tread's temperature in both fields, the grip factor, the middle of the compound's window, the share of the tread worn; `notes/tyre-catalogue.md` "Tyre wear"). Corolla, gravel,
+    0.85, with the tread worn under it (the mean of its eight sectors' wear, percent). From CAR1's wheels
+    (`rbr_recording::car`), which `rbr-standalone` reads from the tyre frames after the step; under `--physics physical` from our tyre (`Car::tread_reports`: the tread's temperature in both fields, the grip factor, the middle of the compound's window, the share of the tread worn; `notes/tyre-catalogue.md` "Tyre wear"). Corolla, gravel,
     track-54_E: 56 °C at the start line, 0.3 % worn by the launch and still 24 s in. Not tried under
     `experimental`.
   - `trace`: the pedals and the steering over the last 10 s, at the bottom left (the car's status moves over it), from
@@ -114,52 +134,93 @@ Model and rules in `rbr_render::hud::model`, sprites in `hud::pace`, layout in `
   offset in points of the 720-point screen from where the look puts it, and the HUD a scale of 50 to 200 %; a part
   scales about the corner or edge it stands at (`Part::pivot`) and is kept on the screen. `viewer --hud-layout
   PART:X,Y;...`, `--hud-scale PERCENT`; `[launcher] hud_layout`, `hud_scale`. `Stock` draws a part, then moves and
-  scales its shapes (`placed`); with no layout the frame is unchanged (RMSE 0 against the capture before). The race's
+  scales its shapes (`placed`). The race's
   calls and pages, the pace stack and the frame rate neither move nor scale.
-- The clock is its name over 28-point digits with one 22-point row under it for each penalty, the ghost gap and a
-  passed split (number, time, difference): 96 points high with both rows, 196 before (user request 2026-11-12).
+- The look (ours, 2026-12-28; `hud::stock`): the menus' font (Geist, `rbr_render::fonts`, egui's own families too) and
+  dark panels; figures in the heavy face, each digit in a cell of one width (`figures`), their names and units small and
+  dim; colour only where it says something: green ahead, red behind, amber a penalty or a message, a red plate for
+  FALSE START and WRONG WAY. Before, egui's thin default font drawn four times over for weight.
+- The clock is its name over 27-point digits, the thousandths small, with one 22-point row under it for each penalty, the
+  ghost gap and a passed split (number, time, difference): 96 points high with both rows, 196 before (user request
+  2026-11-12).
+- The progress bar (`top::progress`): the distance driven, the bar in the accent with the car on it, the stage's length;
+  each split's mark takes its difference's colour once passed. A stage without a start key counts from the driveline's
+  start, as its odometer does: until 2026-12-28 it had no bar at all (Joukkovaara, track-21_O).
+- The result (`stock::splits::result`), once the race is over (the end marker, a stop in the finish zone, or 20 s past
+  the finish line; user request 2026-12-29), so the road is clear from the finish line on: the time with its penalties
+  and the difference to its reference, over one table of the splits and the time for this run, its differences, and with
+  `--saves` the stage record and the personal best. A retired race says after what time.
 - Ghost gap (ours, 2026-11-12; `ghost::passed`, `Session::gap`): with a ghost, a row under the clock has the drive's
   race time less the time the ghost was where the car is, on the nearest segment of the ghost's samples (looked for
   about the last one found, then along the whole path). Shown with `splits`, from the go to the finish, within 30 m of
   the ghost's path. Autopilot against `drive-tanner-corolla.bin`'s ghost on track-54_E: +1.87 s at 12.6 s, the ghost
   about 28 m up the road at 53 km/h.
-- The dial's rim flashes amber at 6 Hz and the gear is lit from the upshift point (SHF1's for the gear, else 5500
-  rpm), in place of the lamp dot over the dial (ours, 2026-11-12). The frame rate (`--fps`) is a pill at the top
+- The dial's rim flashes amber at 6 Hz and the gear is lit from the upshift point (CAR1's for the gear, else 5500
+  rpm), in place of the lamp dot over the dial (ours, 2026-11-12). It has a mark at each 1000 rpm and no rpm number, the
+  speed large under the gear (2026-12-28). The frame rate (`--fps`) is a pill at the top
   right like the distances'. The camera's name is not shown (`Part::View` dropped 2026-11-12, retired like `g`).
+- The pause menu (`hud::pause`, its pages and the result's buttons all on `hud::menu`; 2026-12-28): a panel down the left
+  side with the stage, the car, the time and the share driven over the rows, those that cannot be chosen left out. Up and
+  Down pick, Left and Right change a value, Enter / South selects, Escape / East goes back; the pointer does all of it. A
+  question (Restart, Retire, Exit) is two rows, up and down only, and starts on Cancel when it ends the drive. The hints
+  name the keys of what was used last (`menu::Device`). The restart key is held 0.6 s while driving. It has the whole
+  window, a triple's centre screen, and on a screen wider than 16:9 its rows stand in by a quarter of the extra width
+  (110 points at 21:9): in the HUD's 16:9 middle its panel had a hard edge on the view and dimmed only the middle.
 - The pause menu's HUD page (`hud::hud_page`, after Camera; user decision 2026-11-12: set while driving, not in the
-  launcher): Size, Part (all ten), Shown, Reset (places and size; what shows stays) and Done. The pointer picks the
-  part under it and drags it to its place, kept on the screen (user decision 2026-11-12, in place of Across and Down
-  rows; the split times move with the clock, the pedals with the dial; not tried with a mouse in a window, only
-  `hud_page`'s tests). While it is open the HUD shows a sample with something in every part and the picked part
+  launcher), a small panel on the view: Size, Part (all ten), Show this part, Reset (places and size; what shows stays)
+  and Back. The pointer picks the part under it and drags it to its place, kept on the screen (user decision 2026-11-12,
+  in place of Across and Down rows; the split times move with the clock, the pedals with the dial). While it is open the HUD shows a sample with something in every part and the picked part
   outlined. Each change, and a drag when the button is let go, is written at once to `[launcher] hud_hide`,
   `hud_show`, `hud_scale` and `hud_layout`; the launcher rereads them when the viewer exits and passes them on, and
-  has no control of its own for the layout or the size. `viewer --screenshot --pause-menu dde` draws it.
+  has no control of its own for the layout or the size. `viewer --screenshot --pause-menu uuuuue` draws it.
+- The pause menu's Sound page (`hud::sound_page`, after HUD, with the drive's sound on; 2026-12-28): a slider for each volume
+  ([sound.md](sound.md) "Volumes"), Reset to 100 % and Back, by the keys, the pads or the pointer. The last seconds of the
+  drive play over and over while it is open. Written like the HUD page's; the launcher has the same sliders. Tried in a
+  sealed window with X key presses and ALSA's null device, and with the pointer. `--pause-menu uuuue` draws it.
 
 ### RBRHUD gauges
 
-Data in `rbr_formats::rbrhud`, drawing in `rbr_render::dials` (toggle: `dials`); check
+Data in `rbr_formats::rbrhud`, drawing in `rbr_render::dials` (always on, user 2026-12-28; `viewer --no-dials` for comparisons); check
 `rbr-formats/tests/rsf_data.rs` (every sprite and font the configs name is in its atlas).
 
 - A car copied into ReRBR's own folder has no `Plugins/RBRHUD` beside it: its gauges come from the game install's,
   read in place (`load_dials` in the viewer's `scene.rs`; the M3 E36 GrpA drew none before, 2026-11-01).
+- Ours: a model folder may carry its own gauge, `Cars/<car>/gauges/` as one variant (`rbrhud::OWN`,
+  [docs/cars.md](../docs/cars.md)), for a digital dash. A gauge installed for the car in RBRHUD comes before it.
 
 ### Needle meshes (ours)
 
 A model's `<model>_gauges.ini` beside its `.sgc` (`rbr_formats::car_gauges`, written by `rbr-dirt-rally`) names its needle
-parts, reading (rpm, km/h, bar over the air), range, pivot, axis and sweep; `rbr_render::needles` turns those interior
-parts each frame (`Playback::set_needle_motion`, model space before the pose), in the drive and the screenshot paths, with
-the same `dials` toggle. A recording without a live process has no rpm: its tach stays at rest.
+parts, reading, range, pivot, axis and sweep (the readings: [docs/cars.md](../docs/cars.md)); `rbr_render::needles` turns
+those interior parts each frame (`Playback::set_needle_motion`, model space before the pose), in the drive and the
+screenshot paths, with the same `--no-dials`. Water, oil, oil pressure and volts ease on the RBRHUD needles' default
+spring (`Needles::ease`), the others follow at once. A recording without a live process has no rpm: its tach stays at rest.
+The needles and the RBRHUD gauges read the same values (`dials::Values`): the oil from CAR1's engine, which
+only our car fills; without them, 95 °C and 4 bar while the engine runs.
 
 ## Launcher
+
+Drizzle selects heavy cloud, light rain, damp ground and no fog. Flurries keeps light fog. A saved mix with
+explicit fog keeps it (`drive_page::looks`, 2026-12-21).
 
 Pages and policy in `crates/rbr-launcher/src/` (`main.rs` doc: command line, weather rules, volumes, co-driver
 sources). Start runs the viewer with `rbr-standalone --live --boot` as child processes (`command.rs`).
 
+- ReRBR stands on its own (user, 2026-12-24): no RBR install and no NGP are normal, never a status or a warning. Without a
+  usable NGP 7.4.778 (`Form::find_ngp_problem`: no archive, or its DLL) the drives run on Experimental (Physical)
+  (`Form::drive_physics`), the saved choice kept for when it is there; only `--physics ngp` is then refused. What blocks a
+  drive (`Form::lacks`) is no car or no stage, with Get cars… or Get stages…. The launch footer names the physics.
+- The window's state goes in `App::exiting`, not after `run_app`: egui's clipboard thread uses the event loop's Wayland
+  connection as it ends, and closing the launcher crashed (#39, 2026-12-27; 3 of 3 closes under sway, none since).
+- Every setting is saved by one rule (`Form::save_changes`, each frame): what `Form::settings` gives is compared with what was
+  last written, so a new setting needs no save of its own. Not in the middle of a drag, while a text field has the keyboard
+  or for the place in an open browser. What the viewer or a page writes at once (the force feedback's strength and
+  smoothing, `[ffb_cars]`, `[ffb_load]`, `[camera]`) is kept from the file.
 - Settings > General > Physics offers NGP 7 (default) and Experimental (Physical). The launcher saves
   `[launcher] physics = ngp` or `physical`. `Settings::parse` migrates the former switch's `experimental`,
   `experimental-brush` and `experimental-path` to `physical`. Existing recordings retain their original profiles.
-  The panel links to `docs/experimental-physics.md`. A session override (`rerbr --physics NAME`) leaves settings
-  unchanged and runs the named profile, including `experimental` for the older model on NGP.
+  The panel links to `docs/experimental-physics.md`. A session override (`rerbr --physics ngp` or `physical`) leaves settings
+  unchanged.
   Developer profiles keep no championship results or school verdicts (`PhysicsProfile::keeps_championship`).
   Stage records, personal bests and circuit laps are kept per line (major.minor, a patch keeps
   them; `PhysicsId::line`) in their own folder of `SavedGames` (`SavedGames/physics/<profile>@<major.minor.0>/`, `rbr_standalone::saves`; the player's input filter is still
@@ -168,19 +229,20 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   one file per physics id, car class and road, `<player folder>/ghosts/<physics id>/<class>/<road>/Best_<map>.ghc`
   (`ghosts::best_ghost`), passed as `--best-ghost` for every physics. The old `GhostCars/Best_<map>.ghc` is no longer
   written; it lists as "Best (before classes)".
+- A ReRBR pack's car about to drive on NGP gets a word under its card on the Rally and Circuit pages: it is made for our own physics, with Try
+  it, which makes that the saved choice (`PhysicsProfile::suggests_ours`; user, 2026-12-26).
 - Experimental (Physical) drives [our physical car](physical-car.md). The command is the quick race's with `--physics physical` (and the car's
   group/year), the player's `--auto-gears` and `--clutch-help`, `--ffb-tyres 25` only with From the tyres on, the Car
   setup page's `--setup`; times, records, ghosts and replays are kept on its own line, labelled "ReRBR experimental
   x.y" (the old experimental's "ReRBR on NGP x.y", `PhysicsId::label`), and its championships on their own season line
-  (`keeps_championship`, `season_physics`). `PhysicsProfile::refusal` disables Start for a retail slot car (the footer,
-  as the other blockers). The sidebar shows the selected profile. The physical car boots the stage alone: the
-  command has no `--ngp-physics` and the NGP.dll check does not block its Start (`command.rs` `launch_args`); the readiness
+  (`keeps_championship`, `season_physics`). A retail slot car drives on it with NGP's archive (`PhysicsProfile::reads_ngp_archive`). The sidebar shows the selected profile. The physical car boots the stage alone: the
+  command has no `--ngp-physics` but for a retail slot car and the NGP.dll check does not block its Start (`command.rs` `launch_args`); the readiness
   (`Form::readiness`) asks for NGP's archive and DLL only for a physics but the physical car's, and the car list offers
   every pack and spec car without NGP (`ngp_offered`; the archive's slots only where NGP's archive has them, which the
   physical car refuses anyway).
 - The launcher offers no tuning of the brush tyre (user decision 2026-11-13; its Experimental tuning section, the
   `[launcher] tyre_tuning` key and the Drive page's note are gone; an older file's key is not read). `rbr-standalone
-  --tyre-tuning` stays for the tyre research ([tyre-model.md](tyre-model.md#experimental-tuning)).
+  --tyre-tuning` stays for the tyre research ([tyre-evidence.md](tyre-evidence.md)).
 
 - The game's quality settings and music are not offered (user decisions).
 - Sources (user decisions 2026-12-03, [sources.md](sources.md)): Settings › General lists the sources in the
@@ -215,9 +277,6 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   The summary ("On Tanner: <voice> calls LuppisV3 (182 notes)") shows under the voice.
 - Dropping files works on X11, Windows and macOS only: winit 0.30 has no drag and drop on native Wayland, so there Import
   says "Add files or folders" and does not offer it (`content::drop::no_drop`; user decision 2026-11-17, over forcing XWayland).
-- AC cars on Import (`content/kind/ac_car.rs`, after the track kind in `KINDS`): a car folder in a folder or archive is converted by
-  `rbr_ac_cars::add` into a spec car in `vehicles/<id>/` (`notes/ac-cars.md`, "Adding to the launcher"); Get more cars
-  has an AC Rally Central row.
 - One Add for downloads (user decision 2026-11-16; `content/`): files dropped on the window, or "Choose files…"/"Choose
   folder…" on Import, are opened as a file tree (`content/source/`: folder, zip, 7z, split 7z, NSIS
   installer, plain file, tried in `SOURCES`) and each kind (`content/kind/`, one module each, one line in
@@ -232,7 +291,7 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   every later one fails its CRC (sevenz-rust2 0.24 does not skip them itself);
   NGP car pieces (physics, model and banks dropped together) as one `car_packs::Download`; NGP's package to
   `NGP 7.4.778/`; a disc image is offered for import on the Sources list; a car skin to its car (`content/kind/skin.rs`, below).
-  Refused with the reason: `.rar`, non-NSIS installers, encrypted stages, a lone model or banks, anything else. The
+  Refused with the reason: non-NSIS installers, encrypted stages, a lone model or banks, anything else. The
   Downloads folder is not scanned (user, 2026-11-18): only what is dropped or chosen is added. Links: RSF's stage download, BTBfin, RBR Czech's
   stage list (its installers are read, never run).
 - Classic stages (`content/kind/classic/`): RSF-shaped folders (`Tracks<id>.ini`) or loose `track-<n>_<L>.*` files
@@ -250,15 +309,18 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   RBR Czech installers: Peklo, Pribram (O variant left out) and Sturec added, Manukau refused as encrypted.
 - NGP: only 7.4.778 is read (`notes/ngp.md`). Settings' "Download NGP 7.4.778…" keeps its `NGP.dll` and
   `physics.rbz` in `<files>/NGP 7.4.778/` and writes no game folder, RSF's 7.5.779 or a plain 1.02 alike; the
-  sidebar's status area offers the download from every page, and with both NGP paths unset a kept copy is used
+  Physics panel and the first start's last step offer it as optional, and with both NGP paths unset a kept copy is used
   (`ngp_install::KEPT`; user decision 2026-11-03); `--download-ngp` too. No player path writes an existing game or
   RSF folder (audit 2026-11-03; the DVD import writes only into `<files>/sources/`), and the Sources list says so; with no `HOME`/
   `APPDATA` the player's folder falls back to the launcher's own folder (`home::dir`).
 - First start (user decision 2026-12-05, `welcome.rs`): three steps in the redesign's look, centred, no sidebar:
-  1 Your files (the files' folder with Change…), 2 Your game (the install found as the primary choice, then Add
-  folder, the DVD image, no game; `sources::ui::Panel`'s pieces), 3 Ready to drive (`Page::Welcome` on the form:
+  1 Your files (the files' folder with Change…), 2 Richard Burns Rally, optional (the install found as the primary
+  choice, then Add folder, the DVD image; `sources::ui::Panel`'s pieces; Continue without it), 3 Ready to drive
+  (`Page::Welcome` on the form:
   Settings' `readiness_panel` plus a missing program, which no row covers; Start driving, or Finish later to
-  Settings). A saved list that does not load opens on step 2 with why. Get cars… stays on step 3; the cars offer
+  Settings). While there is no car or no stage step 3 leads with the starter set, the Golf and the Playground
+  (`catalogue::STARTER`, `Form::starter_ui`), in one download through the gallery's `get_packs`; a list that cannot be read
+  has Try again. A saved list that does not load opens on step 2 with why. Get cars… stays on step 3; the cars offer
   and the gamepad's Controls offer wait until it is left. Shots: `first-start*.png`.
 - Files' folder moved (issue #11, `data_folder.rs`): Settings' footer and the first start's page have Change… (not
   with `RERBR_HOME`, nor while a drive runs). The platform's folder keeps `location.txt` naming the new one
@@ -273,8 +335,8 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   move to `/dev/shm` and back, `--screenshot` `data-folder-*.png`.
 - Shell (user decision 2026-11-18, the redesign; `pages.rs`, `sidebar.rs`, `theme.rs`, `kit.rs`): a 220 px sidebar
   in place of the tab rows and the status bar. Drive (Rally, Circuit, Championship, School), Library
-  (Cars and Stages with their counts, Co-drivers, Replays (user, 2026-11-18)), a status area (game folder found, Experimental physics, the
-  readiness issue with its fix button, the status text, the update link), then Import and Settings. Settings' General, Controls and Graphics & sound are a segmented
+  (Cars and Stages with their counts, Co-drivers, Replays (user, 2026-11-18)), a status area, empty while all is well (a game folder that is
+  gone, the readiness issue with its fix button, the status text, the update link, the packs' notices), then Import and Settings. Settings' General, Controls, Display, Graphics, HUD and Sound are a segmented
   control under the page title; the sidebar item opens the last of them (`Form::last_pages`, indexed by
   `pages::Section`). Car setup is in no group: `Form::open_setup` records the opener (`setup_from`) for its back
   link; the Cars inspector's Setups › Manage… opens it for that car (`Form::open_car_setup`, `setup_car`) without
@@ -289,12 +351,12 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   `KINDS`, so a new kind adds one), and the DiRT Rally card (`dirt_page.rs`, also the top row of Get more stages:
   `notes/dirt-rally.md` "Launcher import")) takes every drop; on another page the result is a toast (`Add::toast`, `kit::toast`) linking to Import. Open in
   Stages shows the stage in Library › Stages (`StagesPage::show_stage`); a disc opens Settings › General's Sources list offering its import.
-  Geist and Geist Mono are bundled (`assets/fonts`, OFL), egui's fonts stay as fallbacks for
+  Geist and Geist Mono are bundled (rbr-render's `assets/fonts`, OFL, shared with the HUD and the menus), egui's fonts stay as fallbacks for
   ★ ⚠ ▼ ↵. Default window 1280×760.
 - Window sizes (`responsive.rs`, 2026-12-02): the window's smallest size is 1024×640 (`MIN_WINDOW`, default 1280×760);
   the pages are made for that up to 2560×1440, nothing smaller or ultra-wide. Columns follow the width: `flow` puts as
   many scrolling columns of at least `COLUMN` (300) as fit, the groups in order (Rally and Circuit: 3 at 1280, 2 at
-  1024), and goes last in a body; `stacks` is the two-pane version for pages with content below (Controls, Graphics:
+  1024), and goes last in a body; `stacks` is the two-pane version for pages with content below (Controls, Display, Graphics:
   side by side from 1280, stacked at 1024). Pages with panes of their own (Cars and Stages browsers, Times,
   Championship, Car setup) narrow or stack them below ~900 to 1000 points; the browsers' inspector is 380 from a 1000
   wide body and 0.36 of it below. `rerbr --screenshot DIR --screenshot-size WxH [--screenshot-only TEXT]` draws the
@@ -312,18 +374,31 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   2026-11-18). Rally: Car (card, Gearbox,
   Setup with Edit…), Stage (card, Ghost, Car damage; no favourites' chips under the cards, user 2026-11-18), Conditions (Weather Stage's own / Custom, Sky look with Adjust…, Time of day with the sun arc, then Road and
   tyres). Circuit: Session (Length, Pace notes, Damage) and Conditions with Road and tyres folded into one row; the best lap
-  panel keeps sectors and car. School: both courses in one list (grades as pips, double-click drives), the lesson's brief,
+  panel keeps sectors and car. On the physical car (2026-12-23): Air temperature (`air_temp`; Auto is the
+  stage's, `air.rs`, with the road's under it), the tyres by compound (`PhysicsProfile::tyre_label`) and Tyre warmers (`tyre_start`: Cold, 35 °C
+  by default, 60 °C; not on the snow tyre), Rally's and Circuit's. A championship's stage card shows its air and road and picks its
+  tyre by them (`tyre-catalogue.md` "Stage temperatures"). School: both courses in one list (grades as pips, double-click drives), the lesson's brief,
   cone guide, times and Car on the right. The browsers still draw in the old padding (`Form::browser_frame`).
 - Settings and Co-drivers pages (2026-11-18, the redesign; `settings_page.rs`, `controls_page.rs`, `graphics_page.rs`,
   `codriver_page.rs`): grouped row panels (`kit::panel`, `Rows::row` / `switch_row`), two columns under the Settings
   tabs, each page scrolling (`kit::body`). General: status rows (✔, or ⚠ in the warning colour with its fix button) for
-  the folder, NGP, cars and wheel (named from `ControlsPage::pad_names`); the Experimental group is main's three switches
+  cars, stages and wheel (named from `ControlsPage::pad_names`); the Experimental group is main's three switches
   (force feedback from the tyres, engine, brush tyre), each with its help and "What is this?" link; Advanced
   collapses; the files folder and its Open link are the pinned footer. Controls: every action a row ("Not set" + Bind,
   or the input as a button that rebinds, a live meter, Clear), gears each their own row, aids/head gasket/force
-  feedback as switch rows. Graphics & sound: Display, Camera and HUD on the left, Quality and Sound on the right.
+  feedback as switch rows. Display, Graphics and HUD are tabs of their own (user, 2026-12-28). Display
+  (`display_page.rs`): the window, frame rate and HDR, then Camera on the left; Screen on the
+  right, on the same page as the field of view slider its Manual hands over to. Graphics: Quality on the left; Rendering, what the
+  presets leave alone (render scale, motion blur, upscaled textures), on the right. HUD (`hud_page.rs`): its parts, the FPS
+  counter and the speed unit on the left, Pace notes on the right. The performance log is in General's Advanced. Sound, its own
+  tab (user, 2026-12-28; `sound_page.rs`): the volumes on the left, speakers or headphones on the right.
   Co-drivers: voice (grouped by source) with Preview, Call ahead with −/+ (0.25 s) beside the 0.05–15 s drag value,
   the notes summary, installed packs with Remove, and the Get more modal link.
+- Controls → Gamepad → Configure… opens stick steering (`controls_page/gamepad.rs`, `notes/steering-input.md`).
+  The response plot shades both deadzones and follows the bound stick or a draggable manual input. Forward speed
+  and slip are simulated. Steering feel picks Direct, Balanced or Smooth; Custom shows for the player's own values.
+  Advanced settings (open from the start on Custom) add turn and return times, speed fade, the shared slip release
+  angle and the available-lock chart. Leaving Controls closes the page. Only the steering settings are saved. Gamepad and Keyboard steering reset separately.
 - Keyboard (2026-11-03, groups 2026-11-18): Ctrl+1..3 (Cmd on macOS) open the Drive, Library and Settings groups at
   the page each was left on, Ctrl+Tab / Ctrl+Page Down the group's next page, with Shift or Ctrl+Page Up the one
   before (`Page::shortcut`; nothing from Import or Car setup); Tab, Shift+Tab and the arrows move egui's focus, Enter or Space
@@ -358,13 +433,26 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   second and opens everything again in the same context when it shows up (`Input::find_missing`).
 - The menus' gamepad (`rbr_input::gamepads`, 2026-11-12): SDL3's gamepads on every platform in place of gilrs: the
   d-pad, South and East of each, polled once a frame (18 µs on Linux), a held d-pad repeating after 400 ms every
-  80 ms (a uinput pad: Down at the press and again from 400 ms, Select and Back once a press). A wheel SDL has no
-  gamepad mapping for moves nothing.
+  80 ms (a uinput pad: Down at the press and again from 400 ms, Select and Back once a press).
+- The menus from the wheel (`Input::menu`, `nav::Held`, 2026-12-25): the d-pad of any device that is no gamepad, gear up
+  selects and gear down goes back, whatever they are bound to; the menus' second hint line says so when both are bound and
+  there is a d-pad. A paddle held into a menu selects nothing, one pressed in it changes no gear, and for 1 s after a menu that
+  came up by itself (results, a lost device) they do nothing. A d-pad that reports as buttons moves nothing. Tried in the
+  viewer with a uinput wheel and an Xbox 360 pad.
 - Update check (`update.rs`, 2026-11-05): one request at the window's start to the GitHub releases API (published
   releases only; `release.yml` makes drafts), the highest `v*` tag above `CARGO_PKG_VERSION` (semver order). Its
   release notes open in a popup once per start (2026-12-11), drawn from a small Markdown subset (headings,
   paragraphs, items, table rows; bold, code, links), with Download opening its page; the sidebar's status area keeps
-  a link that reopens it. No download, no setting; a failed check shows nothing.
+  a link that reopens it. No setting; a failed check shows nothing.
+- Update install (`update/install.rs`, 2026-12-25; Windows first, macOS and Linux later): Update and restart in the popup
+  downloads the release's zip (in parts, a stopped one goes on), unpacks it beside the programs in `.update/new`, moves
+  the old files to `.update/old`, puts the new ones in and starts the new launcher, whose start removes `.update`.
+  Windows lets a running program's file be renamed, not written over. A failed or cut-short swap puts the old files
+  back. Only files of the zip are touched. It is offered when the release has an `update.txt` signed with the pack
+  list's key (`scripts/sign-release.sh`; the key is not in CI, so a GitHub account alone cannot ship a program), the
+  build is `package.sh`'s (`RERBR_PACKAGE`) and its folder can be written to; not while a drive or an import runs.
+  Open: a real update on Windows. So far it is type-checked for Windows from Linux; one unit test, on a running
+  program, runs only on Windows (CI).
 - Stage pictures (Drive page, viewer loading screen; `rbr_render::stage_picture`, 2026-11-03): retail stages show
   the menu bank's (all 384 x 184); community stages show `rsfdata/images/stage_images/<id>.png` (what the RallySimFans menus show,
   1024 x 768), else their `<id>-*.dds` loading poster, the middle of either cropped to 384:184 so both kinds look
@@ -376,7 +464,7 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   train from the list's `cat`/`trans` (`RallyN` as `Rally N`, bare `A5`..`A8` as `Group A5`..;
   `car_packs::backfill`), so the browser classes and drive-filters them like the other pack cars.
 - Spec cars (ours, `<player>/vehicles/<id>/`, `catalog::add_vehicles`; the folder is defined in `docs/cars.md`): one folder per car, scanned like the
-  player's `tracks/` (no index file): `car.json` (the v2 spec: name, optional group/year, drive from
+  player's `tracks/` (no index file): `car.json` (the car spec: name, optional group/year, drive from
   `driveline.layout`, an `ngp` namespace required to start), exactly one model `Cars/<model>/<file>.sgc` (none:
   the retail stand-in; more: unavailable with the reason), at most one `AudioFMOD/<bank>.bank`, skins in the
   model's folder. Key `spec-<id>`; started as `--car-spec <folder>/car.json --car-model PATH [--car-bank PATH]
@@ -388,21 +476,14 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   from its core (`EngineParams::for_spec`: `engine.idle_rpm`, `rev_limit_rpm`, `turbo`, the name, group and year for
   the cylinders, `notes/sound.md`). Favourites, recent picks and
   `[launcher] car=` are by name, so two library cars of one name (a pack car and its spec) are ambiguous there.
-- Built-in cars (ours, `builtin_cars.rs`, `build.rs`): each `data/cars/<id>/` with a `Cars/` folder in the repository
-  (its `car.json` and everything under `Cars/`, nothing else; the Golf) is deflated into `builtin-cars.zip` in
-  `OUT_DIR` under `<id>/` and embedded in `rerbr` alone, with a version per car (a hash of its embedded file names and
-  bytes; `builtin-cars.txt`). The folder `vehicles/<id>/` is the game's copy of it and follows the binary: at the
-  form's load, before `add_vehicles` lists `vehicles/`, `builtin_cars::update` installs a car (staged in `.<id>.new`,
-  renamed in, the folder replaced whole) whenever the folder's `builtin-version` file is not this binary's version,
-  so a new build of the game brings its model and core, and a removed folder comes back. No settings key.
-  `--list`, `--command` and `--screenshot` (`Start::read_only`) install nothing. The embedded `car.json` is
-  our core alone, so on every load a built-in car whose installed file has no `ngp` namespace is filled
-  (`fill_missing`, peers loaded only then) from the NGP packs the catalog lists plus `<player>/cars/rsfdata/cars`
-  (the AC and DiRT Rally imports dropped), keeping the core as `ngp-car fill --keep-core` does
-  (`rbr_ngp_car::fill_keeping_core`), from the car's reference pack when installed (`REFERENCE_PACKS`: the Golf's
-  `VW Golf II GTI 16V GrpA`) else the nearest; with no packs the file stays and the car lists with the missing
-  namespace's reason. In the car browser it is its own source, "Built in" (`Source::BuiltIn`, by the folder's name),
-  and has no Remove.
+- Our own cars are packs (`official/`, `docs/packs.md`); the launcher holds none. A pack's `car.json` is our core alone, so on
+  the form's load a car that ReRBR installed and that has no `ngp` namespace gets its `ngp.json` laid over the nearest
+  (`ngp_fill.rs`, `notes/ngp-fill.md`; packs loaded only then) of the NGP packs the catalog lists plus `<player>/cars/rsfdata/cars` (the
+  AC and DiRT Rally imports dropped), the core kept; without the file or with no packs it stays as it is and the car lists with
+  the missing namespace's reason. `--list`, `--command` and `--screenshot` (`Start::read_only`) fill nothing.
+- Copies of the cars earlier versions had built in: `vehicles/<id>/` with a `builtin-version` file (`official::COPY_STAMP`). They
+  drive as they are, as version 0 of the pack of that id, so the catalogue's pack is an update; the first load with that pack
+  installed removes the copy (`official::drop_replaced_copies`), never a folder without the file.
 - gvrc.de's list (6.175) gives 102 NGP cars, all 22 classes, ~1.5 GiB; all 102 add with their own model and drive
   headless (20000 steps on track-10_O) from retail data and gvrc's NGP alone, no RSF (2026-11-07). A physics zip's
   pack is the folder holding `common.lsp`; folders beside it are dropped (the Fiesta Rally2 and i20 N Rally2 zips
@@ -438,7 +519,9 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   of files over the model folder's by path (`textures/*.dds`, shader settings: `Data::with_skin(model, dir)`, retail cars
   too). Listed: the player's `skins/<car key>/<skin>/` (imported) and a community car's own `Cars/<model>/skins/*`
   (RSF's, read only); none for a stand-in model. The pick is ours, per car key (`car_skins = key:skin|...`, `none` =
-  the model's own textures); unset leaves RSF's `.rsfconfig` selection (never written) and retail's own textures. It goes
+  the model's own textures); unset leaves RSF's `.rsfconfig` selection (never written) and retail's own textures. A model with
+  `skins/stock/` lists its own textures as "Heritage" and that skin as "Stock" (`docs/cars.md`), others as "Default" and
+  "Original textures". It goes
   to the viewer as `--car-skin DIR|none` (`car_pack::Flags::skin`, wins over `.rsfconfig`; not to `rbr-standalone`) and to
   the turntable preview. Import takes a `.zip`, `.7z` or folder (RBR Skins Center's, RSF's exports; the Add's sources):
   each shallowest folder holding `textures/` becomes a skin, named for the archive (several in one archive: for their
@@ -451,11 +534,17 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   `Zasada_Rally3`; no real Skins Center archive yet (links are Mega/Drive, not fetchable here).
   The cars added from gvrc.de keep their model in the files folder's `Cars/<model>/`; of 99 only one has a `skins/`
   folder (a stray `.rar`, no skin folder), so they offer imported skins only.
-- Setups (`setup_page.rs`, 2026-11-04): the Drive page's Setup field picks the default or any saved setup of the car,
-  the stage surface's first, then the other surfaces' (labelled), then those of no known surface (user decision
-  2026-11-04); the pick is kept per car and surface (`[setup]`, `<surface> <car> = <name>`, `<other surface>/<name>`
-  for another surface's; `/` is not allowed in a name). Values load over the stage surface's defaults. The Car setup
-  tab is the manager (open, edit, save, delete; saving keeps it for the stage's surface and drives with it). A spec car (`vehicles/<id>/car.json`) has the page too: its defaults and ranges are the files of its `ngp` namespace (`setup_page::spec_setup`, through `rbr_ngp_car::export`), its setups are `setups/<vehicles folder>/`, and `--setup` reaches the spec's core on the physical car (`rbr_ngp_car::player`) and NGP's boot as for a pack car; a spec car with no namespace (our Golf as the repository has it) has no NGP setup page: its Physical page lists the spec's own `setup` ranges (`setup_page::physical`), and the catalogue lists it with `Car::no_ngp` (listed by `catalog::ngp_offered`), which every profile but the physical car refuses before the start (`PhysicsProfile::refusal`; on the Drive page's blocker, the circuit, school and championship starts alike). Ours, every car: `<files>/setups/<car>/<surface>_<name>.lsp`
+- Lamp pod (`car_skins.rs`, 2026-12-25): a row under Skin, At dusk, Always or Never, for a car whose model has an
+  extra-lights option (`rsf::night_options`). One choice for all cars (`light_pod = auto|on|off`), to the viewer as
+  `--light-pod` when not `auto`. The turntable shows the model as installed.
+- Setups (`setup_page`, 2026-12-21). Rally, Circuit and Cars → Manage use the selected car spec. The stage's
+  spec choice is shared between physics models. The named setup is remembered per car, spec and model
+  (`[setup]` for NGP, `[setup_physical]` for Physical, `<surface> <car> = <name>`). Each model lists only its own setups (user decision 2026-12-22): Physical ours in `.json`,
+  NGP the `.lsp` ones; an NGP setup picked on Physical before reads as the default. Picks from other specs use `<surface>/<name>` and apply their values
+  over the selected spec.
+  Only the editor's own files on this spec allow overwrite and deletion. Save as… creates and selects a copy.
+  Drafts stay in memory across switches for the session. Start uses the saved values. A failed read shows
+  the default with a warning (`setup_page::tests`, `settings::tests`). A spec car (`vehicles/<id>/car.json`) has the page too: its defaults and ranges are the files of its `ngp` namespace (`setup_page::spec_setup`, through `rbr_ngp_car::export`), its setups are `setups/<vehicles folder>/`, and `--setup` takes them as a pack car's; a spec car with no namespace (our Golf as published) has no NGP setup page: its Physical page lists the spec's own `setup` ranges (`setup_page::physical`), and the catalogue lists it with `Car::no_ngp` (listed by `catalog::ngp_offered`), which every profile but the physical car refuses before the start (`PhysicsProfile::refusal`; on the Drive page's blocker, the circuit, school and championship starts alike). Ours, every car: `<files>/setups/<car>/<surface>_<name>.lsp`
   (`<car>`: the pack's folder name, a retail car's physics folder such as `c_xsara`; user decision 2026-11-04), RSF's
   naming, so a file copies into the install's `SavedGames/<pack>/` as it is. Read only: a pack car's install `SavedGames/<pack>/`
   and `rsfdata/setups/<pack>/` (RSF's `<id>_d_<surface>.lsp` copies of the defaults skipped; RSF install 2026-11-04:
@@ -468,8 +557,14 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
 - Car setup page on the Physical profile (`setup_page/physical.rs`, 2026-12-18, ours; the NGP and experimental profiles keep
   the page below): the car's adjustable values by core path, in groups (Springs, Dampers, Anti-roll bars, Ride height,
   Alignment, Tyres, Brakes, Differentials, Steering and gearing), a row each with −, the number, + and, where it differs, the
-  default and ↺; the header is the picker (the Drive page's), Save / Save as… / Revert / Default values / Delete…. The
-  values are the spec's own `setup` ranges, else its namespace's import's (`rbr_ngp_car::import` of `export`), the core paths
+  default and ↺. The section list counts differences from the default, with Changes showing just those rows.
+  Test drive (both editors, `Form::test_drive`) drives the values as edited, saved or not, on the installed Playground
+  (the pack `playground`'s stage, else a free roam stage named so, a local build; none: the button is off and says
+  where to get it), good weather, on the spec being edited, and leaves the selected stage, car and setup as they are.
+  Narrow windows use a section menu and collapsible figures. Both editors use `setup_page/header.rs` for the
+  picker, Save, Save as…, Revert, Reset to default and Delete. A spec's setups beside its `default-<surface>` ones (the
+  `Circuit` of our cars) are listed first, read-only (`Source::Car`), on this page's profile only; the
+  player's setup of the same name takes the place of one. The values are the spec's own `setup` ranges, else its namespace's import's (`rbr_ngp_car::import` of `export`), the core paths
   only (an `ngp:` key is not shown), the value shown the resolved car's (core, surface variant, default setup; an optional
   `tyre_pressure` the car leaves out shows the catalogue type's reference and is saved when edited); a range widens to hold
   the default, a default far outside (past half the range) has no row, a range
@@ -483,21 +578,23 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   spec's setup param may list discrete `values` (`SetupParam.values`, filled by `rbr-ngp-car` from the rows
   `FinalDriveOptionsMin..Max` x `DropGearOptionsMin..Max` select, per surface where the options file differs): the page shows
   it as a choice (−/+ step through the list, the car's own value among them, a set within 0.5 % of it standing for it (G); one
-  set is no row): the final drive (90 of the 102 RSF packs offer 2 to 3 sets; the Fiesta Rally2 one, so no row; the Golf's
-  are its own 3.667, 4.410 and 5.331, the reference pack's drop rows, so shorter sets than its own). A spec with no list has
+  set is no row): the final drive (90 of the 102 RSF packs offer 2 to 3 sets; the Fiesta Rally2 one, so no row; our
+  cars' lists are their own, and NGP's page offers two or three of them, `ngp-fill.md`). A spec with no list has
   no final drive row. `meta` is the table that names a path (group, label, unit, scale):
   springs and bars N/mm, dampers N s/mm, ride heights mm, camber and toe degrees, pressures kPa, brake pressure bar, a front
   brake share %, diffs N m and %, steering wheel lock degrees; an unknown path shows raw in SI. Left and right are separate.
   A core that states camber or toe as an axle's degrees (the Golf) lists those fields (camber ±half the garage's range, at
   most 5°; toe ±1.5°, step 0.05° (G)), a core that states its brakes by total torque and front share lists the share (±10 points
   (G)) in place of the line pressures. Saving writes `setups/<car>/<surface>_<name>.json` (`rbr_car_spec::car::Setup`); Start
-  writes the setup it drives with to `setup-current.json` and passes `--setup`. `.lsp` files stay listed (ours, RSF's, earlier)
-  and are read through `rbr_ngp_car::player::with_player_setup`; the NGP page lists no `.json`. `--screenshot` writes `setup-physical.png` and `setup-physical-changed.png`.
+  writes the setup it drives with to `setup-current.json` and passes `--setup`. `--screenshot` writes `setup-physical.png` and `setup-physical-changed.png`.
   A right column, "Car figures" (`setup_page/figures.rs`, Physical page only), shows the default setup's figures beside
   the edited one's, differences orange: front and rear ride frequency, front roll stiffness share, CG height, static
   stability factor; the set brake front share against the ideal at 0.6, 0.8 and 1.0 g and "rear locks first above X g"
   (`Figures::rear_locks_first_above_g`, "any braking" where the set share is under the static weight share); the speed at
-  the limiter per gear, km/h. They are `rerbr_car_physics::figures::of_spec` of the spec with the edited setup laid over it
+  the limiter per gear, km/h. Above them the wheels as they stand at rest (`charts::stance`: camber to the road from
+  behind, drawn 4x, toe from above, 20x, the default outlined), and caster, kingpin angle, trail and the bump and droop
+  travel left as rows (`Figures::wheels`). The camber and toe rows hold at the linkage's reference pose, so the car at
+  rest differs (Golf on tarmac, front -1.75 set: -2.54 at rest, 21 mm into the travel). They are `rerbr_car_physics::figures::of_spec` of the spec with the edited setup laid over it
   (`with_spec_setup`), built as the drive builds it (catalogue tyres by `catalogue::sized`, shared with `rbr-standalone`'s
   `catalogue_tyres`, the surface's default tyre kind, the realistic engine), on a thread, only when the edited setup
   changes (the newest after the one running); a failure shows "No figures: <reason>", a panic is caught. A compute takes
@@ -506,9 +603,7 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   settle ~10 ms). The calibration is a pure function of the engine's params, so it is kept per process
   (`realistic::calibrated`) and later builds of the car (the edited setup's, the closeness tests' scenarios) take it
   (6 ms); `notes/engine-model.md`.
-- Car setup page layout (`setup_page/`, redesign 2026-11-18, ours): three columns under the title (back link to the
-  opener, car · stage) and the setup header (picker, compare-free buttons Save / Save as… / Revert / Default values /
-  Delete…, prompts as before). Left (240): a small overview of the car from above (`board::overview`, parts pick the
+- The NGP editor (`setup_page/`) has three columns below the shared header. Left (240): a small overview of the car from above (`board::overview`, parts pick the
   area; bar weight = anti-roll stiffness, diff fill = locking torque, disc glow = brake share, outlined orange where
   their own values differ) over the category list (`board::list`: name, leading values, count badge, tooltip on what
   the values mean). Centre: the selected area's editor, scrolling. Right (260): "Compared with" (default, as opened or
@@ -522,7 +617,7 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   left-foot threshold, which say what `rbr_physics::vcu::locks` does. `--screenshot` also writes
   `setup-changed-<n>.png` with some values stepped.
 - The setup page's hints against the physics (2026-11-12; the code, and the i20 on the pads with one value changed,
-  `notes/tyre-model.md` "Setup's reach"). Camber: the value is the axle's tilt on its strut and runs against the camber
+  `notes/tyre-evidence.md` "Setup's reach"). Camber: the value is the axle's tilt on its strut and runs against the camber
   (a degree more of it leans the top 0.96-1.16° further in; the i20, Fiesta Rally2, quattro A2, Escort Mk II and the
   slot cars 0 and 5 alike), so the hint says so and the diagram draws each wheel's lean against the compared setup's
   upright outline: the camber itself needs the strut's lean at the ride height, which the launcher does not have.
@@ -546,7 +641,7 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   (`class_cars`); the detail panel's Source row says which copy it is.
 - Force feedback (2026-11-08): the Controls page says what Strength does ("how heavy the wheel feels, for every
   car"), the global row reads "Sensitivity for cars without their own", and a listed car's sensitivity says on hover
-  how often the wheel maxed out at it over the car's tracked load on that surface (20 s or more, `[ffb_load]`,
+  how often the wheel maxed out at it over the car's tracked load on that surface (60 s or more, `[ffb_load]`,
   `ngp.md` "Force feedback"), with a caption to adjust in the pause menu while driving. The strength is written to the
   file on change; the save carries `[ffb] strength`, `[ffb_cars]` and `[ffb_load]` over from the file, and the form
   reloads them when the viewer exits. `--ffb-sensitivity` is unchanged. Smoothing (2026-11-12; off, or 1-10 ms,
@@ -567,22 +662,23 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   / slower than the real car." then "Soft lock at Z° each way.", "Full lock at your wheel's end." or "The wheel stops
   there (as far as it turns)." Checked in the page's capture (`--screenshot`, Wheel stops itself, per car up to 900).
 - The pause menu's Force feedback page (`hud::ffb_page`, with a wheel, once FFB1 says the surface): Sensitivity (the
-  car's percentage), "Use suggested (X %)" (sets Sensitivity on the player's select; shown with 20 s of load and a
+  car's percentage), "Use suggested (X %)" (sets Sensitivity on the player's select; shown with 60 s of load and a
   suggestion other than the sensitivity; "the most" at 500 %), Strength (every car, 0-100 % by 5, live through
   `Wheel::set_strength`, `[ffb] strength`), Smoothing (every car, off to 10 ms by 2, live through
-  `Wheel::set_smoothing`, `[ffb] smoothing`), the force model (2026-11-23, `ffb::Model`: Force "NGP 7" / "From the
-  tyres" (each car's own levers), and with the tyres' Road texture off / on;
-  Left/Right switch; `[ffb] tyres`, `surface`, the launcher's Experimental switches, re-read after the
+  `Wheel::set_smoothing`, `[ffb] smoothing`), the force model (2026-11-23, `ffb::Model`: on NGP's car Force "NGP 7" /
+  "From the tyres" (each car's own levers), and with the tyres' Road texture off / on; on the physical car, whose force
+  is no choice and so not shown (user, 2026-12-28), none; the launcher shows the same by the
+  chosen car model; Left/Right switch; `[ffb] tyres`, `surface`, the launcher's Experimental switches, re-read after the
   drive with the strength and smoothing; the viewer sends realtime FORCE with the bits, the standalone takes it in
   the clock or replay loop before the next frame, `Live::set_ffb_model`, with the command's texture weight or 1, and logs it; the wheel's linearity follows, `Wheel::set_linearity`), "Use the global sensitivity"
   (the car's own dropped)
-  and Done, with a line saying what the selected row does. Under them a 420×110 graph: the force at the percentage
+  and Back, with a line saying what the selected row does. Under them a 420×110 graph: the force at the percentage
   and the model's linearity (wheel force over steering load), the car's stored load on the surface plus this drive's as bars (square-root heights), the
   maxed-out region (force > 95 %) shaded. Then one status line (`load::advice`, in order: under 20 s drive more;
   maxed out 5 % or more, raise to the suggestion; below 0.7× it, raise (the usual cornering sits high in the range);
   above 1.4× it, lower or raise Strength; else good: the usual cornering at 0.53-0.78 of the force) and a
   guide: set Strength once, then Sensitivity per car until the wheel rarely maxes out. Nothing changes without the
-  player. `viewer --screenshot --pause-menu ddde` draws it (no wheel needed).
+  player. `viewer --screenshot --pause-menu uuue` draws it (no wheel needed).
 - Install findings are dated data, not code: RSF install (2026-10-29, 525 stage folders) resolves LuppisV3 on 511
   stages (477 as the newest-file rule did, 33 where a newer `_default` won, 15 `_default`-only keeping their own
   notes, one stray file); the note-set rule itself is `codriver_packs::set_files`.
@@ -591,21 +687,30 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   full history kept; `viewer --replay FILE [ARGS...]` watches it again). The file holds the viewer arguments that
   drove and the stepping process's frame log (`rbr_recording::replay`); watching runs the drive's frames again
   from its last start, so a replay needs the same install, setup and profile, else it stops with a digest error.
+  A finished run is a replay of its own: a restart after the finish goes on in a new one of the same name with its own
+  start (`replay::start_next`, made by the viewer and named to the stepping process in RESTART's number), and keeps the
+  best ghost and the result first (`keep_finished_run`); a restart before the finish starts the same replay over.
   The setup is kept beside the replay (`.rrp.setup`, copied by `rbr-standalone --replay-out` from its `--setup`,
   read by `--replay` in its place): the header's `--setup` is the launcher's `setup-current.lsp`, which the next
   drive overwrites, so five of seven drives of 2026-11-15 differed at frame 0 until their setups were rebuilt.
-  Replays from before have no copy and run on `--setup`'s file. The physics is kept beside it too (`.rrp.physics`,
+  Replays from before have no copy and run on `--setup`'s file. A rally car's starting damage is kept likewise
+  (`.rrp.damage`, from `--damage-in`, whose file the next stage overwrites). The physics is kept beside it too (`.rrp.physics`,
   `profile@version`, written by `--replay-out`): `--replay` refuses another version, a patch included, and the
   Replays and Times pages disable Watch and Export for it. Replays from before have none and count as their
   profile's from before versioning (`replay::drove`): NGP's play, ReRBR ones do not (2026-12-11, user).
+  What the drive's stage and car files held is kept as well (`.rrp.fingerprint`, a `stage` and a `car` SHA-256;
+  `rbr-standalone`'s `fingerprint`): the stage's six files the physics reads (`col`, `dls`, `fnc`, `lbs`, `mat`, `trk`); the car's
+  `car.json`, its pack's `.lsp` files or its slot's folder in `physics.rbz`, with its `.sgc` model, and for NGP the archive's
+  `physics.lsp` and `tyres.lsp`. Folders and file names do not count, nor pictures and sounds. A replay on other files is played
+  all the same, since a model or a comment can change without the drive changing, but when a frame differs the error names
+  the files that changed. Costs 0.13 s of the start on the largest stage installed (183 MB).
   While watching there is no device input, pause menu or ghost saving: P or Space pauses, R starts over, the
   camera key cycles the views, V resets the mouse look, Esc closes. A replay screenshot (`--screenshot PNG
   --at N`) draws the Nth answer headless, the way a live screenshot draws the Nth payload: the replay
   runs back to back (`--replay-pace free`), not in lockstep (`--frames -` takes no `--replay` beside it);
   `--at-drive` takes no `--replay`. `rbr-standalone --live ... --replay F --replay-pace free --replay-trace OUT`
   writes each stepped frame's car and tyres as text (research, read-only; `replay_trace.rs`; with `--tyre-probe F
-  [--tyre-probe-every N]` the tyre frames as the autopilot's probe, `harness/replay_gg.py`). `--replay-tyre STEP:MODEL` (research) runs the replay checked to
-  STEP, then fits the tyre model MODEL (`ngp`, `brush`) afresh and runs the drive's inputs on uncompared.
+  [--tyre-probe-every N]` the tyre frames as the autopilot's probe, `harness/replay_gg.py`).
 - Championship layout (redesign, 2026-11-18): one setup screen (presets list left, the builder's Event / Rules / Length panels right,
   the itinerary editor in a collapsible section, a saved championship as a Continue bar with Abandon… behind a confirmation, the live
   summary and Start with its blocking reason in the pinned footer; no separate builder view, the first preset is selected on open).
@@ -619,7 +724,7 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
   page (`rally_page`) is gone from the launcher, and its saves in `SavedGames/pf<profile>.rbr` and the settings'
   `championship_*` keys and `[season]` section are no longer read (the files are left alone; the settings file drops the
   keys at its next save). The tab opens on the preset cards (Quick rally, Rally weekend, Short championship, Season; no Random, user 2026-11-18; the builder sets rallies, legs and stages), Continue first when
-  `SavedGames/championship-<profile>.txt` exists (carried damage in `.dmg`, the service's late penalty and the tyre in `.ini`:
+  `SavedGames/championship-<profile>.txt` exists (carried damage in `.dmg`, the service's late penalty, the tyre and its wear in `.ini`:
   `Event` keeps neither). A preset opens the builder (car through the car browser, `Target::Championship`, defaulting to the
   Drive page's; class = the car's group, only that class's cars fill the field, Field cars leaving models out; length, surface, time of day,
   weather, damage, skill level, team, difficulty Gentle/Club/National/Pro, adaptive, field, seed) beside a live summary
@@ -698,17 +803,21 @@ sources). Start runs the viewer with `rbr-standalone --live --boot` as child pro
 
 Form in `rbr-launcher/src/settings.rs`, folder in `rbr-launcher/src/home.rs`.
 
+- Rally and Circuit offer **Car spec** on tarmac maps, including mixed BTB stages. Selecting Gravel saves the
+  map number in `gravel_setup_maps`. The setup editor, automatic tyre choice and `--surface` follow the car spec.
+  Manual tyres, road materials, weather, school and championship keep their own choices. The circuit editor
+  follows the circuit even after the launcher restores the Rally map.
 - Quality keys (`graphics_page::Graphics`): `grass`, `windscreen`, `road_relief` (`--enhance relief`, on but in Low),
   `motion_blur` (`--enhance blur`, user decision 2026-11-11: an option, off by default), `wet_roads`, `detail` (`low`, `high` or `ultra`: "Lighting detail", Low, Normal or Sharper shadows; 2026-12-03), `cockpit_lighting` (`low` or `high`: "Cockpit lighting", `viewer --cockpit-lighting`; 2026-12-17), `mirrors` (`on`/`off`), `reflection_updates` (`1`, `2`, `3`, `off`: "Reflection updates", every frame, 2nd, 3rd, or no live reflections: the car reflects the probes baked at load and the mirrors are off; `viewer --reflection-rate`) and `reflection_resolution` (`50`, `75`, `100`: "Reflection resolution"; `--reflection-res`); with none of them set, the preset is the graphics adapter's (`Quality::for_device`, 2026-12-16: discrete High, integrated Medium, else Low), applied once the window has its adapter. Presets: Low our lighting at detail low (user decision 2026-12-03: was the game's look), no grass, wet roads, windscreen or mirrors, reflection updates off, 50 %; Medium every 3rd, 50 %; cockpit lighting low on both (user decision 2026-12-17); High every 2nd, 75 %; Ultra every frame, 100 % (user decision 2026-11-25; `Quality::graphics`). A file from before: `mirrors = 1|2|3` reads as on at that rate when there is no `reflection_updates`, `off` as off (`settings` tests). The preset box is not stored: it shows the preset the
   keys match, else Custom; presets leave `motion_blur` and the render scale alone (`Quality::over`). The soft car shadow and our tyre marks are always drawn (user decision 2026-11-19; the `contact` and `marks` names left `ALWAYS_ON` and the viewer 2026-12-03, `--enhance` still accepting and ignoring them); their saved keys are not read. Our lighting is the only look (user decision 2026-12-03: the retail look removed); the saved `lighting` and `cabin` keys are not read, and `--enhance` accepts and ignores `lighting`, `cabin`, `anisotropy`, `decals` and `water` (always on). A Low preset with nothing to add passes no `--enhance`. A saved `surfaces` (the removed scanned surfaces) is not read. `grass` is `off`, `light`
   or `dense` (`graphics_page::Grass`; the earlier `on`/`off` switch's `on` is not read, so it takes the default).
-- `perf_log` defaults off; on, the viewer logs with `viewer --perf-log <files folder>/logs` (`home::LOGS`, shown on the Graphics page).
+- `perf_log` defaults off; on, the viewer logs with `viewer --perf-log <files folder>/logs` (`home::LOGS`, shown in General's Advanced).
 - Every viewer start takes `--cache <files folder>/cache` (`home::CACHE`): the foliage shape test's marks kept between
   loads (`notes/renderer.md`, vegetation).
 - `present` (`viewer --present`) defaults to mailbox, vsync on macOS: Metal has vsync or immediate only, so the launcher
   offers those two there (`Present::OFFERED`) and shows a saved mailbox as vsync (2026-11-02). `max_fps` (`viewer
   --max-fps`, one of `FRAME_CAPS`, 0 none) is the Frame cap: uncapped held at the display's rate.
-- `hdr` (`viewer --hdr`, Graphics > Display > HDR) defaults off: the highlights past an HDR display's SDR white (macOS
+- `hdr` (`viewer --hdr`, Display > HDR) defaults off: the highlights past an HDR display's SDR white (macOS
   EDR; Windows and Linux HDR10 or scRGB since 2026-12-12; renderer note, `hdr` row). Offered on macOS; on Windows and Linux only with
   `RERBR_HDR=1` (experimental, `hdr_output::offered`, 2026-12-12: without it the row is hidden and the viewer ignores
   `--hdr`), its hint naming what it needs there (Windows: Use HDR on; Linux: a Wayland desktop with HDR on). On Windows and Linux, with
@@ -718,19 +827,19 @@ Form in `rbr-launcher/src/settings.rs`, folder in `rbr-launcher/src/home.rs`.
   screen says why (`hdr_output::choose`).
 - Fullscreen resolution (2026-12-17, issue #20): `fullscreen_size` (`native`, the default, or `WxH`) passes
   `viewer --resolution WxH` on a single screen. Offered: Native, then 2160, 1440, 1080, 900 and 720 lines below the
-  monitor's height at its aspect (`graphics_page::fullscreen_sizes`, labelled "1080p (1663 x 1080)"). The viewer
+  monitor's height at its aspect (`display_page::fullscreen_sizes`, labelled "1080p (1663 x 1080)"). The viewer
   fits it to the window's shape, at most the window (`rbr_render::stretch::fit`), draws the frame offscreen at that
   size (render scale a share of it), stretches it bilinear over the window and draws the HUD after at the window's
   size; triple and curved ignore it. Why: TAA and the post pass run at the frame's size, so render scale alone left
   5K at 28.5 ms against 1080p's 14.5 (scene 1920x1080 both, offscreen, M3 Pro); in the window, 3024x1890 TAA Low
   20.9 ms native, 8.2 ms at 1080p (1728x1080), about 5 ms at 720p. Unreal's secondary screen percentage is the same
   design. The stretched image's look is not yet checked by eye.
-- Triple screens (`viewer --triple`, Graphics > Triple screens): `triple` (off), `triple_diagonal` (27 in, 10-65),
+- Triple screens (`viewer --triple`, Display > Screen > Triple): `triple` (off), `triple_diagonal` (27 in, 10-65),
   `triple_bezel` (10 mm, 0-60), `triple_distance` (70 cm, 30-200), `triple_angle` (`auto` or 0-90, the side screens'
   turn), `triple_monitors` (left,centre,right names: with fullscreen, `--triple-monitors`, a window a monitor;
   unset or windowed: one window split in thirds). The FOV sliders set the centre screen's field of view; the true
   field of view readout takes a third of a spanned display's or the window's aspect.
-- Screen section (Graphics, `screen_page.rs`, Setup Single / Triple, Shape Flat / Curved for Single; modelled on the
+- Screen section (Display, `screen_page.rs`, Setup Single / Triple, Shape Flat / Curved for Single; modelled on the
   FOV calculator, 2026-12-01): `curved` (off) and `triple` (off) as before, triple winning when both are on, so an
   old file's `curved = on` loads as Single + Curved; `screen_diagonal` (34 in, 24-65), `screen_radius` (1800 mm,
   800-4000), `screen_distance` (70 cm, 30-200); curved adds `viewer --curved D,R,DIST`. `screen_aspect` (unset: Auto,
@@ -750,6 +859,19 @@ Form in `rbr-launcher/src/settings.rs`, folder in `rbr-launcher/src/home.rs`.
 - `[telemetry]` `udp = ADDR:PORT` (Settings page, Telemetry's UDP address; unset off): `rbr-standalone
   --telemetry-udp`, NGP's UDP packet ([ngp.md](ngp.md#udp-telemetry)). A value without a port after its last `:` is
   not read, sent or saved; the field warns while it holds one.
+- `[telemetry]` `simhub = ADDR:PORT` (the same page; unset off, 127.0.0.1:6778 when switched on): `rbr-standalone
+  --simhub`, SimHub's External Sim packet (`live/simhub.rs`: 734 bytes, layout 1.0, issue 18's definition), about
+  100 a second of drive time, 10 while paused, none in a replay. Gear, rpm, shift points, gears, water, oil
+  temperature (our car's; 0 for NGP's) and battery are the car's state's (CAR1), as the HUD's; the rest is NGP's packet's (`Packet`), for NGP's car and ours. The live
+  telemetry tests compare each packet with the HUD's records of its frame. Not sent (0, or -1 for not available):
+  steering wheel angle, oil pressure (the definition gives no unit), damage, slip, lock, lights, wipers, best time; a
+  circuit's lap time is the race time. Not tried in SimHub yet. Its
+  definition is `data/simhub/ReRBR.simdef`, rebuilt from the sender SimHub generated for issue 18 (the fields are
+  that struct's members in order; `GameSignature` is the CRC32 of the lower-case unique id, which four published
+  definitions and ours agree on; `TelemetrySignature` is the generated one). The launcher holds the definition and
+  registers it on Windows (`simhub.rs`; at the switch and at each drive): the file in the player's folder, its path in
+  `%LocalAppData%/SimHub/ExternalSims/Registrations/<unique id>.simlink` (SimHub's generated code and 8 of 10
+  published projects; its manual also says `.shlink`). Elsewhere it is copied by hand (README, SimHub).
 - Circuit page (`circuit_page.rs`, `notes/session.md`): the Drive page's twin for hotlapping, tab 2. It lists the BTB
   stages with `circuit = 1` (`Btb::circuit`, circuits only: the Drive page lists them as ones that cannot start, never
   takes one as its default, and its Start on one offers "Open Circuit") and the stages a scan on a thread finds to end

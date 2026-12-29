@@ -6,12 +6,12 @@
 
 use std::sync::Arc;
 
-use glam::{DVec3, Mat3, Quat, Vec3};
+use glam::{DVec3, Mat3, Vec3};
 use rerbr_car_contract::{BodyRead, CarPose, CollisionBox};
 
 use crate::find::lattice;
 use crate::scenery::Hull;
-use crate::MARGIN;
+use crate::{matrix, rotation, MARGIN};
 
 /// The spacing of the sample points along a hull's edges and over its faces, m (a guess, G): finer than the box
 /// lattice's (a half extent, 0.6 to 2 m), so that a face resting across a ridge of the ground, or a bumper's lip on a
@@ -264,7 +264,7 @@ impl BodyShape {
         BodyShape {
             template: template.clone(),
             origin: Vec3::from_array(pose.position),
-            axes: Mat3::from_quat(Quat::from_array(pose.orientation).normalize()),
+            axes: matrix(rotation(pose.orientation)),
         }
     }
 
@@ -285,14 +285,44 @@ impl BodyShape {
         self.origin + self.axes * self.template.samples[k]
     }
 
+    /// How squarely the face `p` (world, on the surface) lies on meets an object that pushes along `n` (1 head-on, 0
+    /// edge-on), taking the squarest of an edge's faces, and `p` moved a little onto that face, off its edges.
+    pub(crate) fn facing(&self, p: Vec3, n: Vec3) -> (f32, Vec3) {
+        const ON: f32 = 0.02;
+        const INWARDS: f32 = 0.05;
+        let (l, against) = (self.local(p), -(self.axes.transpose() * n));
+        let hull = &self.template.hull;
+        let on = |q: Vec3, (m, d): (Vec3, f32), within: f32| (m.dot(q) - d).abs() < within;
+        let Some(&face) = hull
+            .planes
+            .iter()
+            .filter(|&&plane| on(l, plane, ON))
+            .max_by(|a, b| a.0.dot(against).total_cmp(&b.0.dot(against)))
+        else {
+            // Inside the body: an object's corner that entered it.
+            return (1.0, p);
+        };
+        let corners: Vec<Vec3> = hull.vertices.iter().copied().filter(|&v| on(v, face, 1e-3)).collect();
+        let middle = corners.iter().sum::<Vec3>() / corners.len().max(1) as f32;
+        (face.0.dot(against), p + self.axes * ((middle - l) * INWARDS))
+    }
+
     fn local(&self, p: Vec3) -> Vec3 {
         self.axes.transpose() * (p - self.origin)
     }
 
+    /// How far the shape goes on from `p` along the unit `way` (world), m; none where that line misses it. `p` may be
+    /// outside: less than nothing where the shape ends before it.
+    pub(crate) fn goes_on(&self, p: Vec3, way: Vec3) -> Option<f32> {
+        const FAR: f32 = 20.0;
+        let (at, along) = (self.local(p), self.axes.transpose() * way * (2.0 * FAR));
+        let (_, end) = crate::wheel::within(at - along * 0.5, along, self.template.hull.planes.iter().copied())?;
+        Some((end - 0.5) * 2.0 * FAR)
+    }
+
     /// The shape as a hull in the world: its planes, vertices and edges moved, and its bounds.
     pub(crate) fn hull(&self) -> Hull {
-        let q = Quat::from_mat3(&self.axes);
-        self.template.hull.moved(q, self.origin)
+        self.template.hull.moved(&self.axes, self.origin)
     }
 
     /// Its world bounds with the query margin.
@@ -383,6 +413,7 @@ impl BodyShape {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Quat;
 
     /// A box's 8 corners.
     fn corners(half: Vec3) -> Vec<[f32; 3]> {

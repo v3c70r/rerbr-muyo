@@ -8,20 +8,22 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use rbr_formats::dds;
 
 use super::compute::Compute;
 use super::sim::{Facing, Work};
 use crate::atmosphere::Atmosphere;
-use crate::gpu_util;
+use crate::gpu_util::{self, FILTERING, STORAGE, UNIFORM};
+use crate::renderer::texture_entry;
 use crate::uploads::Uploads;
 
 /// Every sprite is resampled to this square, the size most of them have.
 pub const SPRITE_SIZE: u32 = 64;
 /// The particles' shader.
-pub(crate) fn source() -> String {
+fn source() -> String {
     format!("{}\n{}", include_str!("particles.wgsl"), crate::effects::HEADER)
 }
+#[cfg(test)]
+crate::shader_check::wgsl_builds!(the_particle_shader_builds, source());
 
 const MIPS: u32 = 7;
 
@@ -58,73 +60,6 @@ impl Sprites {
     }
 }
 
-/// Decodes BC1 or BC2 blocks into RGBA rows (BC3 through `texpresso`; plain RGBA as it is).
-pub(crate) fn decode_blocks(width: u32, height: u32, format: dds::Format, data: &[u8]) -> Option<Vec<u8>> {
-    let (w, h) = (width as usize, height as usize);
-    if format == dds::Format::Rgba8 {
-        return Some(data.to_vec());
-    }
-    if format == dds::Format::Bc7 {
-        return None;
-    }
-    if format == dds::Format::Dxt5 {
-        let mut rgba = vec![0u8; w * h * 4];
-        texpresso::Format::Bc3.decompress(data, w, h, &mut rgba);
-        return Some(rgba);
-    }
-    let blocks_x = w.div_ceil(4).max(1);
-    let block_len = format.block_len();
-    let mut out = vec![0u8; w * h * 4];
-    for (b, block) in data.chunks_exact(block_len).enumerate() {
-        let (bx, by) = (b % blocks_x, b / blocks_x);
-        if by * 4 >= h.max(1) {
-            break;
-        }
-        let (alpha, colour) = match format {
-            dds::Format::Dxt3 => (Some(&block[..8]), &block[8..]),
-            dds::Format::Dxt1 | dds::Format::Dxt5 | dds::Format::Rgba8 | dds::Format::Bc7 => (None, block),
-        };
-        let c0 = u16::from_le_bytes([colour[0], colour[1]]);
-        let c1 = u16::from_le_bytes([colour[2], colour[3]]);
-        let rgb = |c: u16| {
-            let r = ((c >> 11) & 31) as f32 * 255.0 / 31.0;
-            let g = ((c >> 5) & 63) as f32 * 255.0 / 63.0;
-            let b = (c & 31) as f32 * 255.0 / 31.0;
-            [r, g, b]
-        };
-        let (a, z) = (rgb(c0), rgb(c1));
-        let mix = |p: f32| -> [f32; 3] { std::array::from_fn(|i| a[i] + (z[i] - a[i]) * p) };
-        let four = c0 > c1 || alpha.is_some();
-        let palette: [[f32; 4]; 4] = if four {
-            let [m, n] = [mix(1.0 / 3.0), mix(2.0 / 3.0)];
-            [[a[0], a[1], a[2], 255.0], [z[0], z[1], z[2], 255.0], [m[0], m[1], m[2], 255.0], [n[0], n[1], n[2], 255.0]]
-        } else {
-            let m = mix(0.5);
-            [[a[0], a[1], a[2], 255.0], [z[0], z[1], z[2], 255.0], [m[0], m[1], m[2], 255.0], [0.0; 4]]
-        };
-        let bits = u32::from_le_bytes([colour[4], colour[5], colour[6], colour[7]]);
-        for py in 0..4 {
-            for px in 0..4 {
-                let (x, y) = (bx * 4 + px, by * 4 + py);
-                if x >= w || y >= h {
-                    continue;
-                }
-                let i = py * 4 + px;
-                let mut texel = palette[((bits >> (2 * i)) & 3) as usize];
-                if let Some(alpha) = alpha {
-                    let nibble = (alpha[i / 2] >> (4 * (i % 2))) & 0xf;
-                    texel[3] = f32::from(nibble) * 17.0;
-                }
-                let at = (y * w + x) * 4;
-                for k in 0..4 {
-                    out[at + k] = texel[k].round() as u8;
-                }
-            }
-        }
-    }
-    Some(out)
-}
-
 /// The next mip level of a square RGBA layer (2x2 box, alpha-weighted colour).
 fn halve(rgba: &[u8], size: usize) -> Vec<u8> {
     let half = (size / 2).max(1);
@@ -158,20 +93,6 @@ struct FrameUniform {
     fog_color: [f32; 4],
     fog_range: [f32; 4],
     light: [f32; 4],
-}
-
-/// A draw's read-only storage buffer at `binding`, for the vertex stage.
-fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::VERTEX,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
 }
 
 /// Ours: a particle takes the stage's ambient light and this much of its diffuse (sprites have no normal).
@@ -254,52 +175,20 @@ impl Pass {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("particles"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                gpu_util::entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, UNIFORM),
+                texture_entry(1, gpu_util::sampled(wgpu::TextureViewDimension::D2Array)),
+                texture_entry(2, FILTERING),
                 // The billboards and their sorted keys.
-                storage_entry(3),
-                storage_entry(4),
+                gpu_util::entry(3, wgpu::ShaderStages::VERTEX, STORAGE),
+                gpu_util::entry(4, wgpu::ShaderStages::VERTEX, STORAGE),
             ],
         });
         let shader = gpu_util::shader(device, "particles", &source());
-        let premultiplied = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        };
         let build = |lamps: bool, alpha: wgpu::BlendComponent| {
             let constants = [("LAMPS", f64::from(u8::from(lamps)))];
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("particles"),
-                layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("particles"),
-                    bind_group_layouts: &[Some(&layout), Some(effects)],
-                    immediate_size: 0,
-                })),
+                layout: Some(&gpu_util::pipeline_layout(device, "particles", &[Some(&layout), Some(effects)])),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_main"),
@@ -315,7 +204,7 @@ impl Pass {
                     },
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: Some(wgpu::BlendState { color: premultiplied, alpha }),
+                        blend: Some(wgpu::BlendState { color: wgpu::BlendComponent::OVER, alpha }),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -325,10 +214,7 @@ impl Pass {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: depth,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
+                    ..gpu_util::depth_state(false, wgpu::CompareFunction::GreaterEqual)
                 }),
                 multisample: Default::default(),
                 multiview_mask: None,
@@ -342,7 +228,7 @@ impl Pass {
             operation: wgpu::BlendOperation::Add,
         };
         let soft_with = |alpha| [false, true].map(|lamps| build(lamps, alpha));
-        let (soft, soft_reduced) = (soft_with(premultiplied), soft_with(transmitted));
+        let (soft, soft_reduced) = (soft_with(wgpu::BlendComponent::OVER), soft_with(transmitted));
         Pass { soft, soft_reduced, layout, group: None, uniform, sprites: view, sampler, compute: Compute::new(device) }
     }
 
@@ -422,17 +308,6 @@ impl Pass {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dxt3_blocks_decode_alpha_and_endpoints() {
-        // One 4x4 block: alpha nibbles 0..15, colour 0 white, colour 1 black, every index 0 (white).
-        let mut block = Vec::new();
-        block.extend((0..8u8).map(|i| (2 * i) | ((2 * i + 1) << 4)));
-        block.extend([0xff, 0xff, 0x00, 0x00, 0, 0, 0, 0]);
-        let rgba = decode_blocks(4, 4, dds::Format::Dxt3, &block).unwrap();
-        assert_eq!(&rgba[..4], &[255, 255, 255, 0]);
-        assert_eq!(&rgba[60..], &[255, 255, 255, 255]);
-    }
 
     #[test]
     fn halving_keeps_a_flat_sprite_flat() {

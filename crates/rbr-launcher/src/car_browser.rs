@@ -58,20 +58,20 @@ const OTHER: &str = "Other";
 /// words cannot drift. The inspector adds the detail (the slot, the RSF number) after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    /// A car the game carries itself (`builtin_cars`): its folder in `vehicles/` follows the game's version.
-    BuiltIn,
+    /// A ReRBR pack's, or the copy of it an earlier ReRBR left (`official`).
+    Pack,
     Retail,
     RallySimFans,
     Added,
 }
 
 impl Source {
-    const ALL: [Source; 4] = [Source::BuiltIn, Source::Retail, Source::RallySimFans, Source::Added];
+    const ALL: [Source; 4] = [Source::Pack, Source::Retail, Source::RallySimFans, Source::Added];
 
     /// The word for the filter bar's dropdown and the inspector's Source.
     pub fn label(self) -> &'static str {
         match self {
-            Source::BuiltIn => "Built in",
+            Source::Pack => crate::official::SOURCE,
             Source::Retail => "RBR 1.02",
             Source::RallySimFans => "RallySimFans",
             Source::Added => "Added by you",
@@ -86,7 +86,7 @@ impl Source {
     pub fn of(car: &Car) -> Source {
         match (&car.physics, car.rsf_id) {
             (catalog::Physics::Archive, _) => Source::Retail,
-            (catalog::Physics::Spec(_), _) if crate::builtin_cars::is_builtin(&vehicle_name(car)) => Source::BuiltIn,
+            _ if car.pack_version.is_some() => Source::Pack,
             (_, _) if car.added => Source::Added,
             _ => Source::RallySimFans,
         }
@@ -102,37 +102,19 @@ fn vehicle_name(car: &Car) -> String {
 /// [`catalog::pack_key`]), listed twice.
 pub fn source(car: &Car) -> String {
     match Source::of(car) {
-        Source::BuiltIn => format!("{}, updated with the game", Source::BuiltIn.label()),
+        Source::Pack => match car.pack_version.as_deref().unwrap_or_default() {
+            crate::official::COPY_VERSION => format!("{}, from an earlier ReRBR", Source::Pack.label()),
+            version => format!("{} {version}", Source::Pack.label()),
+        },
         Source::Retail => format!("{}, slot {}", Source::Retail.label(), car.slot),
         Source::Added if matches!(car.physics, catalog::Physics::Spec(_)) => {
-            let folder = vehicle_name(car);
-            if is_ac_import(car) {
-                format!("{} · Assetto Corsa import, car spec in vehicles/{folder}", Source::Added.label())
-            } else {
-                format!("{}, car spec in vehicles/{folder}", Source::Added.label())
-            }
+            format!("{}, car spec in vehicles/{}", Source::Added.label(), vehicle_name(car))
         }
-        Source::Added if is_ac_import(car) => format!("{} · Assetto Corsa import", Source::Added.label()),
         Source::Added => format!("{}, in your cars folder", Source::Added.label()),
         _ => match car.rsf_id {
             Some(id) => format!("{} install, car {id}", Source::RallySimFans.label()),
             None => format!("{} install", Source::RallySimFans.label()),
         },
-    }
-}
-
-/// Whether `car` is an Assetto Corsa import: an old import's pack folder ends as `rbr_ac_cars::add` named it, a
-/// new one's spec folder in `vehicles/` is an AC car's id.
-fn is_ac_import(car: &Car) -> bool {
-    match &car.physics {
-        catalog::Physics::Pack(path) => {
-            path.file_name().is_some_and(|n| crate::content::kind::ac_car::is_import(&n.to_string_lossy()))
-        }
-        catalog::Physics::Spec(path) => path
-            .parent()
-            .and_then(|p| p.file_name())
-            .is_some_and(|n| crate::content::kind::ac_car::is_spec_import(&n.to_string_lossy())),
-        catalog::Physics::Archive => false,
     }
 }
 
@@ -220,7 +202,6 @@ impl CarRow {
             catalog::Physics::Pack(_) | catalog::Physics::Spec(_) => {
                 let source = match car.rsf_id {
                     Some(id) if !car.added => format!("RSF {id}"),
-                    _ if is_ac_import(car) => "Added assetto corsa ac import".to_owned(),
                     _ => "Added".to_owned(),
                 };
                 let model = match &car.model {
@@ -851,11 +832,10 @@ fn files_folder(car: &Car, root: &str) -> Option<PathBuf> {
     }
 }
 
-/// What removing `car` from the player's files takes, when it is a car of the player's own (an added pack car
-/// or a spec car; not a built-in car, which the next start would install again): the Cars page only.
+/// What removing `car` from the player's files takes, when it is one of them (an added pack car, a spec car or a
+/// ReRBR pack's): the Cars page only.
 fn removable(car: &Car) -> Option<RemovedCar> {
     match &car.physics {
-        _ if Source::of(car) == Source::BuiltIn => None,
         catalog::Physics::Pack(path) if car.added => {
             path.file_name().map(|n| RemovedCar::Pack(n.to_string_lossy().into_owned()))
         }
@@ -882,9 +862,11 @@ fn facts(
     let mut setups = false;
     kit::panel(ui, |rows| {
         skins.rows(rows, car);
+        skins.pod_row(rows, car);
+        crate::car_sounds::row(rows, skins.home(), car);
         if page {
             rows.row("Setups", |ui| {
-                let tip = "Car setup for this car on the Rally stage's surface; the Rally car stays as it is";
+                let tip = "Use the Rally stage’s selected car spec. Your Rally car stays selected.";
                 setups = kit::link(ui, "Manage…").on_hover_text(tip).clicked();
             });
         }
@@ -948,9 +930,7 @@ fn actions(
     ui.add_space(10.0);
     if confirm.as_deref() == Some(pack.as_str()) {
         let text = match &removable {
-            RemovedCar::Spec(_) => {
-                "Remove this car and its files from your vehicles folder? Nothing in the game folder is touched."
-            }
+            RemovedCar::Spec(_) => "Remove this car from your files? Nothing in the game folder is touched.",
             RemovedCar::Pack(_) => {
                 "Remove this car and its model from your files? Nothing in the game folder is touched."
             }
@@ -1065,25 +1045,16 @@ mod tests {
         assert_eq!(source(&pack(None, false)), "RallySimFans install");
         assert_eq!(Source::of(&pack(Some(94), true)), Source::Added);
         assert_eq!(source(&pack(None, true)), "Added by you, in your cars folder");
-        let imported = car(catalog::Physics::Pack("/cars/R2 (Assetto Corsa)".into()), None, true);
-        assert_eq!(source(&imported), "Added by you · Assetto Corsa import");
         let spec = car(catalog::Physics::Spec("/h/vehicles/delta/car.json".into()), None, true);
         assert_eq!(Source::of(&spec), Source::Added);
         assert_eq!(source(&spec), "Added by you, car spec in vehicles/delta");
         let row = CarRow::new(0, &spec);
         assert_eq!((row.kind, row.added, row.startable()), (Source::Added, true, false));
-        // A spec car from Assetto Corsa (`vehicles/ac-<car>/`) says both.
-        let ac_spec = car(catalog::Physics::Spec("/h/vehicles/ac-r2_ford_fiesta_2020/car.json".into()), None, true);
-        assert_eq!(
-            source(&ac_spec),
-            "Added by you · Assetto Corsa import, car spec in vehicles/ac-r2_ford_fiesta_2020"
-        );
-        assert_eq!(CarRow::new(0, &ac_spec).source, "Added assetto corsa ac import");
-        // A built-in car (its folder's name) is its own source, and not the player's to remove.
-        let own = car(catalog::Physics::Spec("/h/vehicles/vw-golf-ii-gti-16v-gra/car.json".into()), None, true);
-        assert_eq!(Source::of(&own), Source::BuiltIn);
-        assert_eq!(source(&own), "Built in, updated with the game");
-        assert_eq!(removable(&own), None);
+        // A pack's says its version, and the copy an earlier ReRBR left what it is.
+        let pack = |version: &str| Car { pack_version: Some(version.into()), ..spec.clone() };
+        assert_eq!((Source::of(&pack("1.2.0")), source(&pack("1.2.0")).as_str()), (Source::Pack, "ReRBR pack 1.2.0"));
+        assert_eq!(source(&pack("0")), "ReRBR pack, from an earlier ReRBR");
+        assert!(removable(&pack("0")).is_some());
         assert_eq!(removable(&spec), Some(RemovedCar::Spec("/h/vehicles/delta".into())));
     }
 

@@ -20,6 +20,8 @@
 //!
 //! `ground_cover.pssg` holds one quad a tuft (`RENDERNODE` `t<type>_<model>`: its size in metres, its rectangle of the
 //! area's atlas `gc_billboard_d`, 2048 x 1024 DXT5, golden grass on Greece, green on Wales).
+use rbr_formats::le;
+
 use crate::pssg::Pssg;
 use crate::{mesh, texture};
 
@@ -49,9 +51,7 @@ pub struct Cover {
 }
 
 fn u32_at(b: &[u8], at: usize) -> Result<u32, String> {
-    b.get(at..at + 4)
-        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-        .ok_or_else(|| format!("grass.grs: no word at {at}"))
+    le::u32_at(b, at).ok_or_else(|| format!("grass.grs: no word at {at}"))
 }
 
 fn f32_at(b: &[u8], at: usize) -> Result<f32, String> {
@@ -354,6 +354,7 @@ mod tests {
         b.extend([0, 1, 2, 0xb7]);
         let g = Grass::parse(&b).unwrap();
         assert_eq!(g.triangles, vec![Triangle { p: [[10., 20.], [14., 20.], [10., 24.]], class: 3 }]);
+        rbr_formats::damage::never_panics(&b, &[0, 0x7f, 0xff], |b| drop(Grass::parse(b)));
         assert!(Grass::parse(&b[..b.len() - 2]).is_err());
     }
 
@@ -387,6 +388,7 @@ mod tests {
         b.extend([0, 1, 2, 0x34]);
         let g = Grass::parse(&b).unwrap();
         assert_eq!(g.triangles, vec![Triangle { p: [[10., 20.], [14., 20.], [10., 24.]], class: 3 }]);
+        rbr_formats::damage::never_panics(&b, &[0, 0x7f, 0xff], |b| drop(Grass::parse(b)));
         assert!(Grass::parse(&b[..b.len() - 2]).is_err());
         b[0] = 11;
         assert!(Grass::parse(&b).is_err());

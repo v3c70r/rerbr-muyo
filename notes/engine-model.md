@@ -1,13 +1,14 @@
-# Engine model (ours, experimental)
+# Engine model (ours): the physical car's engine
 
-`crates/rbr-engine`'s `realistic` model: a mean-value SI engine that replaces NGP's torque formula, calibrated per car
-on its NGP WOT table. Not bit-exact by design; it never runs in the faithful physics. Formulas and constants are in
+`crates/rbr-engine`'s `realistic` model: a mean-value SI engine in place of NGP's torque formula, calibrated per car
+on its NGP WOT table. Not bit-exact by design; it never runs in the faithful physics. (It also ran in the retired
+NGP-based experimental profiles, 2026-12-22; the `ngp-frozen` tag keeps that build.) Formulas and constants are in
 the doc comments. Each line gives its evidence: a source (list at the end), or "inferred" with the reason. Tags:
 **generic** (textbook engine physics), **guess** (a number with no source; the gaps).
 
 Beside it, `curve` (`curve_model.rs`): the plain torque-curve engine behind the same `Model` — the WOT curve × throttle
 (cut to the car's shift share while shifting, nothing at the rev limit), less closed-throttle braking
-`(1 − throttle) · brake_coefficient · max_torque · (speed/limit)`, plus the idle governor (it only adds torque, below idle: pulling at its clamp above idle it trebled the lift-off braking, fixed 2026-12-12); the physical car's default
+`(1 − throttle) · brake_coefficient · max_torque · (speed/limit)`, plus the idle governor (it only adds torque, below idle: pulling at its clamp above idle it trebled the lift-off braking, fixed 2026-12-12); the physical car's alternative
 engine (`notes/physical-car.md`, "Alignment after slice 2").
 
 ## Rules
@@ -51,8 +52,11 @@ engine (`notes/physical-car.md`, "Alignment after slice 2").
   engines of those classes ran twin-choke carburettors, mechanical-injection slides or ITBs, which tuners run on
   alpha-N [HPA Alpha-N]). The 911 SC RS (Group B) has Kugelfischer mechanical injection; the road 911 SC, whose
   intake the Group 4 car's page gives, is K-Jetronic, one throttle [tech-racingcars 911] (open).
-- An ECU idle loop from 1987, a fixed idle stop before (inferred: carburettors and mechanical injection).
-- Facts by folder: cylinders (Audi A2 5 [tech-racingcars Audi A2]; 911 SC, SC RS 6 [tech-racingcars 911]; Fiesta
+- An ECU idle loop from 1987, a fixed idle stop before (inferred: carburettors and mechanical injection); a car's own data
+  (`engine.idle_control`) go before the rule.
+- Facts by folder: cylinders (Audi A2 5 [tech-racingcars Audi A2]; the other quattros and the 200 5, M1, M3 E36, Stratos,
+  Exige S and 911 GT3 RS 6, Vantage 8, Fiesta Mk VIII R2 3 (known engines, no source read), which moved their engine
+  braking by 1 to 3 % and the 200's torque at 2500 rpm by -4 %; 911 SC, SC RS 6 [tech-racingcars 911]; Fiesta
   Rally3, Rally3 Evo, Rally4, 208 Rally4, GR Yaris Rally2 3 [Fiesta Rally3], [Fiesta Rally4], [208 Rally4],
   [GR Yaris]); Evo IX N4 cable (Group N keeps the series accelerator cable [FIA 254] 6.1; the road Evo VIII and IX
   share cable MN100169 [Evo cable]); Clio III R3 DBW (inferred: the road Clio 3 RS has a motorised throttle
@@ -88,6 +92,10 @@ engine (`notes/physical-car.md`, "Alignment after slice 2").
 
 ## Air path (`gas.rs`, `engine.rs`)
 
+- The calibration's reference air (`P_REF` 101325 Pa, `T_REF` 293.15 K) is the physical car's at 0 m on a day of 20 °C,
+  where a car makes the curve its spec states (within 0.1 % on the cars off boost); at ISA's 288.15 K every car made 1.8 %
+  over it. Elsewhere it feeds the air at the car since 0.1.48 (`rerbr_car_physics::air`), and the target boost is a ratio over
+  that air's pressure, so a turbo engine loses power with height too.
 - Orifice flow with Ψ choked below (2/(γ+1))^(γ/(γ−1)) = 0.528 at γ 1.4 (generic; [NASA] gives the choked flow,
   [Andersson] the Ψ); Ψ linear from Π 0.98 to 1 (inferred:
   a finite slope near equal pressures).
@@ -124,7 +132,8 @@ engine (`notes/physical-car.md`, "Alignment after slice 2").
 
 ## Throttle (`engine.rs`, `ecu.rs`)
 
-- Cable: lift = pedal, pedal^1.6 per cylinder (guess: progressive linkages), no lag.
+- Cable: lift = pedal, pedal^1.6 per cylinder (a guess, progressive linkages; two race cars' logs give 1.55: "Real cars on
+  track"), no lag.
 - DBW: plate aim = the pedal table (`ecu::dbw_plate`: the pedal itself to 20 %, two thirds of its slope from there to 60
   % of the plate at 80 % of the pedal, the rest over the last fifth), then the ETB, 30 ms first order and 40 ms full
   travel (guess; [Gorzelic] model the throttle as a 40 ms first-order lag, "taken at 40 msec", an assumption). Race ECUs
@@ -224,6 +233,11 @@ engine (`notes/physical-car.md`, "Alignment after slice 2").
   same fade, as NGP applies it (`direction * friction_torque`, rbr-physics `engine_driveline/engine_output.rs`). Unsigned, a stalled
   engine dragged backwards in gear ran away to the −1e4 N·m clamp and drove the car backwards under full brake
   (found by the creep measurement; `the_1_02_friction_opposes_the_motion`).
+- Backwards (Physical 0.1.47): the engine never fires; it pumps and rubs as a stalled one does forwards at that speed,
+  against the motion, and its turbo stands. At rest a dead one holds up to its breakaway torque
+  (`Geometry::breakaway`: the friction at the lowest speed and one cylinder closed at half stroke pushed over its
+  compression, derived; no measured holding torque of a warm engine found): Golf 77 N·m, 037 86, 205 52. The driveline lets it
+  go over 5 rad/s (`BREAKAWAY_SPEED`, guess). The gas does not leak away, so a held car does not creep.
 
 ## ECU (`ecu.rs`)
 
@@ -419,7 +433,7 @@ engine (`notes/physical-car.md`, "Alignment after slice 2").
 - Blow-off: opens at 0.3 bar over the manifold, full at 0.4 bar, empties the pipe in about 0.1 s (guess).
 - Telemetry for the sound (`Telemetry`, never read back): the blow-off valve's opening (0 in anti-lag, stays open
   while the manifold is under vacuum, as a real one does; tested on a lift at 5000 rpm) and the step's air pressure.
-  `rbr-standalone` `live/picture.rs` `model_turbo` maps it into SND1's turbo words (`notes/sound.md` "Engine").
+  `rbr-standalone` `physical/state.rs` puts it in the car's state (`notes/sound.md` "Engine").
 - Spool, the [Chalmers] case (GT-Power): at a fixed speed from the steady pedal for 5 bar BMEP to 90 % of the steady
   WOT torque, at 1000 rpm Volvo's 2.0 L four (its turbo not given) takes 0.54 s, their 1.5 L three with a T45
   (1.157e-5 kg·m²) 1.00 s, and 0.68 s at 0.050 kg·cm² (Table 17); 0.87–1.60 s at 1500–1800 rpm and 0.62–1.02 s at
@@ -470,6 +484,30 @@ the physics, not the calibration. "Was" is before this round (`a5ea4790`).
   828–954 °C. Turbo sample: idle 661 °C, fuel cut 300, pedal 0.15 at 1500 rpm (12.8 bar) 564, rated 899
   (was 1035, 708, 727, 924); cable_turbo idle 598, rated 968.
 - Full-load λ: road turbos 0.91–1.01, NA 0.73–1.06 (ours 0.88).
+
+## Real cars on track (2026-12-28, scratch analysis; nothing changed)
+
+Crank torque from the logged acceleration, the road load and the gear, on straights: a GT86 (`m3rlin45-gt86-track-logs-2025-26`)
+and Stanford's Corvette Grand Sport and Ferrari 250 LM (`revs-*`), a throttle per cylinder on Webers.
+
+- **A throttle per cylinder: the guessed exponent 1.6 holds.** Share of full pull at a held throttle, 12-80 % open, 3000-7000 rpm,
+  our engine given the real throttle area (12 x 38 mm; 8 x 58 mm): best 1.55 on each car (bootstrap 1.55-1.60, 28 s of held
+  throttle; 1.50-1.55, 94 s). With our 4 x 45 mm for these far bigger engines it reads 1.2 and 1.0, wrongly. 250 LM real / ours:
+  0.31 / 0.12 at 13 % open, 0.47 / 0.42 at 19, 0.78 / 0.85 at 31, 0.86 / 0.92 at 37, 0.95 / 0.99 at 56. The Corvette fits worse
+  (mean miss 0.20 against 0.07): 0.37 / 0.09 at 14, 0.47 / 0.59 at 29, 0.71 / 1.00 at 58. Both real cars pull more in the first
+  15 %. The sensor sat on the linkage under the bonnet, so what lies between it and the pedal is not seen.
+- **The GT86's pedal is a torque request**: 0.95 / 0.84 / 0.87 / 0.83 of full pull at 30 % from 3500 to 6600 rpm, where a plate's
+  share falls with rpm. A road car's map, for none of ours.
+- **Closed pedal, GT86** (68 sessions, 464 s in gear, its road load the same model's from EPA: Subaru BRZ manual 2013, 29 lbf +
+  0.343 v + 0.0164 v2 in mph): 40 / 44 / 49 / 62 N m at the crank with the gears' loss at 3000 / 4000 / 5000 / 6000 rpm (a second
+  engine 41 / 42 / 52 / 58), ours 31 / 36 / 41 / 46. Track tyres that roll 0.008 harder than the BRZ's take 5-6 N m off, which puts
+  5000 rpm at the top of EPA's bench engines (above). Over that the default `FALLBACK_BRAKE_COEFFICIENT` 0.25 reads a little low
+  (0.30-0.35 at 6000); one engine, so kept.
+- **Lifted in gear the simulated GT86 slows 18 % less than the real one** (3rd and 4th, 58-145 km/h), half of it in neutral: gearbox
+  oil, bearings and brake pads, which the physical car has none of. Share of the weight without the v2 term at 20 m/s, EPA's lists of
+  2012-14: 0.0113 front, 0.0120 rear, 0.0134 four-wheel drive (1095, 742 and 202 road loads); our cars 0.0101-0.0112. Four-wheel drive
+  adds 0.0010 on 59 models sold both ways. On our cars that is 1-5 % of a lift's slowing: not worth a term.
+- Not usable: the 250 LM's and most of the Corvette's lifts (the pedal's force sensor misses braking).
 
 ## Part pedal at high rpm (2026-12-18, `rerbr-car-physics` `examples/part_load.rs`, `spin_lift.rs`)
 
@@ -542,7 +580,7 @@ Numbers in `docs/experimental-physics.md` ("In game"), re-run on `physics/realis
 Golf's, the Fiat's and the M3's under exp, whose files carry no downforce, equal those on `a334ec41` to the 0.01 s),
 experimental = realistic + the profile's aero and 17 % four-wheel-drive loss on NGP's tyre (the brush is not released,
 user 2026-11-07). Tools `run-stage-compare.sh`, `cmp2.py` and `run-standing-start.sh` in the evidence archive; 0-100 by
-`harness/car_pace.py` from 0.5 m/s. The same runs with the brush (main `0ef55141`) are in `notes/tyre-model.md` ("In
+`harness/car_pace.py` from 0.5 m/s. The same runs with the brush (main `0ef55141`) are in `notes/tyre-evidence.md` ("In
 game").
 
 - The model's torque goes to the drivetrain whole (2026-11-10, user decision; `rbr-step` `engine_wrapper`): NGP's
@@ -619,7 +657,7 @@ game").
   model set the band starts at `IdleRPM`, its width kept (the Golf 104.7-115.2; `rbr_step::vcu::at_model_idle`,
   2026-12-09; experimental 0.2.1, experimental-engine 0.1.1). In gear with the clutch help on (`brake_test.py --clutch-out`,
   Fiesta Rally2, RSF 345, 50 km/h, experimental): locked 14.5 → 14.4 m, mean rim speed 1.71 → 1.64 m/s; threshold K 0.5 unchanged.
-- Wheel power against the 2017-21 World Rally Cars' telemetry (2026-11-10; `notes/tyre-model.md`, "Real stage
+- Wheel power against the 2017-21 World Rally Cars' telemetry (2026-11-10; `notes/tyre-evidence.md`, "Real stage
   telemetry": `harness/rally_wot.py fit` on seven tarmac events): 221-234 kW at 6500-7500 rpm at 1390 kg; the i20 Coupe
   WRC 2020 by the same fit 225-239 under ngp and 249-258 with the whole torque (9-16 % over). From the sheet's 380 PS
   the real cars lose 17-20 % to the road, the file's driveline 12 %: both experimental profiles take a 17 %
@@ -632,7 +670,7 @@ game").
   `rally_wot.py table` / `launch` / `lift`, España 2021 against the i20 Coupe WRC 2020 on pad-tarmac). The real cars
   0.50 / 0.38 / 0.30 / 0.21 / 0.14 g at 90-100 / 110-120 / 130-140 / 150-160 / 170-180 km/h; ngp 0.54 / 0.45 / 0.38 /
   0.32 / 0.24 (8-70 % over); the whole torque on the file's aero and loss 0.59 / 0.50 / 0.43 / 0.34 / 0.27 (19-86 %
-  over). Both experimental profiles take the aero `wings+downforce` (`notes/tyre-model.md`, "The experimental profiles'
+  over). Both experimental profiles take the aero `wings+downforce` (`notes/tyre-evidence.md`, "The experimental profiles'
   aero") and, on a four-wheel-drive car, a 17 % loss in place of its file's smaller `DriveTrainLoss_NGP`
   (`Profile::drive_loss`, `rbr_step::models::Models::drive_loss`: NGP's loss, on the positive drive gain only, so not with the
   throttle shut; the installed 4WD files all carry 12, the 2WD ones 8-10 and keep them, no telemetry of one). At the
@@ -686,7 +724,7 @@ game").
   gear while the drivetrain turns at 2000 rpm or more (1-8 % of the samples with the engine 15 % over it) and sits at
   2050-2500 with the clutch slipping or out below that (47-94 %); the drivetrain is at 2000 rpm or more in 93 % of those
   samples (Finland, 1077 of 1159): the real idle keeps braked wheels turning, as NGP's does at 1200 rpm
-  (`tyre-model.md`, "The 17.5 mm gravel pad"). At a full pedal from 187 km/h the i20's idle holds them at 22 km/h for
+  (`tyre-evidence.md`, "The 17.5 mm gravel pad"). At a full pedal from 187 km/h the i20's idle holds them at 22 km/h for
   only 0.6 s on the gravel pads under ngp (0.09 s under the brush, none on tarmac) before they lock with the clutch help
   open and the engine at 1020-1040 rpm. Not modelled: an idle of that height belongs with a stage mode, a design
   decision. At the start line the engine waits at 6140-6570 rpm with the throttle open (the medians of six rallies of

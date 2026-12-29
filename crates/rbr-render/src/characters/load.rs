@@ -6,14 +6,13 @@ use super::figures::Kind;
 use super::random;
 use super::script::{Host, Lua, Value};
 use crate::stage::{
-    Address, Bounds, Draw, DrawState, FaceRole, Image, Layer, Lod, Mesh, Shade, Stage, StageTexture, TextureRef,
-    TextureSet, Vertex,
+    Bounds, Draw, DrawState, FaceRole, Image, Lod, Mesh, Shade, Stage, StageTexture, TextureRef, TextureSet, Vertex,
 };
 use glam::Vec3;
 use rbr_formats::data::Data;
 use rbr_formats::lua::Chunk;
 use rbr_formats::scripts::{rally_folder, Scripts};
-use rbr_formats::{dds, exe_data, ini, lbs, sga, sgc, sgs};
+use rbr_formats::{dds, ini, lbs, sga, sgc, sgs};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Lighting of the character faces (ours: the `Texture` shader the models name is not traced). Lit like the car by
@@ -29,9 +28,10 @@ pub(super) const SHADE: Shade = Shade {
     role: FaceRole::Body,
     glow: None,
     glow_kind: 0,
-    dirt: None,
+    dirt: false,
     grime: 0,
     finish: None,
+    albedo_lift: 0,
 };
 /// Alpha test of faces with an opacity map (ours, as the object lanes').
 pub(super) const ALPHA_REF: u8 = 60;
@@ -130,7 +130,7 @@ pub struct Report {
     /// Items whose person (spectator, photographer, marshal) one of our figures stands in for ([`person`]; the
     /// retail model not loaded).
     pub people: usize,
-    /// Characters of the scripted events: bird strikes (the car-flip spectators are our crowd's).
+    /// Characters of the scripted events: bird strikes (a recovery's crew is our crowd's).
     pub scripted: usize,
     /// Items that failed to load, with the reason.
     pub failed: BTreeMap<String, usize>,
@@ -189,10 +189,13 @@ pub struct Options {
     pub seed: u32,
     /// A snow stage: our crowd without the figures in summer clothes (ours, [`super::figures`]).
     pub winter: bool,
+    /// A recovery ([`crate::recovery`]) played from this step on where the car then is, for checks and captures: the
+    /// side it lies on (1 left, -1 right), or pushed.
+    pub recovery: Option<(u32, Option<f32>)>,
 }
 
 /// Loads the characters of stage `name` and adds their meshes and textures to `stage`: the stage's items, then the
-/// characters the exe loads itself (the car-flip spectators, [`Role`]; the rescue helicopter is ours, [`crate::rescue`]).
+/// bird strike's (a recovery's crew and the rescue helicopter are ours, [`crate::recovery`], [`crate::rescue`]).
 pub fn load(data: &Data, name: &str, stage: &mut Stage, options: Options) -> Result<Loaded, String> {
     let lbs_path = rbr_formats::stage_files::file_in(&data.install().join("Maps"), name, "lbs");
     let bytes = std::fs::read(&lbs_path).map_err(|e| format!("{}: {e}", lbs_path.display()))?;
@@ -261,7 +264,8 @@ pub fn load(data: &Data, name: &str, stage: &mut Stage, options: Options) -> Res
             }
         }
     }
-    // `E03CarFlipInit` (0x445380)'s five car-flip spectators are our crowd's ([`super::crowd`]).
+    // `E03CarFlipInit` (0x445380)'s five car-flip spectators are not loaded: a recovery's crew is ours
+    // ([`crate::recovery`]).
     stage.textures.extend(loader.assets.textures);
     Ok(loader.loaded)
 }
@@ -289,20 +293,13 @@ pub(super) fn person(model: &str) -> Option<(Kind, f32)> {
 /// The run script of the stage's bird-strike items.
 pub const BIRDSTRIKE: &str = "run_birdstrike.lua";
 
-/// The maps `E03CarFlipInit` loads no flip spectators on: the `i32`s from 0x72ace0 to 0x72ad34 of the exe.
-const NO_FLIP_MAPS: (u32, u32) = (0x0072_ACE0, 0x0072_AD34);
-
-pub(super) fn no_flip_map(map: u32) -> bool {
-    (NO_FLIP_MAPS.0..NO_FLIP_MAPS.1).step_by(4).any(|at| exe_data::u32(at) == Some(map))
-}
-
 /// What a character is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     /// A stage `(2, 14)` item.
     Stage,
-    /// Car-flip spectator `n` of five (`load_car_flip<n + 1>.lua`, impl +0xcc + 4n).
-    Flip(usize),
+    /// Helper `n` of a recovery's crew ([`crate::recovery`]), there while its scene has it.
+    Recovery(usize),
 }
 
 /// The state of one load.
@@ -496,8 +493,7 @@ impl<'a> Assets<'a> {
     }
 
     fn ini(&self, dos_path: &str) -> Result<Vec<ini::Section>, String> {
-        let bytes = self.read(dos_path)?;
-        ini::parse(&String::from_utf8_lossy(&bytes)).map_err(|e| format!("{dos_path}: line {}: {}", e.line, e.message))
+        Ok(ini::sections(&String::from_utf8_lossy(&self.read(dos_path)?)))
     }
 
     /// A model `[sgs, ini, shaders ini]`, loaded once.
@@ -616,25 +612,17 @@ impl<'a> Assets<'a> {
                     color: [255, 255, 255, 255],
                     uv0: uv,
                     uv1: uv,
-                    uv2: [0.0; 2],
                     normal: v.normal,
-                    specular: [0.0; 3],
-                    occlusion: 0.0,
-                    sky_dir: 0,
-                    bounce: [0; 2],
-                    wet: 0.0,
-                    edge: 0.0,
+                    ..Default::default()
                 }
             })
             .collect();
         Mesh {
-            layer: Layer::Solid,
             bounds: Some(Bounds { center: Vec3::ZERO, half_extent: Vec3::ONE }),
-            cell: None,
             vertices,
             indices,
             draws,
-            sun_cascades: true,
+            ..Default::default()
         }
     }
 
@@ -671,19 +659,10 @@ impl<'a> Assets<'a> {
 fn draw_state(texture: Option<TextureRef>, opacity: bool) -> DrawState {
     DrawState {
         textures: [texture, None],
-        address: [Address::Wrap; 2],
-        second_texture: false,
         alpha_ref: opacity.then_some(ALPHA_REF),
-        mip_bias: false,
-        ground: false,
-        grass: None,
         cull_back: !opacity,
-        blend: false,
-        depth_test: true,
-        depth_write: true,
         shade: Some(SHADE),
-        specular: None,
-        surface: None,
+        ..Default::default()
     }
 }
 

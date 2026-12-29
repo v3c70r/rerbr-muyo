@@ -13,7 +13,10 @@ use crate::gpu_util::{self, CLEAR, FILTERING, UNIFORM};
 use crate::post::SCENE_FORMAT;
 use crate::renderer::{depth_binding, TEXTURE};
 
-pub(crate) const SHADER: &str = include_str!("motion_blur.wgsl");
+const SHADER: &str = include_str!("motion_blur.wgsl");
+#[cfg(test)]
+crate::shader_check::wgsl_builds!(the_motion_blur_shader_builds, SHADER);
+
 /// The exposure time each frame's motion blurs over, seconds.
 pub(crate) const SHUTTER: f32 = 1.0 / 120.0;
 /// Past this frame time the blur has no strength, seconds.
@@ -73,6 +76,12 @@ impl MotionBlur {
         let target = target(device, size);
         let group = group(device, &layout, &sampler, &params, uniform, &target, motion, depth);
         MotionBlur { layout, pipeline, sampler, params, target, group, previous: None, frame: 0 }
+    }
+
+    /// The blur's time and noise from the start again.
+    pub(crate) fn restart(&mut self) {
+        self.previous = None;
+        self.frame = 0;
     }
 
     /// The resolve's target while the blur is on: the temporal anti-aliasing writes into it instead of the post

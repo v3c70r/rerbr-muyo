@@ -218,7 +218,7 @@ Sequence functions are generic over the trait, never `dyn` (the VCU's, the tyres
   `Typed::finish_boot`) with every typed home's words laid over (`image_words`/`state_image_words`, the same encoding
   as their lowers). The tyre lab's footprint capture (`tyre_probe_image`, `--tyre-image`) is likewise the spans the
   handover keeps when asked (`Runner::keep_tyre_image`; the tyre setups from the definition blocks) with the held
-  tyres, wheels, car words, atmosphere and setups laid over. NSD1's three NGP words are `CarTuning::sound`. The
+  tyres, wheels, car words, atmosphere and setups laid over. The sound's three NGP words (the whine's load caps, the low rpm) are `CarTuning::sound`. The
   drive's and engine's per-call image path (held `None`) remains for tests and unheld readers only; no step runs it.
   Held since S7b-1 (each with its range retired): every solid's sampled/tweak-b dirty, ring tail and key (`+0x30`); the
   hinged rate dirty (`+0x408`); the wheel's own state (orientation, matrix); the core's counter dirty; the brake wall's
@@ -353,7 +353,7 @@ Sequence functions are generic over the trait, never `dyn` (the VCU's, the tyres
   word while stale, and at a retired word always ("Store seam"). A retired subsystem is not lowered by any of
   these (`Runner::image` included); its words come from the typed state. Per-step and per-frame readers (`layout::{car_state, accumulate_tyre_terms, drive_gear}`, live
   `poll`, the wheel force, the picture's strut pointers) read `Runner::with_held` or `Runner::unheld_image` and do not
-  lower; live does not lower per answer: the body bytes, the SND1/FMB1 records and the particle payloads answer
+  lower; live does not lower per answer: the body bytes, the car record and the particle payloads answer
   from the held state where it holds the word, else the unheld image.
 - Readers outside the physics go through `rbr_step::read` (`rbr-step/src/read/`, a file per area): functions on
   `&Runner` that return plain values (the car's state, gear, engine and gearbox figures, tyre terms and
@@ -362,16 +362,16 @@ Sequence functions are generic over the trait, never `dyn` (the VCU's, the tyres
   no offsets. Inside `read` every reader runs on one `read::State` (`read/mod.rs`: the car, the typed state the
   runner holds, the unheld image): its car, wheel, tyre, strut, drive and engine accessors answer from the typed
   state where it holds the value, else from the image through the subsystems' `layout` readers. Only the body bytes
-  (by lowering, on their way out), the SND1/FMB1 records, the particle payloads and developer tyre-image
+  (by lowering, on their way out), the car record, the particle payloads and developer tyre-image
   captures still lower into the runtime image (`frame_bytes` lowers the not-yet-retired subsystems through
   `runner.image()` and lays every retired subsystem's owned words over from the typed state
   (`CarTyped::image_words`: the struts', the VCU's, the tyres' state words, the drive's, the engine's and the wheels'; the
-  spans read behind the gate, `Runner::frame_record_image`); `sound_record`, `fmod_block` and
+  spans read behind the gate, `Runner::frame_record_image`); `car_record` and
   `particle_state` answer from the held state where they hold the word (the engine noise payload, the drive
   word gaps and the damage, sensor and lamp blocks stay on the unheld image), and `tyre_probe_image` lowers
   the tyres and the wheels explicitly for the complete binary footprints). Checked by equal picture records, telemetry,
   steer and event files against the build before on two recorded drives, and live
-  `presentation_records_match_the_lowered_image_at_every_frame` (the SND1/FMB1/particle records against an
+  `presentation_records_match_the_lowered_image_at_every_frame` (the car and particle records against an
   explicit lower) at every frame. Still on the image in `rbr-standalone`: the
   boot, `handles.rs` (the boot's exe tables), the headless image compare and tests.
 - The tyre lab's text probe reads held frames and unheld material words through `rbr_physics::step::read::tyre_probe`;
@@ -451,7 +451,7 @@ Sequence functions are generic over the trait, never `dyn` (the VCU's, the tyres
   copy_blocks}` (`rbr-step/src/entities/matrices.rs`) carry rows as `Vec4` values in and out, with the receiver and
   the destination's address (named only for the passage test's range); no call, no frame, no `Mem` clone. The walk
   models every passage on held state (inventory: no back-out on the recorded drives); an unmodelled passage panics.
-  `Combine` is a direct `store_pair`. The tree walks run as Rust calls at the call's entry esp
+  The tree walks run as Rust calls at the call's entry esp
   (`entities::walk_at`, `EntityWalk::{Gated, Integrate, PreOrder, Name}`: `CEntity::Vf40`, `E43_Walk1F0`, `E43Vf20`,
   `Vf48`, `Vf58`, `Vf5C`, `Vf64`, `Vf6C`), `CBody::CState::Unk44` (`collision::reset_state_at`),
   `E38RaySeeds`/`E38RayClear` (counted runs on the values that replace the grids) and `CollideInit` (`entities::collide_init`).
@@ -625,8 +625,9 @@ Evidence for every row: drive2 attempt 5 held (84084/84084), the poison build (a
 take `0x73f5b4`/`0x73f7b0` (structure in `layout/detector_calls.rs`). Handler-stack base `+0xe848` (top `+0xe888`,
 -1 empty). The row/column helpers are `mul_rows`/`transform_xyz`, not the exe's `XformRows`/`MulVec` names. The emit
 guard's `int3` sits at entry + 0x3d.
-The step's node slots by when it calls them (names ours): S20 `PRE_STEP_SLOT`, S24 `POST_BODIES_SLOT`, S48
-`INIT_PASS_SLOT`, S54 `POST_CONTACT_SLOT`, S98 `END_STEP_SLOT`; the solids' S80 `TAKES_PART_SLOT`. The mounted pull
+The step's node slots by when it calls them: S20 before the body pass, S24 after it, S48 (`INIT_PASS_SLOT`) on the
+first step and after the contacts, S54 (`POST_CONTACT_SLOT`) after the contacts, S98 at the end of the step on the
+second list; the solids' S80 tells whether they take part. The mounted pull
 subtracts the definition's `vecGravity`: its key at `+0x160a0`, the vector at `+0x10` of it, the `+0x160b0` the
 accumulate reads (`CoreStore::gravity_key`). The contact loop's hit counts read `DbgFlags` (`+0x160e0`, bit 0x20000).
 The profiler (`E46ProfChan::Enter`, `ProfExit`, the queue and the samples in `.data`) is write-only state with no consumer: the boot enters the frame sample once (`prof_enter`), the steps run only the profiled bodies (`scope`, eax 0x100).
@@ -770,9 +771,9 @@ pass on bit 3 of `bodyA+0x60`).
 `Impulse640` (0x529640): 4th argument a time (`dt`), 3rd unused. `E36SphereBox` sums `dz + dy + dx` in x87.
 `BoxHit` sets only `AL`.
 `E37GridOps::Get00`-`Get2C`, `T04_2`, `Valid5990` (0x4f5950-0x4f5a60) read a `CSigCollisionMesh` descriptor: the
-offsets and widths of `load_mesh_desc` (`layout::grid_elems::desc_*`). `CColGrid` names its vertices (+0x40) `edge`,
-its edges (+0x484) `pair` and its vertex count (+0x68d) `edge_count` (`layout::ColGrid`, the stores); `MeshGrid` and
-`grid_elems` say vertices and edges.
+offsets and widths of `load_mesh_desc`. `CColGrid` names its vertices (+0x40) `edge`,
+its edges (+0x484) `pair` and its vertex count (+0x68d) `edge_count` (`layout::ColGrid`, the stores); `MeshGrid`
+says vertices and edges.
 A mesh with vertices and no faces (Pascoenea, RSF 643, `.trk` mesh `Cube.004`, 12 vertices, 0 faces) builds a grid with no BSP: `Build9CD0` (0x4f9cd0) still runs its tree test, on the bytes where a zero-length face array would be (a NaN plane, the back child, false), so `mesh_grid::build` skips the test and its status stays 0. The test only sets the build's error word `+0x67c`, which the penetration detectors read; unproven which bytes the original's heap held there.
 The body-contact walks (`VfD0`, `VfDC`, `VfD8`) hold their frame grids (the point/edge walk's two, the pair walk's three, VfD8's
 two rays) as `GridCopy` values (`collision/grid_copy.rs`): a snapshot of the source's words, its points carried by
@@ -830,8 +831,8 @@ Matrix and pair-walk ops (`walk.rs`, `transform.rs`; bindings `rbr-step/src/enti
   frame (`+0x1c`, `CEntityOldFrame` 0x73cb84, slot 13 `MFc10` 0x519c10). The root is the world frame (`*0x7cbb00`,
   `WALKER`). A walker climbs the deeper node's parents to equal depth, then both until they meet, calling the frame
   hooks (slots 1-6) on the way up (One, Three, Five) and down (Two, Four, Six); a frame forwards to its owner's slot
-  0x9c..0xc0 (an old frame picks 0xa4..0xc8 by the owner's gate, slot 0x80). CSolid's: 0x9c `scale_add_rows`, 0xac
-  `transform_body_rows`, 0xb0 `transform_body_rows3` on the rows in place; CEntity's 0x9c/0xa0/0xb0 return `a`.
+  0x9c..0xc0 (an old frame picks 0xa4..0xc8 by the owner's gate, slot 0x80). CSolid's are
+  the maps of `rigid_body::rows::RowKind` (`solid_rows::row_map`); CEntity's 0x9c/0xa0/0xb0 return `a`.
 - `MB560` (0x51b560, `(a, b, c)`): `a` copied to `c`, carried from `this`'s frame to `b`'s (Three-Four). `ComposeA`
   (0x51b4c0, `(src, o2, out)`) and `FetchX` (0x51b6c0, on a `{matrix, node}`): One-Two; `ComposeB` (0x51b600):
   Five-Six; `M51B460`/`M51B500`: `n` blocks, One-Two/Three-Four; `FetchY` (0x51b780): a grid copy and `WB410`'s grid
@@ -884,7 +885,7 @@ Stages, each bit-exact and on the poison build; after the dispatch round (slots 
    `Entities` holds the four state list heads (`ListHead`) and every entity's link and child list pointers
    (`EntityLinks`: `next`, `prev`, `child_head`, `child_tail`) as `Option<EntityId>`, lowering to addresses only when
    dirty. Done for cell-link items (2026-12-10, `refactor/entity-cell-links`): `CellLinks` holds each listed link's
-   body (+12) as an `EntityId` bound from `Entities` at lift (`bind_entities`) and serves `node_owner` through
+   body (+12) as an `EntityId` bound from `Entities` at lift and serves `node_owner` through
    `CellLinks::item`. Done for event records (2026-12-10, `refactor/entity-event-records`): `CarCollision` holds
    active collision events' `+0xa0` (body) and `+0x98` (partner) as `EventEntities` (`Option<EntityId>`), updated on
    `init_event`, dropped on `release_event`, lowered on lower, and served to both `CollisionView` (including
@@ -897,8 +898,8 @@ Stages, each bit-exact and on the poison build; after the dispatch round (slots 
    and `flags_at`/`grid_at` across `car_body`, `wheel`, `rigid_body`, `collision`, and `physics_core`,
    and `step::entities::dispatch`. Done for bounds +0x80..+0xa0 (2026-12-10, `refactor/entity-bounds`): `Entities`
    holds every body's (`Kind::Body(_)`) lower/upper AABB bounds (+0x80..+0xa0, owned, poisoned, lowered when dirty),
-   served through `Entities::bounds_at` / `read` / `write` across `CollisionView` (`body_bounds`, `vec4`,
-   `store_vec4`), `reset_bounds`, `sync_grid_at`, `body_vf_cc_direct`, `body_box_direct`, and `kernel_entity`.
+   served through `Entities::bounds_at` / `read` / `write` across `CollisionView` (`body_bounds`, `vec4`),
+   `reset_bounds`, `sync_grid_at`, `body_vf_cc_direct` and `body_box_direct`.
    Done for world entities (2026-12-10, `refactor/entity-world-kinds`): `Entities` holds per-kind world fields
    (`HeldWorld`: `HeldWall` brake-wall bounds `+0x80..+0xa0` & enabled `+0xc0`, `HeldDummy` fence links `+0x64/+0x68`,
    pos `+0x6c..+0x78`, segments `+0x7c/+0x80`, radius `+0x84`, group `+0xb0`, `HeldMesh` collision mesh bounds

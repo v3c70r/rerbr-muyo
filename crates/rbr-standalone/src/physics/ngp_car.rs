@@ -50,8 +50,7 @@ impl NgpCar {
         self.playback.runner.snapshot()
     }
 
-    /// Restores a [`Self::snapshot`] (the closeness tests' restart between manoeuvres: the memory
-    /// and held typed state back to the stage start, bit for bit, as `Live::restart` does).
+    /// Starts another manoeuvre from the stage start.
     pub fn reset(&mut self, snapshot: &rbr_physics::step::runner::RunSnapshot) {
         self.playback.runner.restore(snapshot);
     }
@@ -152,7 +151,7 @@ impl CarPhysics for NgpRef<'_> {
             clutch: 0.0,
             rev_limit: rbr_physics::step::read::rev_limit(runner) * std::f32::consts::PI / 30.0,
             throttle: 0.0,
-            // NGP's starter word reaches the sound as its own record word, not through this read.
+            // NGP's starter reaches the sound through its record, not through this read.
             cranking: false,
         }
     }

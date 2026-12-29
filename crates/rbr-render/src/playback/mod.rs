@@ -11,7 +11,9 @@
 //!
 //! The car's rigid offset to the model is the mean over the four wheels of their tyre centre (`WheelPose::centre`, the
 //! car-frame hub moved by the tyre's `HubOffset`) less `model_to_body(node)`, so the body meshes sit where the wheels
-//! are. Each wheel sits at its model node at rest and moves from there as its physics anchor moves (travel, camber):
+//! are; its height is the physics' own (the car's `Body::root`, where the original draws the model) when the drive has it, as the
+//! models' wheel nodes are at one ride height and the cars stand 3 to 5 cm higher on gravel. Each wheel sits at its
+//! model node at rest, at its tyre centre's height, and moves from there as the centre moves (travel, steering):
 //! NGP's track and wheelbase differ from the models' by up to 14 cm (issue #26: the 208 Rally4's tyres 4-5 cm out of
 //! their arches, the Escort Mk II's 11-14 cm in), so the model's arches, not the physics, set where a wheel is drawn.
 //! The roll turns each wheel about the model's lateral axis, so that a positive roll rolls the top of the
@@ -25,6 +27,7 @@ use crate::damage_parts::Detach;
 use crate::game_camera::Follow;
 use crate::head::Head;
 use crate::lights::{self, Inputs, LampPoint, Lamps};
+use crate::recovery::{car::Shape, Staged};
 use crate::renderer::{mesh_bounds, Renderer};
 use crate::stage::{Bounds, Mesh, Stage, Vertex};
 use crate::stage_probe::StageProbe;
@@ -44,7 +47,7 @@ mod lead;
 pub use drive::{Drive, Sample, CAMERA_SHAKE};
 pub(crate) use frames::model_path;
 pub use frames::{car_to_stage, root_to_stage};
-use frames::{model_to_body, physics_pose, tyre_nodes, WHEEL_ROLL_AXIS};
+use frames::{model_to_body, physics_pose, rest_places, tyre_nodes, wheel_to_body, WHEEL_ROLL_AXIS};
 
 /// The fallback chase before the game's has followed a frame, and the viewer's chase view at the start: the eye is
 /// this far behind and above the body, and it looks at the body's middle. Ours.
@@ -223,8 +226,10 @@ pub struct Playback {
     parts: Vec<Part>,
     /// Model-to-body offset of the body meshes (see the module docs).
     offset: Vec3,
-    /// Per wheel, what moves its physics anchor to its model node at rest (body frame; see the module docs).
+    /// Per wheel, what moves its physics tyre centre to its drawn place at rest (body frame; see the module docs).
     wheel_shift: [Vec3; WHEELS],
+    /// Per wheel, its drawn place at rest less its model node on the body (body frame): the ride height.
+    wheel_ride: [Vec3; WHEELS],
     /// Drive time at the viewer's start, seconds from the first frame.
     clock: f64,
     /// Whether the clock stands still.
@@ -255,13 +260,13 @@ pub struct Playback {
     pub turn: Option<Mat4>,
     /// The steering wheel's meshes ([`MeshDamage::steering`]) are not drawn (ours, `viewer --hide-wheel`).
     pub hide_wheel: bool,
-    /// The cockpit view's choices but the head's ([`Playback::set_cockpit`]).
+    /// The in-car views' choices ([`Playback::set_cockpit`]).
     cockpit: Cockpit,
     /// The game's chase camera, moved by [`Playback::follow_cameras`].
     game_chase: Follow,
     /// The chase's horizontal field of view, radians (ours: 1.02 fixes it).
     pub chase_fov: f32,
-    /// The in-car view's head, moved by [`Playback::follow_cameras`].
+    /// The lock to the horizon of the views fixed to the car, moved by [`Playback::follow_cameras`].
     head: Head,
     /// The stage's collision mesh for the cameras' probes ([`Playback::set_probe`]).
     probe: Option<std::sync::Arc<StageProbe>>,
@@ -269,6 +274,10 @@ pub struct Playback {
     mirrors: Vec<crate::mirrors::Glass>,
     /// The car drawn at the physics' newest step ([`Playback::lead_to`]): the frame it moves on, the step and the pose.
     lead: Option<(usize, u32, CarPose)>,
+    /// The car as a recovery's scene has it ([`Playback::stage_car`]).
+    staged: Option<Staged>,
+    /// Where the wheels are in the model, for the body's dirt ([`Renderer::set_car_wheels`]).
+    wheels: crate::dirt::Wheels,
 }
 
 impl Playback {
@@ -298,16 +307,22 @@ impl Playback {
         if found.contains(&false) {
             return Err(format!("the car {car} has no drawn mesh for every tyre"));
         }
-        let offset: Vec3 =
-            (0..WHEELS).map(|k| drive.mean_centre(k) - model_to_body().transform_point3(rest[k])).sum::<Vec3>()
-                / WHEELS as f32;
-        let wheel_shift =
-            std::array::from_fn(|k| offset + model_to_body().transform_point3(rest[k]) - drive.mean_anchor(k));
+        let (offset, places) = rest_places(std::array::from_fn(|k| drive.mean_centre(k)), rest, drive.root);
+        let wheel_shift = std::array::from_fn(|k| places[k] - drive.mean_centre(k));
+        let wheel_ride = std::array::from_fn(|k| places[k] - offset - model_to_body().transform_point3(rest[k]));
+        let radius = parts
+            .iter()
+            .filter(|part| part.effect.wheel.is_some())
+            .filter_map(|part| round_bounds(&part.rest, part.wheel?.1))
+            .map(|bounds| bounds.half_extent.y)
+            .fold(0.0, f32::max);
         let mut playback = Playback {
+            wheels: crate::dirt::Wheels::of(rest, radius),
             drive,
             parts,
             offset,
             wheel_shift,
+            wheel_ride,
             clock: 0.0,
             paused: false,
             rate: 1.0,
@@ -325,10 +340,11 @@ impl Playback {
             cockpit: Cockpit::default(),
             game_chase: Follow::new(crate::game_camera::Settings::default()),
             chase_fov: CHASE_FOV_DEGREES.to_radians(),
-            head: Head::new(true),
+            head: Head::new(crate::head::DEFAULT_LOCK),
             probe: None,
             mirrors: Vec::new(),
             lead: None,
+            staged: None,
         };
         playback.cracks = Cracks::new(playback.windows());
         Ok(playback)
@@ -629,8 +645,57 @@ impl Playback {
         self.lead.filter(|&(index, ..)| index == self.index()).map(|(_, step, car)| (step, car))
     }
 
-    /// The car's pose as drawn: the current frame's, at the physics' newest step in live play.
+    /// Draws the car where a recovery's scene has it ([`crate::recovery`]) until the next call, over the physics' pose.
+    pub fn stage_car(&mut self, staged: Option<Staged>) {
+        self.staged = staged;
+    }
+
+    /// Where a recovery's scene has the car.
+    pub fn staged(&self) -> Option<CarPose> {
+        self.staged.map(|staged| staged.car)
+    }
+
+    /// The car's outside standing on its wheels, in the body's frame ([`crate::recovery::car::Shape`]), dented as it is
+    /// now; `stage` holds its meshes' triangles.
+    pub fn shape(&self, stage: &Stage) -> Shape {
+        let body = self.model_to_car();
+        let places: [Vec3; WHEELS] = std::array::from_fn(|k| {
+            let node = self.parts.iter().find_map(|p| p.wheel.filter(|w| w.0 == k)).map_or(Vec3::ZERO, |w| w.1);
+            body.transform_point3(node) + self.wheel_ride[k]
+        });
+        let shown = self.parts.iter().filter(|part| {
+            let gone = part.detach.is_some_and(|k| self.detached[k].is_some());
+            !(part.interior || gone || part.effect.crack.is_some())
+        });
+        let parts: Vec<_> = shown
+            .map(|part| {
+                let matrix = part.wheel.map_or(body, |(k, centre)| {
+                    Mat4::from_translation(places[k]) * model_to_body() * Mat4::from_translation(-centre)
+                });
+                let tyre = part.wheel.filter(|_| part.effect.wheel.is_some()).map(|(k, _)| places[k].z);
+                (&part.rest, &part.damage, &stage.meshes[part.stage].indices, matrix, tyre)
+            })
+            .collect();
+        // Each part's triangles, and a tyre's height over its hub.
+        let outside = crate::parallel::in_parallel(&parts, |(rest, damage, indices, matrix, tyre)| {
+            let dent = |i: usize| damage.get(i).map_or(Vec3::ZERO, |d| d.0);
+            let place = |(i, v): (usize, &Vertex)| matrix.transform_point3(Vec3::from(v.position) + dent(i));
+            let points: Vec<Vec3> = rest.iter().enumerate().map(place).collect();
+            let radius = tyre.map_or(0.0, |hub| points.iter().map(|p| p.z - hub).fold(0.0, f32::max));
+            let at = |i: u32| points.get(i as usize).copied();
+            let faces = indices.chunks_exact(3).filter_map(|t| Some([at(t[0])?, at(t[1])?, at(t[2])?]));
+            (faces.collect::<Vec<_>>(), radius)
+        });
+        let radius = outside.iter().map(|part| part.1).fold(0.0, f32::max);
+        Shape::new(outside.into_iter().flat_map(|part| part.0).collect(), places, radius)
+    }
+
+    /// The car's pose as drawn: a recovery's ([`Playback::stage_car`]), else the current frame's, at the physics'
+    /// newest step in live play.
     pub fn car(&self) -> CarPose {
+        if let Some(staged) = self.staged {
+            return staged.car;
+        }
         self.led().map_or(self.sample().car, |(_, car)| car)
     }
 
@@ -690,7 +755,7 @@ impl Playback {
 
     /// The camera of `view`: the chase (the game's, [`crate::game_camera`]) turned about its look point by `look`, at
     /// [`Playback::chase_fov`], or one of `mounts` at the horizontal field of view `fov`, radians, shaken in the view
-    /// that takes the seat shake, and turned by the head ([`crate::head`]) there.
+    /// that takes the seat shake ([`Playback::shake`]), and turned by the head ([`crate::head`]).
     pub fn lens(&self, mounts: &Mounts, view: CarView, look: ChaseLook, fov: f32) -> Lens {
         // The look-back key turns the views fixed to the car about their eye, as it swings the chase (ours: 1.02 has
         // no such action, `game_camera`). The bonnet and bumper views also move their eye to the back of the car as
@@ -702,9 +767,7 @@ impl Playback {
             Mount { eye: mount.eye + back, target: mount.target + back, ..mount }
         };
         match mounts.of(view) {
-            Some(mount) if view.shakes() => {
-                behind(self.head.turned(self.mounted(&mount.shaken(self.sample().shake[CAMERA_SHAKE]), fov)))
-            }
+            Some(mount) if view.shakes() => behind(self.head.turned(self.mounted(&mount.shaken(self.shake()), fov))),
             Some(mount) if view == CarView::Bonnet => {
                 let mount = aft(mount);
                 let mut lens = self.mounted(&mount, fov);
@@ -712,9 +775,9 @@ impl Playback {
                     let swap = |v: Vec3| Vec3::new(v.x, v.z, v.y);
                     lens.eye = swap(crate::game_camera::bonnet_lift(probe, swap(lens.eye), mount.near));
                 }
-                behind(lens)
+                behind(self.head.turned(lens))
             }
-            Some(mount) => behind(self.mounted(&aft(mount), fov)),
+            Some(mount) => behind(self.head.turned(self.mounted(&aft(mount), fov))),
             None => match self.game_chase.lens() {
                 Some(lens) => {
                     // The chase follows the frames; it moves on with the car drawn at the newest step.
@@ -730,22 +793,20 @@ impl Playback {
     }
 
     /// The camera of `view` at `car`'s pose, as [`Playback::lens`] but at another pose (the school demo's
-    /// ride): one of `mounts`, shaken by the current frame (the replay holds no shake samples) and turned by
-    /// the head there. The chase has no mount: the caller takes [`Playback::camera_at`].
+    /// ride): one of `mounts`, shaken by the current frame in the view that takes it (the replay holds no shake
+    /// samples) and turned by the head. The chase has no mount: the caller takes [`Playback::camera_at`].
     pub fn lens_at(&self, mounts: &Mounts, view: CarView, car: &CarPose, fov: f32) -> Lens {
         match mounts.of(view) {
-            Some(mount) if view.shakes() => {
-                self.head.turned(self.mounted_at(&mount.shaken(self.sample().shake[CAMERA_SHAKE]), car, fov))
-            }
+            Some(mount) if view.shakes() => self.head.turned(self.mounted_at(&mount.shaken(self.shake()), car, fov)),
             Some(mount) if view == CarView::Bonnet => {
                 let mut lens = self.mounted_at(&mount, car, fov);
                 if let Some(probe) = &self.probe {
                     let swap = |v: Vec3| Vec3::new(v.x, v.z, v.y);
                     lens.eye = swap(crate::game_camera::bonnet_lift(probe, swap(lens.eye), mount.near));
                 }
-                lens
+                self.head.turned(lens)
             }
-            Some(mount) => self.mounted_at(&mount, car, fov),
+            Some(mount) => self.head.turned(self.mounted_at(&mount, car, fov)),
             None => self.camera_at(car, ChaseLook::default()).lens(self.chase_fov),
         }
     }
@@ -755,7 +816,12 @@ impl Playback {
         self.game_chase.set_settings(settings);
     }
 
-    /// Moves the game's chase camera (`crate::game_camera`) and the in-car view's head ([`crate::head`]) to the frame
+    /// The seat shake the cockpit view takes at the current frame, body frame, m: the player's share of it.
+    fn shake(&self) -> Vec3 {
+        self.sample().shake[CAMERA_SHAKE] * (f32::from(self.cockpit.shake) / 100.0)
+    }
+
+    /// Moves the game's chase camera (`crate::game_camera`) and the in-car views' head ([`crate::head`]) to the frame
     /// shown; `swing` is the start orbit's angle while it runs, and `looking_back` the look-back key. The viewer calls
     /// it once per frame drawn.
     pub fn follow_cameras(&mut self, swing: Option<f32>, looking_back: bool) {
@@ -766,10 +832,11 @@ impl Playback {
         self.head.follow(|i| (samples[i].step, samples[i].car), index, self.drive.clock.step);
     }
 
-    /// Takes the cockpit view's choices (`crate::camera_prefs`): the head, the crew and the car's wheel.
+    /// Takes the in-car views' choices (`crate::camera_prefs`): the lock to the horizon, the shake, the crew and the
+    /// car's wheel.
     pub fn set_cockpit(&mut self, cockpit: Cockpit) {
         self.cockpit = cockpit;
-        self.set_head(cockpit.head);
+        self.head.set_lock(f32::from(cockpit.lock) / 100.0);
     }
 
     /// Whether the cockpit view draws the driver's arms and the co-driver (`CarView::crew`).
@@ -777,19 +844,14 @@ impl Playback {
         [self.cockpit.driver, self.cockpit.codriver]
     }
 
-    /// Turns the in-car view's head ([`crate::head`]) on or off.
-    pub fn set_head(&mut self, on: bool) {
-        self.head.set_on(on);
-    }
-
     /// Gives the cameras the stage's collision mesh: the game chase's probes and the bonnet view's ground probe.
     pub fn set_probe(&mut self, probe: Option<std::sync::Arc<StageProbe>>) {
         self.probe = probe;
     }
 
-    /// Model space to the physics frame for the body meshes at `sample`.
-    pub fn model_to_physics(&self, sample: &Sample) -> Mat4 {
-        physics_pose(&sample.car) * Mat4::from_translation(self.offset) * model_to_body()
+    /// Model space to the physics frame for the body meshes of the `car` posed so.
+    pub fn model_to_physics(&self, car: &CarPose) -> Mat4 {
+        physics_pose(car) * Mat4::from_translation(self.offset) * model_to_body()
     }
 
     /// Model space to the physics body's frame (z up), for things placed on the car model.
@@ -833,15 +895,22 @@ impl Playback {
                 || swung.is_some()
                 || part.motion != Mat4::IDENTITY;
             // A wheel's hub: its place before its roll.
-            let hub = part.wheel.map(|(k, _)| {
+            let hub = part.wheel.map(|(k, centre)| {
+                let place = match self.staged {
+                    Some(staged) => {
+                        self.model_to_car().transform_point3(centre) + self.wheel_ride[k] + Vec3::Z * staged.travel[k]
+                    }
+                    None => Vec3::from(sample.wheels[k].centre()) + self.wheel_shift[k],
+                };
                 physics_to_stage()
                     * physics_pose(&car)
-                    * Mat4::from_translation(Vec3::from(sample.wheels[k].anchor) + self.wheel_shift[k])
-                    * model_to_body()
+                    * Mat4::from_translation(place)
+                    * wheel_to_body(k, Vec3::from(sample.wheels[k].axle))
             });
             let matrix = own.then(|| match (part.wheel, hub) {
                 (Some((k, centre)), Some(hub)) => {
-                    let roll = if part.effect.wheel.is_some() { sample.wheels[k].roll } else { 0.0 };
+                    let staged = self.staged.map_or(0.0, |staged| staged.roll);
+                    let roll = if part.effect.wheel.is_some() { sample.wheels[k].roll - staged } else { 0.0 };
                     hub * Mat4::from_axis_angle(WHEEL_ROLL_AXIS, roll) * Mat4::from_translation(-centre)
                 }
                 _ => match detached {
@@ -893,6 +962,7 @@ impl Playback {
             .collect();
         renderer.set_lamps(&lamps);
         renderer.set_car_body(body);
+        renderer.set_car_wheels(self.wheels);
         let mirrors: Vec<_> = self.mirrors.iter().filter(|_| self.interior).map(|glass| glass.placed(body)).collect();
         renderer.set_mirrors(&mirrors);
     }
@@ -923,7 +993,12 @@ impl Playback {
                         None => body * part.motion,
                     },
                 },
-                Some(_) => body * part.motion,
+                Some((k, _)) => {
+                    car_to_stage(car)
+                        * Mat4::from_translation(self.wheel_ride[k] + self.offset)
+                        * model_to_body()
+                        * part.motion
+                }
             });
             if let Some(matrix) = part.give(renderer, matrix, None) {
                 let vertices = part.placed(matrix);
@@ -949,6 +1024,7 @@ impl Playback {
             .collect();
         renderer.set_lamps(&lamps);
         renderer.set_car_body(body);
+        renderer.set_car_wheels(self.wheels);
         let mirrors: Vec<_> = self.mirrors.iter().filter(|_| interior).map(|glass| glass.placed(body)).collect();
         renderer.set_mirrors(&mirrors);
     }

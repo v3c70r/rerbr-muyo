@@ -8,8 +8,8 @@
 //! equilibrium by the tyres: for the longitudinal case the wheels are locked by the brake (a static force on the
 //! tyre), for the lateral case the tyres' own lateral force.
 
-mod common;
-mod validation_support;
+use crate::common;
+use crate::validation_support;
 use validation_support::*;
 
 use rerbr_car_contract::{CarControl, CarPhysics};
@@ -87,6 +87,9 @@ fn hub_weight_bypasses_the_spring_even_across_helper_engagement() {
 /// symmetric about its centre line, the loads sum to the weight.
 #[test]
 fn s1_static_axle_loads_follow_the_cg() {
+    if no_car() {
+        return;
+    }
     let mut car = golf();
     let p = params(&mut car);
     rest(&mut car, 3.0);
@@ -106,6 +109,9 @@ fn s1_static_axle_loads_follow_the_cg() {
 /// `dF / (2 L) (1/k_f + 1/k_r)` (small angles, the rates the wheel's spring and the tyre in series).
 #[test]
 fn s2_braking_load_transfer_and_pitch_gradient() {
+    if no_car() {
+        return;
+    }
     let mut car = golf();
     let p = params(&mut car);
     let w = weight(&p);
@@ -126,19 +132,19 @@ fn s2_braking_load_transfer_and_pitch_gradient() {
     assert!((l[2] + l[3] - want_r).abs() < 0.02 * transfer, "rear {} against {want_r}", l[2] + l[3]);
     let pitch = attitude(&car).0 - pitch0;
     // The body's drop at each axle: the element's compression over the wheel's path plus the tyre's deflection. The
-    // element carries `Fn j_z + Ft j_x` (virtual work through the wheel's path): the rear trailing arm moves the wheel
-    // forward as it rises (`j_x`), so the braking force on the wheel (taken as `a/g` of its load, the tyres equally
-    // used) unloads the spring: the textbook anti-lift of a trailing arm (Gillespie 14, Reimpell). The front strut
-    // moves straight up and has none.
+    // element carries `Fn j_z + Ft j_x` (virtual work through the wheel's path): the braking force on the wheel (taken as
+    // `a/g` of its load, the tyres equally used) acts at the contact point, and the brake holds the wheel to its knuckle, so
+    // the point swings with the knuckle's whole turn: back as a trailing arm rises, which holds the tail down, the textbook
+    // anti-lift (Gillespie 14, Reimpell), and by the strut's change of caster at the front.
     let spec = golf_resolved();
     let static_load = [0.3118, 0.3118, 0.1882, 0.1882].map(|s| s * w);
     let drop = |i: usize| {
         let q = car.wheels()[i].pose.strut_travel;
         let other = if i < 2 { 0.0 } else { car.wheels()[i ^ 1].pose.strut_travel };
         let j = car.kinematics(i).at(q, other).j;
-        // The braking force acts at the contact point, which the knuckle's turn (caster change, the arm's swing)
-        // moves differently from the wheel centre.
-        let jx = f64::from(contact_jacobian(&car, i, q, other, 0.2885).x);
+        let pose = car.kinematics(i).at(q, other);
+        let held = (pose.spin_axis * pose.spin_turn).cross(glam::Vec3::new(0.0, 0.0, -0.2885));
+        let jx = f64::from(contact_jacobian(&car, i, q, other, 0.2885).x + held.x);
         let jz = f64::from(j.z);
         let dfn = if i < 2 { 0.5 * transfer } else { -0.5 * transfer };
         let ft = decel / G * (static_load[i] + dfn);
@@ -161,6 +167,9 @@ fn s2_braking_load_transfer_and_pitch_gradient() {
 /// `phi = m a h / (K_f + K_r - W h)` (Gillespie 8.x with the roll axis through the two roll centres: `h` is the CG's height above it) and shifts load `K_axle phi / t` at each wheel.
 #[test]
 fn s3_lateral_load_transfer_roll_gradient_and_split() {
+    if no_car() {
+        return;
+    }
     let mut car = golf();
     let p = params(&mut car);
     let accel = 0.3 * G;
@@ -213,6 +222,9 @@ fn s3_lateral_load_transfer_roll_gradient_and_split() {
 /// Reassemble the spec's pitch inertia at the init pose from the hubs and the collision body.
 #[test]
 fn sprung_pitch_inertia_is_about_the_sprung_centre() {
+    if no_car() {
+        return;
+    }
     let mut car = golf();
     let expected = params_of(&mut car, golf_resolved()).sprung_iy;
     car.place(placed_pose(&car));
@@ -226,20 +238,16 @@ fn sprung_pitch_inertia_is_about_the_sprung_centre() {
 /// spinning. The work of the force there must equal the work projected onto the strut.
 #[test]
 fn lateral_force_does_work_through_both_hub_motion_and_knuckle_turn() {
+    if no_car() {
+        return;
+    }
     use glam::{DQuat, Mat3, Vec3};
     use rerbr_car_contract::GroundHit;
     use rerbr_car_physics::suspension::assemble;
 
     let car = golf();
     let rotation = Mat3::from_rotation_x(0.05);
-    let ground = GroundHit {
-        normal: Vec3::Z.to_array(),
-        point: [0.0; 3],
-        surface_tags: [0; 2],
-        surface_blend: 0.0,
-        wetness: 0.0,
-        soil_depth: 0.0,
-    };
+    let ground = GroundHit::flat([0.0; 3], 0);
     let radius = 0.285;
     let rack = 0.01;
     let q = 0.061;

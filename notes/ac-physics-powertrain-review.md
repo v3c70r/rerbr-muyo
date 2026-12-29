@@ -33,7 +33,7 @@ fixed before the other work.
 | Idle | no idle control: a floor of 15 N·m below idle (`engine.rs:step`, stall off by default) | idle governor / ECU idle loops, anti-stall | ours better | none |
 | Stall, start | stall flag off by default; below idle −0.01·rpm or starter torque | stall under 0.4 idle with the clutch in; starter turns it over free of the wheels (`DriveState::step`) | ours better | none |
 | Turbo | rotation moves to target = (gas·rpm/ref)^γ at LAG_UP/LAG_DN per step; boost = MAX_BOOST·rotation capped by wastegate; only full-throttle torque is multiplied by (1 + boost) (`engine.rs:Turbo::step`, `step_turbos`) | pressure ratio through the manifold, turbo shaft speed, wastegate, anti-lag, blow-off (`turbo.rs`) | ours better; AC's lag is a rate, not a spool | none |
-| Air density | torque × air density (from ambient temperature, 1.2922 − 0.0041·T) × 0.826 (`engine.rs:step`, `get_air_density`) | `Inputs.pressure/temperature` exist, set to ISA 101325 Pa / 288.15 K (`defaults.rs`) | ours capable, unused | wire weather/altitude in (section 9, rank 5) |
+| Air density | torque × air density (from ambient temperature, 1.2922 − 0.0041·T) × 0.826 (`engine.rs:step`, `get_air_density`) | `Inputs.pressure/temperature` exist, set to the calibration's reference air, 101325 Pa / 293.15 K (`gas::P_REF`, `T_REF`), so a car makes its stated curve | ours capable, unused | wire weather/altitude in (section 9, rank 5) |
 | Torque ripple | `OVERLAP_*` sinusoid (cam overlap) | none | AC cosmetic | none |
 
 ## 2. Clutch
@@ -120,7 +120,7 @@ pressure and wear, and a loose-surface model.
 | Item | AC | Ours | Verdict | Suggestion |
 | --- | --- | --- | --- | --- |
 | Slip definition | slip ratio κ = (ωR − V)/|V|; slips x = κ/(1+κ), y = tan α/(1+κ), combined s = |(x, y)|, or exponent norm with COMBINED_FACTOR; below 1 m/s hub speed: κ = 0.5·slide, α = −5.5·v_y, clamped to ±1 | Pacejka theoretical slips s = V_s/V_r; the force along the patch's sliding velocity | equivalent at speed; ours is a real brush so it reaches standstill | none |
-| Combined slip | normalised curve of |s| times separate D_x, D_y, directed by x/s and y/s: an ellipse of peaks | one friction applied along the sliding velocity; scorecard note: Fy/Fy0 0.292 at κ −0.25, α 4° against the band 0.23–0.27 (`tyre-model.md` Open) | ours physical; AC's ellipse cheaper | none |
+| Combined slip | normalised curve of |s| times separate D_x, D_y, directed by x/s and y/s: an ellipse of peaks | one friction applied along the sliding velocity; scorecard note: Fy/Fy0 0.292 at κ −0.25, α 4° against the band 0.23–0.27 (`tyre-evidence.md` Open) | ours physical; AC's ellipse cheaper | none |
 | Load sensitivity | D(F) = F^exp·mult/F or spline (`get_static_dy`); stiffness peak slip interpolated by load | cornering ∝ F^0.6, peak ∝ F^0.87, longitudinal F^1.2/0.93 (`brush.rs`) | equivalent; ours from published sets, calibrated to NGP | none |
 | Camber | camber acts as extra slip angle (camber_gain·sin γ) and scales peak D_y by a DCAMBER curve (loss away from the leaning side) | camber thrust only: lateral slip velocity −0.05·sin γ·|V_r| (`brush::camber_slip_velocity`); no peak-grip change with camber | **AC better for peak grip vs camber** | rank 4 |
 | Speed sensitivity | D/(1 + SPEED_SENSITIVITY·slide speed) | Stribeck + Burckhardt exp(−0.008·V_s), fitted to TRL locked-wheel braking, wet loss with speed | ours better supported | none |
@@ -152,7 +152,7 @@ pressure and wear, and a loose-surface model.
    rr1·v² term and pressure and slip factors; real tyres grow about 0.002–0.004 over 0–200 km/h and with pressure.
    Fix: add a quadratic speed term to `ROLLING_RESISTANCE` use in `wheel.rs`, with the coefficient from a tyre
    resistance source, and keep the coast fit. Verify: the `tarmac-car-coast-crr` and `ice-car-coast-crr` scorecard rows
-   (already MISS, `tyre-model.md` Open item 3) move into band, and the top speed of a WRC car (aero + rolling) stays within
+   (already MISS, `tyre-evidence.md` Open item 3) move into band, and the top speed of a WRC car (aero + rolling) stays within
    its telemetry drag-area fit.
 4. **Camber changes only thrust, not peak grip.** AC reduces D_y by a camber table and adds a camber slip; ours adds
    a thrust of 5 % of the cornering stiffness and leaves the peak alone. In a corner the loaded outside tyre at
@@ -160,7 +160,7 @@ pressure and wear, and a loose-surface model.
    slick/road curve) in `brush::eval` multiplied before the limit; calibrate so the NGP-fit scorecard stays. Verify:
    the cornering circle's lateral g against camber; the NGP scorecard unchanged at zero camber (bit-exact when the
    factor is 1 at 0°).
-5. **Air properties fixed (ISA).** Aero uses 1.225; the engine model takes pressure and temperature but gets ISA.
+5. **Air properties fixed (ISA).** Done in 0.1.48 (`rerbr_car_physics::air`). Before: aero uses 1.225; the engine model takes pressure and temperature but gets ISA.
    AC links both to ambient temperature (and a CSP-free default 20 °C). Fix: pass the world's pressure and
    temperature to `aero.rs` and the engine inputs. Verify: a hot-day and a high-altitude run lose torque and drag
    in proportion (6 % per 1000 m for naturally aspirated).

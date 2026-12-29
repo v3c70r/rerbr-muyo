@@ -20,7 +20,7 @@ use crate::extras::Extra;
 use crate::voice::Command;
 use crate::world::{distance_gain, pan};
 
-use super::{ramp, Step};
+use super::{distance, ramp, Step};
 
 const BED_SIZE: f32 = 12.0;
 const BED_MOST: f32 = 1.5;
@@ -40,10 +40,6 @@ const CLICKS: [u32; 2] = [3, 5];
 const CLICK_GAP: f32 = 0.16;
 const CLICK_RANGE: (f32, f32) = (3.0, 40.0);
 const CLICK_GAIN: f32 = 0.8;
-
-fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
-}
 
 /// The crowd cues' state between steps.
 #[derive(Debug, Clone)]
@@ -75,7 +71,7 @@ impl Crowd {
         };
 
         let (mut power, mut sides) = (0.0, 0.0);
-        for group in people.iter().filter(|g| g.role == Role::Spectator) {
+        for group in people.iter().chain(&at.context.cheering).filter(|g| g.role == Role::Spectator) {
             let size = (group.count as f32 / BED_SIZE).sqrt().min(BED_MOST);
             let reach = (1.0 - ramp(BED_REACH, distance(scene.listener, group.at))).powi(2);
             let cheer = BED_CALM + (1.0 - BED_CALM) * (1.0 - ramp(BED_CAR, distance(scene.car, group.at)));
@@ -93,7 +89,7 @@ impl Crowd {
 
         self.fans += at.dt;
         self.near.resize(people.len(), false);
-        let fast = at.sound.speed.abs() > PASS_SPEED;
+        let fast = at.car.speed.abs() > PASS_SPEED;
         for (k, group) in people.iter().enumerate() {
             let d = distance(scene.car, group.at);
             let near = d < PASS[usize::from(self.near[k])];
@@ -136,7 +132,7 @@ impl Crowd {
 
 #[cfg(test)]
 mod tests {
-    use rbr_recording::sound::Sound;
+    use rbr_recording::car::CarState;
 
     use super::super::tests::{gain, step};
     use super::*;
@@ -150,14 +146,14 @@ mod tests {
     /// The car (and the camera in it) driving along x at 20 m/s from `from` for `steps` steps of 0.05 s: every
     /// command, with its step.
     fn drive(crowd: &mut Crowd, people: &[Group], from: f32, steps: usize) -> Vec<(usize, Command)> {
-        let sound = Sound { speed: 20.0, ..Sound::default() };
+        let state = CarState { speed: 20.0, ..CarState::default() };
         let context = Context { people: people.into(), ..Context::default() };
         (0..steps)
             .flat_map(|k| {
                 let x = from + k as f32;
                 let scene = Scene { listener: [x, 0.0, 1.0], car: [x, 0.0, 0.0], ..Scene::default() };
                 let mut out = Vec::new();
-                crowd.step(&Step { dt: 0.05, ..step(&sound, &scene, &context) }, &mut out);
+                crowd.step(&Step { dt: 0.05, ..step(&state, &scene, &context) }, &mut out);
                 out.into_iter().map(move |c| (k, c))
             })
             .collect()
@@ -189,6 +185,17 @@ mod tests {
     }
 
     #[test]
+    fn the_people_at_a_righted_car_cheer() {
+        let state = CarState::default();
+        let cheering = Some(group(Role::Spectator, 0.0, 5));
+        let mut out = Vec::new();
+        Crowd::default().step(&step(&state, &Scene::default(), &Context { cheering, ..Context::default() }), &mut out);
+        let bed = out.iter().find_map(|c| gain(&[*c], Extra::Spectators)).unwrap();
+        assert!(bed > 0.4, "{bed}");
+        assert_eq!(count(&out.into_iter().map(|c| (0, c)).collect::<Vec<_>>(), Extra::AirHorn), 0);
+    }
+
+    #[test]
     fn a_group_does_its_thing_once_a_pass() {
         // Sixteen groups 300 m apart: about half sound a horn or bells, each once.
         let fans: Vec<Group> = (0..16).map(|k| group(Role::Spectator, k as f32 * 300.0, 8)).collect();
@@ -210,11 +217,11 @@ mod tests {
 
     #[test]
     fn a_car_standing_by_a_group_is_no_pass() {
-        let sound = Sound::default();
+        let state = CarState::default();
         let context = Context { people: [group(Role::Photographer, 0.0, 1)].into(), ..Context::default() };
         let mut crowd = Crowd::default();
         let mut out = Vec::new();
-        (0..100).for_each(|_| crowd.step(&step(&sound, &Scene::default(), &context), &mut out));
+        (0..100).for_each(|_| crowd.step(&step(&state, &Scene::default(), &context), &mut out));
         assert_eq!(out.iter().filter(|c| gain(&[**c], Extra::Shutter).is_some()).count(), 0);
     }
 }

@@ -115,8 +115,30 @@ impl Lsp {
         Ok(())
     }
 
+    /// Adds `key value` as the first line of the block at `path`, indented as the line after it.
+    pub fn insert_first(&mut self, path: &[&str], key: &str, value: &str) -> Result<(), String> {
+        let scope = self.scope(path).map_err(|e| format!("{}: {e}", path.join("/")))?;
+        let line = |from: usize| self.text[from..].find('\n').map_or(self.text.len(), |i| from + i + 1);
+        let at = line(scope.start);
+        let next = &self.text[at..line(at)];
+        let indent = &next[..next.len() - next.trim_start().len()];
+        let eol = if next.ends_with("\r\n") { "\r\n" } else { "\n" };
+        let text = format!("{indent}{key}\t{value}{eol}");
+        self.text.insert_str(at, &text);
+        Ok(())
+    }
+
     pub fn has_block(&self, path: &[&str]) -> bool {
         self.scope(path).is_ok()
+    }
+
+    /// A surface which inherited every drive key from common.lsp can lack this block.
+    pub(crate) fn ensure_drive(&mut self) -> Result<(), String> {
+        if !self.has_block(&["CAR_ROOT", "Drive"]) {
+            let eol = if self.text.contains("\r\n") { "\r\n" } else { "\n" };
+            self.insert_first(&["CAR_ROOT"], "Drive", &format!("(\"Drive\"{eol}\t\t)"))?;
+        }
+        Ok(())
     }
 }
 
@@ -125,6 +147,18 @@ mod tests {
     use super::*;
 
     const T: &str = "((\"PhysicsEngine\"\n DefManager\n (\n  (\"Wheel\"\n\t(\"CAR_WHEEL_LF\"\n\t InverseMass\t0.0206 ; hub\n\t Tyre\n\t (\"Tyre\"\n\t  CarcassRadius_NGP\t0.305\n\t  InverseMass\t9\n\t  )\n\t))\n  (\"Wheel\"\n\t(\"CAR_WHEEL_RF\"\n\t InverseMass\t0.5\n\t))\n ))\n";
+
+    #[test]
+    fn a_surface_can_override_an_inherited_brake_without_replacing_its_drive() {
+        let mut lsp = Lsp::new("(\"CAR_ROOT\"\r\n  SetupSpec 0\r\n)\r\n".into());
+        lsp.ensure_drive().unwrap();
+        let path = &["CAR_ROOT", "Drive"];
+        lsp.insert_first(path, "BrakeRadiusEff_LF_NGP", "0.12").unwrap();
+        lsp.ensure_drive().unwrap();
+        assert_eq!(lsp.get(path, "BrakeRadiusEff_LF_NGP").unwrap(), "0.12");
+        assert_eq!(lsp.text.matches("\"Drive\"").count(), 1);
+        assert_eq!(lsp.text.matches('\n').count(), lsp.text.matches("\r\n").count());
+    }
 
     #[test]
     fn sets_in_the_named_block_only() {
@@ -143,6 +177,15 @@ mod tests {
         l.insert_after(&["A"], "One", "OneAndAHalf", "1.5").unwrap();
         assert_eq!(l.text, "((\"A\"\r\n  One\t1\r\n  OneAndAHalf\t1.5\r\n  Two\t2\r\n))\r\n");
         assert!(l.insert_after(&["A"], "Nope", "X", "1").is_err());
+    }
+
+    #[test]
+    fn inserts_a_key_first_in_its_block() {
+        let mut l = Lsp::new(T.to_owned());
+        l.insert_first(&["CAR_WHEEL_LF", "Tyre"], "Performance_NGP", "1").unwrap();
+        assert_eq!(l.get(&["CAR_WHEEL_LF", "Tyre"], "Performance_NGP").unwrap(), "1");
+        assert!(l.text.contains("(\"Tyre\"\n\t  Performance_NGP\t1\n\t  CarcassRadius_NGP"), "{}", l.text);
+        assert!(l.insert_first(&["Nope"], "X", "1").is_err());
     }
 
     #[test]

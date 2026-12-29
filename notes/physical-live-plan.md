@@ -100,7 +100,7 @@ carry it. Supply: **H**ave today, **S**mall addition, **N**GP-only (stub/off for
 | 26 | live/realtime.rs `logged()` digest | frame digest for frame-log/replay compare | `read::frame_bytes_digest` | **H** over synthesised bytes; replay compare **off** (M7) |
 | 27 | live/mod.rs:440 `wheel_force()` per realtime step | force [-1,1] to the wheel each step: NGP's (`read::ngp_wheel_force`), or with `--ffb-tyres` the tyre model's (`rbr_ffb::tyre_ffb`, +levers/surface trials) | `read::...` on the Runner | tyre model over contract reads **S** (FFB §; must-have); NGP path **not used** for physical; levers/surface **N** v1 |
 | 28 | live/mod.rs `picture()` splits/pace/flow/school/laps records | race clock, splits, callouts, flow events | `Game` state (not car reads) | **H** unchanged if #2 sample is right |
-| 29 | rbr-render live/read.rs:115 `read_frame_records` → live/mod.rs:367 `keep()` | all records above → `Hud`, `HudModel.answer_over`, sound `Inputs`, damage, lamps | protocol | **H** unchanged (standalone keeps protocol) |
+| 29 | `rbr_recording::live::Answer::read` → rbr-render live/mod.rs `keep()` | all records above → `Hud`, `HudModel.answer_over`, sound `Inputs`, damage, lamps | protocol | **H** unchanged (standalone keeps protocol) |
 | 30 | playback/drive.rs:69 `Drive::parse_with` | FRM1: car/wheels poses, header control, track/shake/hold/brake-lamp/assist words | frame bytes | as #10 |
 | 31 | playback/mod.rs:754 `apply()` | body pose; wheel `centre()`+roll per wheel part | `Sample` | **H** (`CarPose`+`WheelPose`; centre uses anchor since hub=0) |
 | 32 | playback/mod.rs:635 `lens()`/`mounted()`, head.rs `follow`, game_camera `follow_cameras` | pose history (chase/head), seat shake[2] (cockpit shake) | `Sample` | poses **H**; shake 0 → rigid cockpit (head levelling still works) |
@@ -135,10 +135,8 @@ Today `Live::wheel_force` (live/mod.rs:440) returns NGP's filtered torque force
   contact one effective radius under the hub about the steering axis, lever clamped ±100 mm),
   plus `read::caster_inputs` (effective radius, contact long. velocity) and rack ratio.
 - **Surface trial** (`--ffb-surface W`, surface_ffb.rs `Texture::fold`): the same adds split by
-  `steer_parts::parts` (longitudinal+vertical about the steering axis, 5–30 Hz) plus a
-  synthetic ISO-8608 grain (5–150 Hz) from `read::synthetic_inputs` (vertical stiffness, normal
-  load, two surface classes+blend, soil depth) and `read::ffb_inputs` (rack ratio, sensitivity,
-  forward speed); soft limit 0.3·S.
+  `steer_parts::parts` (longitudinal+vertical about the steering axis, 5–30 Hz) with
+  `read::ffb_inputs` (rack ratio, sensitivity); soft limit 0.3·S.
 - **Shaping (both paths):** `tyre_ffb::force` → `read::ffb_force` → `ffb_curve::curve`
   (`sign(T)·(1−0.975^(|T|·100/S))`, S = car sensitivity after the `--ffb-sensitivity`
   percentage; 0 while muted/override — read/ffb.rs:88, car_body/ffb_curve.rs:13). Viewer:

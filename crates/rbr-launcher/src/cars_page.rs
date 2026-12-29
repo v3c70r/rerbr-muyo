@@ -55,14 +55,19 @@ impl Form {
             Some(Action::Remove(removed)) => {
                 self.cars_page.browser.removed();
                 // A failed removal shows as a toast, as a finished download does.
+                let packs = crate::official::Kind::Car.dir(&self.here());
                 let result = match &removed {
                     RemovedCar::Pack(pack) => crate::car_packs::remove(&self.cars_dir(), pack),
+                    RemovedCar::Spec(folder) if folder.starts_with(&packs) => {
+                        crate::catalog::remove_spec(&packs, folder)
+                    }
                     RemovedCar::Spec(folder) => crate::catalog::remove_spec(&self.vehicles_dir(), folder),
                 };
                 if let Err(e) = result {
                     self.content.toast = Some(crate::content::Toast { lines: vec![(false, e)], import: false });
                 }
                 self.rescan_cars();
+                self.packs = crate::official::installed(&self.here());
             }
             Some(Action::Back) | None => {}
         }

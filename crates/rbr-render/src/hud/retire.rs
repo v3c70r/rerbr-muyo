@@ -11,19 +11,18 @@
 //!
 //! The texts are 1.02's English string table's (`bstrings.eng`); the panels' look is ours, as the rest of the HUD's.
 
+use crate::fonts::{regular, semibold};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Vec2};
 use rbr_recording::flow::MessageBox;
 use rbr_recording::splits::Splits;
 
+use super::menu::{veil, DIM, LIT, PANEL, TEXT};
 use super::model::HudView;
+use super::stock::{ACCENT, LAMP_ON};
 use super::time_label;
 
 /// The end page of a finish in a car that can't drive, before the rally's last stage.
 pub const PAGE_FAILED: u32 = 0x18;
-const PANEL: Color32 = Color32::from_rgba_premultiplied(10, 10, 12, 235);
-const TEXT: Color32 = Color32::from_gray(235);
-const DIM: Color32 = Color32::from_gray(160);
-const FAILED: Color32 = Color32::from_rgb(220, 70, 60);
 /// The pause behind a message box: the game shows its pause menu's page there (ours: a dimmed screen).
 const PAUSE: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 110);
 
@@ -53,35 +52,35 @@ pub fn paint(ctx: &egui::Context, state: &HudView, splits: Option<&Splits>) {
     let tint = |alpha: Option<f32>, [r, g, b]: [u8; 3]| {
         if let Some(a) = alpha {
             let a = (a.clamp(0.0, 1.0) * 255.0) as u8;
-            painter.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
+            veil(&painter, screen, Color32::from_rgba_unmultiplied(r, g, b, a));
         }
     };
     tint(state.red, [255, 0, 0]);
     tint(state.black, [0, 0, 0]);
     if let Some(message) = state.message_box {
-        painter.rect_filled(screen, 0.0, PAUSE);
-        dialog(&painter, screen, "Retired", message_text(message), "accept: Enter", DIM);
+        veil(&painter, screen, PAUSE);
+        dialog(&painter, screen, "Retired", message_text(message), "Enter, A or a click goes on", ACCENT);
     }
     if state.end_page == Some(PAGE_FAILED) {
-        let time = splits.map(|s| format!("stage time {} (it counts)", time_label(f64::from(s.race_time))));
-        dialog(&painter, screen, "Failed", failed_text(state.service_next), &time.unwrap_or_default(), FAILED);
+        let time = splits.map(|s| format!("Stage time {}. It counts.", time_label(f64::from(s.race_time))));
+        dialog(&painter, screen, "Failed", failed_text(state.service_next), &time.unwrap_or_default(), LAMP_ON);
     }
 }
 
-/// A centred panel: the title, the text and a footer line.
-fn dialog(painter: &Painter, screen: Rect, title: &str, text: &str, footer: &str, title_colour: Color32) {
-    let lines = text.lines().count() as f32;
-    let size = Vec2::new(560.0, 96.0 + 20.0 * lines);
-    let panel = Rect::from_center_size(screen.center(), size);
-    painter.rect_filled(panel, 8.0, PANEL);
-    let mut at = Pos2::new(panel.center().x, panel.min.y + 16.0);
-    painter.text(at, Align2::CENTER_TOP, title, FontId::proportional(24.0), title_colour);
-    at.y += 40.0;
-    for line in text.lines() {
-        painter.text(at, Align2::CENTER_TOP, line, FontId::proportional(16.0), TEXT);
-        at.y += 20.0;
-    }
-    painter.text(Pos2::new(at.x, panel.max.y - 26.0), Align2::CENTER_TOP, footer, FontId::proportional(13.0), DIM);
+/// A centred panel under a bar of `accent`: the title, the text and a footer line.
+fn dialog(painter: &Painter, screen: Rect, title: &str, text: &str, footer: &str, accent: Color32) {
+    let width = 560.0;
+    let text = painter.layout(text.to_owned(), FontId::new(16.0, regular()), TEXT, width - 64.0);
+    let panel = Rect::from_center_size(screen.center(), Vec2::new(width, 118.0 + text.size().y));
+    painter.rect_filled(panel, 6.0, PANEL);
+    let left = panel.min.x + 32.0;
+    painter.rect_filled(Rect::from_min_size(Pos2::new(left, panel.min.y + 22.0), Vec2::new(28.0, 3.0)), 0.0, accent);
+    let write = |y: f32, text: &str, size: f32, family, colour: Color32| {
+        painter.text(Pos2::new(left, y), Align2::LEFT_TOP, text, FontId::new(size, family), colour);
+    };
+    write(panel.min.y + 32.0, title, 24.0, semibold(), LIT);
+    painter.galley(Pos2::new(left, panel.min.y + 70.0), text, TEXT);
+    write(panel.max.y - 36.0, footer, 13.0, regular(), DIM);
 }
 
 #[cfg(test)]

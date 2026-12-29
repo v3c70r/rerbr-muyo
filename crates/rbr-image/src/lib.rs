@@ -2,6 +2,12 @@
 //! cars use) to RGBA8, and DXT1/DXT5/BC7 `.dds` encoding with mips.
 
 use rbr_formats::dds;
+use rbr_formats::le::{u16_at, u32_at};
+use rbr_formats::rbz::DEFLATE_MOST;
+
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: rbr_formats::damage::Capped = rbr_formats::damage::Capped;
 
 /// An image as RGBA8 texels.
 pub type Image = (u32, u32, Vec<u8>);
@@ -16,7 +22,7 @@ pub fn decode(bytes: &[u8]) -> Option<Image> {
     if bytes.get(..4) != Some(b"DDS ") {
         return decode_image(bytes);
     }
-    let word = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let word = |at: usize| u32_at(bytes, at);
     let (height, width) = (word(12)?, word(16)?);
     let fourcc = bytes.get(FOURCC..FOURCC + 4)?;
     let dxgi = if fourcc == b"DX10" { word(HEADER) } else { None };
@@ -26,6 +32,9 @@ pub fn decode(bytes: &[u8]) -> Option<Image> {
         _ => None,
     };
     if let Some(format) = block {
+        if ![width, height].iter().all(|side| (1..=dds::MAX_DIMENSION).contains(side)) {
+            return None;
+        }
         let start = HEADER + if dxgi.is_some() { 20 } else { 0 };
         let size = format.compressed_size(width as usize, height as usize);
         let data = bytes.get(start..start + size)?;
@@ -119,11 +128,183 @@ pub fn encode(alpha: bool, width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
     let format = if alpha { texpresso::Format::Bc3 } else { texpresso::Format::Bc1 };
     let fourcc = if alpha { *b"DXT5" } else { *b"DXT1" };
     with_mips(alpha, width, height, rgba, fourcc, |width, height, rgba| {
-        let mut block = vec![0; format.compressed_size(width as usize, height as usize)];
-        let params = texpresso::Params { algorithm: texpresso::Algorithm::RangeFit, ..Default::default() };
-        format.compress(rgba, width as usize, height as usize, params, &mut block);
+        compress(format, texpresso::Algorithm::RangeFit, width, height, rgba)
+    })
+}
+
+/// One level of `rgba` as blocks of `format`.
+pub fn compress(
+    format: texpresso::Format,
+    algorithm: texpresso::Algorithm,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Vec<u8> {
+    let (width, height) = (width as usize, height as usize);
+    let mut blocks = vec![0; format.compressed_size(width, height)];
+    format.compress(rgba, width, height, texpresso::Params { algorithm, ..Default::default() }, &mut blocks);
+    blocks
+}
+
+/// [`encode`] with the cluster-fit search: slower, and it keeps near-grey blocks near-grey (range fit rounds each
+/// endpoint channel on its own, which tints a dark smooth grey in blocks). A DXT5 block whose texels share one hue
+/// (asphalt: only the light varies) is then refitted by [`hue_refit`], so its endpoints do not drift off that hue; a crack
+/// or stain in the block keeps its own colour.
+pub fn encode_fine(alpha: bool, width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
+    let (format, fourcc) = if alpha { (texpresso::Format::Bc3, *b"DXT5") } else { (texpresso::Format::Bc1, *b"DXT1") };
+    with_mips(alpha, width, height, rgba, fourcc, |width, height, rgba| {
+        let mut block = compress(format, texpresso::Algorithm::ClusterFit, width, height, rgba);
+        if alpha {
+            hue_refit(rgba, width as usize, height as usize, &mut block);
+        }
         block
     })
+}
+
+/// How heavily a palette colour's drift off its block's hue weighs against a texel's light error (both in 8-bit levels).
+const HUE_WEIGHT: f32 = 12.;
+
+fn expand565(c: u16) -> [f32; 3] {
+    let (r, g, b) = ((c >> 11) as u32 & 31, (c >> 5) as u32 & 63, c as u32 & 31);
+    [((r << 3) | (r >> 2)) as f32, ((g << 2) | (g >> 4)) as f32, ((b << 3) | (b >> 2)) as f32]
+}
+
+fn light(c: [f32; 3]) -> f32 {
+    0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+}
+
+/// The DXT5 colour half of each block in `blocks` (16 bytes a block, colour from byte 8) refitted on the block's mean
+/// hue (its opaque texels): the 5:6:5 endpoints are chosen among the grid points nearest the block's light range on
+/// that hue line, by the cost of the light error plus [`HUE_WEIGHT`] times the chroma error (a texel's offset from the
+/// hue line against its palette colour's), and replace the encoder's if cheaper. A one-hue texel pays for a palette
+/// colour that drifts off the hue; a crack or stain in the block keeps its own colour. A smooth dark grey is otherwise
+/// stored as endpoints whose channels round apart, a tint per block.
+fn hue_refit(rgba: &[u8], width: usize, height: usize, blocks: &mut [u8]) {
+    let per_row = width.div_ceil(4);
+    for (n, block) in blocks.chunks_exact_mut(16).enumerate() {
+        let (bx, by) = ((n % per_row) * 4, (n / per_row) * 4);
+        if bx + 4 > width || by + 4 > height {
+            continue;
+        }
+        let texels: Vec<[f32; 3]> = (0..16)
+            .map(|i| {
+                let o = ((by + i / 4) * width + bx + i % 4) * 4;
+                [rgba[o] as f32, rgba[o + 1] as f32, rgba[o + 2] as f32]
+            })
+            .collect();
+        // Transparent texels (alpha under 250) do not count towards the hue or the cost: the alpha half stays as it is
+        // and they only take the nearest palette index.
+        let opaque: Vec<bool> = (0..16).map(|i| rgba[((by + i / 4) * width + bx + i % 4) * 4 + 3] >= 250).collect();
+        if !opaque.iter().any(|o| *o) {
+            continue;
+        }
+        let lights: Vec<f32> = texels.iter().map(|t| light(*t)).collect();
+        let total: f32 = lights.iter().zip(&opaque).filter(|e| *e.1).map(|e| e.0).sum();
+        if total < 16. {
+            continue;
+        }
+        let sum: [f32; 3] = std::array::from_fn(|k| texels.iter().zip(&opaque).filter(|e| *e.1).map(|e| e.0[k]).sum());
+        let hue = sum.map(|v| v / total);
+        let off = |c: [f32; 3]| {
+            let l = light(c);
+            [c[0] - l * hue[0], c[1] - l * hue[1], c[2] - l * hue[2]]
+        };
+        let offs: Vec<[f32; 3]> = texels.iter().map(|t| off(*t)).collect();
+        // Light error plus HUE_WEIGHT times the chroma error (the texel's offset from the block hue line against the
+        // palette colour's): a one-hue texel (offset about 0) pays for any palette colour it lands on that drifts, a
+        // crack or stain keeps its own colour.
+        let cost = |palette: &[[f32; 3]; 4]| -> f32 {
+            let po: Vec<[f32; 3]> = palette.iter().map(|q| off(*q)).collect();
+            let lq: Vec<f32> = palette.iter().map(|q| light(*q)).collect();
+            lights
+                .iter()
+                .zip(&offs)
+                .zip(&opaque)
+                .filter(|e| *e.1)
+                .map(|((l, o), _)| {
+                    (0..4)
+                        .map(|k| {
+                            (l - lq[k]).powi(2) + HUE_WEIGHT * (0..3).map(|i| (o[i] - po[k][i]).powi(2)).sum::<f32>()
+                        })
+                        .fold(f32::MAX, f32::min)
+                })
+                .sum()
+        };
+        let palette_of = |c0: u16, c1: u16| {
+            let (a, b) = (expand565(c0), expand565(c1));
+            [
+                a,
+                b,
+                std::array::from_fn(|k| ((2. * a[k] + b[k]) / 3.).floor()),
+                std::array::from_fn(|k| ((a[k] + 2. * b[k]) / 3.).floor()),
+            ]
+        };
+        let current = palette_of(u16::from_le_bytes([block[8], block[9]]), u16::from_le_bytes([block[10], block[11]]));
+        let mut best = (cost(&current), None);
+        // Grid points near one light on the hue line, the few with the least drift.
+        let near = |target: f32| -> Vec<u16> {
+            let mut found = Vec::<(f32, u16)>::new();
+            for step in -10..=10 {
+                let l = target + step as f32;
+                let ideal = hue.map(|h| h * l);
+                let r5 = [(ideal[0] / 8.).floor(), (ideal[0] / 8.).ceil()];
+                let g6 = [(ideal[1] / 4.).floor(), (ideal[1] / 4.).ceil()];
+                let b5 = [(ideal[2] / 8.).floor(), (ideal[2] / 8.).ceil()];
+                for r in r5 {
+                    for g in g6 {
+                        for b in b5 {
+                            let code = ((r.clamp(0., 31.) as u16) << 11)
+                                | ((g.clamp(0., 63.) as u16) << 5)
+                                | b.clamp(0., 31.) as u16;
+                            let q = expand565(code);
+                            let d = off(q).iter().map(|d| d * d).sum::<f32>();
+                            found.push((HUE_WEIGHT * d + (light(q) - target).powi(2), code));
+                        }
+                    }
+                }
+            }
+            found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            found.dedup_by_key(|f| f.1);
+            found.into_iter().take(12).map(|f| f.1).collect()
+        };
+        let (lo, hi) = lights
+            .iter()
+            .zip(&opaque)
+            .filter(|e| *e.1)
+            .fold((f32::MAX, 0f32), |(lo, hi), (l, _)| (lo.min(*l), hi.max(*l)));
+        for c0 in near(hi) {
+            for c1 in near(lo) {
+                if c0 == c1 {
+                    continue;
+                }
+                let (c0, c1) = if c0 > c1 { (c0, c1) } else { (c1, c0) };
+                let c = cost(&palette_of(c0, c1));
+                if c < best.0 {
+                    best = (c, Some((c0, c1)));
+                }
+            }
+        }
+        if let Some((c0, c1)) = best.1 {
+            let palette = palette_of(c0, c1);
+            let mut indices = 0u32;
+            for (i, (l, o)) in lights.iter().zip(&offs).enumerate() {
+                let k = (0..4)
+                    .min_by(|a, b| {
+                        let f = |k: usize| {
+                            let q = off(palette[k]);
+                            (l - light(palette[k])).powi(2)
+                                + HUE_WEIGHT * (0..3).map(|i| (o[i] - q[i]).powi(2)).sum::<f32>()
+                        };
+                        f(*a).total_cmp(&f(*b))
+                    })
+                    .unwrap_or(0);
+                indices |= (k as u32) << (2 * i);
+            }
+            block[8..10].copy_from_slice(&c0.to_le_bytes());
+            block[10..12].copy_from_slice(&c1.to_le_bytes());
+            block[12..16].copy_from_slice(&indices.to_le_bytes());
+        }
+    }
 }
 
 /// A BC7 `.dds` (DX10 header, `BC7_UNORM`) of `rgba` with its mip chain, as [`encode`] makes them: for the baked
@@ -169,7 +350,7 @@ fn bc7_level(settings: &intel_tex_2::bc7::EncodeSettings, width: u32, height: u3
 }
 
 /// A `.dds` of `rgba` and its box-filtered mip chain, each level made by `level` (`fourcc` `DX10`: a BC7 one).
-fn with_mips(
+pub fn with_mips(
     alpha: bool,
     mut width: u32,
     mut height: u32,
@@ -189,27 +370,34 @@ fn with_mips(
         }
         (width, height, rgba) = half(width, height, &rgba);
     }
+    let mut file = dds_header(fourcc, w0, h0, levels[0].len(), levels.len() as u32, true);
+    for block in &levels {
+        file.extend_from_slice(block);
+    }
+    file
+}
+
+/// The header of a `.dds` of blocks (`fourcc` `DX10`: BC7, with its extension) whose first of `levels` levels takes
+/// `first` bytes. `mipped` sets the flags of a mip chain.
+pub fn dds_header(fourcc: [u8; 4], width: u32, height: u32, first: usize, levels: u32, mipped: bool) -> Vec<u8> {
     let mut header = [0u32; 32];
     header[0] = u32::from_le_bytes(*b"DDS ");
     header[1] = 124;
-    // Caps, height, width, pixel format, mip count and linear size are set.
-    header[2] = 0x1 | 0x2 | 0x4 | 0x1000 | 0x2_0000 | 0x8_0000;
-    header[3] = h0;
-    header[4] = w0;
-    header[5] = levels[0].len() as u32;
-    header[7] = levels.len() as u32;
+    // Caps, height, width, pixel format and linear size are set; and the mip count.
+    header[2] = 0x1 | 0x2 | 0x4 | 0x1000 | 0x8_0000 | if mipped { 0x2_0000 } else { 0 };
+    header[3] = height;
+    header[4] = width;
+    header[5] = first as u32;
+    header[7] = levels;
     header[19] = 32;
     header[20] = 0x4;
     header[21] = u32::from_le_bytes(fourcc);
-    // Texture, complex, mipmap.
-    header[27] = 0x1000 | 0x8 | 0x40_0000;
+    // Texture; complex, mipmap.
+    header[27] = 0x1000 | if mipped { 0x8 | 0x40_0000 } else { 0 };
     let mut file: Vec<u8> = header.iter().flat_map(|w| w.to_le_bytes()).collect();
     if &fourcc == b"DX10" {
         // DXGI_FORMAT_BC7_UNORM, a 2D texture, no flags, one in the array, alpha mode unknown.
         file.extend([98u32, 3, 0, 1, 0].iter().flat_map(|w| w.to_le_bytes()));
-    }
-    for block in &levels {
-        file.extend_from_slice(block);
     }
     file
 }
@@ -257,6 +445,11 @@ pub fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Box<dyn std::erro
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info()?;
+    // The header's size is not to be trusted with an allocation: the file has to hold its rows deflated.
+    let rows = reader.info().raw_row_length().saturating_mul(reader.info().height as usize);
+    if rows / DEFLATE_MOST > bytes.len() {
+        return Err("image larger than its file can hold".into());
+    }
     let mut buffer = vec![0; reader.output_buffer_size().ok_or("image too large")?];
     let info = reader.next_frame(&mut buffer)?;
     let pixels: Vec<u8> = match info.color_type {
@@ -276,17 +469,17 @@ pub fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Box<dyn std::erro
 
 /// An uncompressed 24- or 32-bit Windows bitmap's width, height and RGBA texels; `None` for the other layouts.
 fn bmp(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
-    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
-    let (offset, width, height) = (u32_at(10)? as usize, u32_at(18)? as i32, u32_at(22)? as i32);
-    let (bits, compression) = (u16_at(28)?, u32_at(30)?);
+    let word = |at: usize| u32_at(bytes, at);
+    let (offset, width, height) = (word(10)? as usize, word(18)? as i32, word(22)? as i32);
+    let (bits, compression) = (u16_at(bytes, 28)?, word(30)?);
     if width <= 0 || height == 0 || compression != 0 || !matches!(bits, 24 | 32) {
         return None;
     }
     let (width, rows) = (width as usize, height.unsigned_abs() as usize);
     let texel = usize::from(bits / 8);
     let stride = (width * texel).div_ceil(4) * 4;
-    let mut pixels = Vec::with_capacity(width * rows * 4);
+    // Room for the texels the file can hold, not for the size its header states.
+    let mut pixels = Vec::with_capacity(bytes.len() / texel * 4);
     for y in 0..rows {
         // Bottom-up unless the height is negative.
         let row = if height > 0 { rows - 1 - y } else { y };
@@ -312,6 +505,98 @@ mod tests {
         assert_eq!(legacy_dds(&data).unwrap().2, [10, 20, 30, 255, 40, 50, 60, 255]);
         assert!(legacy_dds(&data[..135]).is_none());
         assert_eq!(decode(&data).unwrap().2, [10, 20, 30, 255, 40, 50, 60, 255], "decode reads it too");
+    }
+
+    /// An uncompressed bottom-up bitmap of `width` by `height` texels: its header, then `data`.
+    fn bmp_file(width: i32, height: i32, bits: u16, data: &[u8]) -> Vec<u8> {
+        let mut file = b"BM".to_vec();
+        for word in [54 + data.len() as u32, 0, 54, 40, width as u32, height as u32, 1 | u32::from(bits) << 16] {
+            file.extend(word.to_le_bytes());
+        }
+        file.extend([0; 24]);
+        file.extend(data);
+        file
+    }
+
+    /// An 8-bit PNG whose header states `width` by `height` texels over the packed rows `data`.
+    fn png_file(width: u32, height: u32, colour: png::ColorType, data: &[u8]) -> Vec<u8> {
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, width, height);
+        encoder.set_color(colour);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_chunk(png::chunk::IDAT, data).unwrap();
+        drop(writer);
+        file
+    }
+
+    /// A baseline grey JPEG of 8 by 8 texels: one block, all its coefficients 0 (one-code Huffman tables).
+    fn jpeg_file() -> Vec<u8> {
+        let mut file = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+        file.extend([1; 64]);
+        file.extend([0xff, 0xc0, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        for table in [0x00, 0x10] {
+            file.extend([0xff, 0xc4, 0, 20, table, 1]);
+            file.extend([0; 16]);
+        }
+        file.extend([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9]);
+        file
+    }
+
+    #[test]
+    fn damaged_files_never_panic() {
+        let rgba: Vec<u8> = (0..5 * 6 * 4).map(|i| i as u8 * 2).collect();
+        let blocks = |fourcc: [u8; 4], len: usize| {
+            let mut file = dds_header(fourcc, 5, 6, len, 1, false);
+            file.extend((0..len).map(|i| i as u8));
+            file
+        };
+        let mut plain = dds_header([0; 4], 2, 1, 8, 1, false);
+        for (at, value) in [(80, 0x40u32), (88, 32), (92, 0xff0000), (96, 0xff00), (100, 0xff)] {
+            plain[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        plain.extend([30, 20, 10, 0, 60, 50, 40, 0]);
+        // Two rows of an RGB texel, each after its filter byte, in one stored deflate block.
+        let rows = [0x78, 0x01, 1, 8, 0, 0xf7, 0xff, 0, 1, 2, 3, 0, 4, 5, 6, 0, 0x4c, 0, 0x16];
+        let files = [
+            ("dxt1", encode(false, 5, 6, rgba.clone())),
+            ("dxt5", encode(true, 5, 6, rgba.clone())),
+            ("bc7", encode_bc7(true, 5, 6, rgba)),
+            ("bc4", blocks(*b"BC4U", 32)),
+            ("bc5", blocks(*b"BC5U", 64)),
+            ("plain dds", plain),
+            ("bmp 24", bmp_file(1, 2, 24, &[1, 2, 3, 0, 4, 5, 6, 0])),
+            ("bmp 32", bmp_file(1, -2, 32, &[1, 2, 3, 0, 4, 5, 6, 0])),
+            ("png", png_file(1, 2, png::ColorType::Rgb, &rows)),
+            ("jpeg", jpeg_file()),
+        ];
+        for (name, file) in files {
+            assert!(decode(&file).is_some(), "{name} decodes");
+            rbr_formats::damage::never_panics(&file, &[0, 0x7f, 0xff], |b| {
+                if let Some((width, height, rgba)) = decode(b) {
+                    assert_eq!(rgba.len(), width as usize * height as usize * 4, "{name}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_size_the_file_cannot_hold_is_refused_before_its_texels_are_allocated() {
+        assert!(decode(&bmp_file(200_000, 200_000, 24, &[])).is_none());
+        assert!(decode(&bmp_file(i32::MAX, i32::MIN, 32, &[0; 64])).is_none());
+        for colour in [png::ColorType::Rgba, png::ColorType::Grayscale] {
+            assert!(decode(&png_file(200_000, 200_000, colour, &[])).is_none());
+        }
+        for fourcc in [*b"BC4U", *b"BC5U", *b"DXT1", *b"DX10"] {
+            assert!(decode(&dds_header(fourcc, u32::MAX, u32::MAX, 0, 1, false)).is_none());
+        }
+        // Texels of one colour, packed as tightly as deflate can, still decode.
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, 4096, 4096);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::One);
+        encoder.set_compression(png::Compression::High);
+        encoder.write_header().unwrap().write_image_data(&vec![0; 4096 / 8 * 4096]).unwrap();
+        assert_eq!(decode(&file).map(|(w, h, _)| (w, h)), Some((4096, 4096)));
     }
 
     #[test]
@@ -362,5 +647,90 @@ mod tests {
         let data = value.to_le_bytes().repeat(4);
         let texels = dds_level_rgba(dds::Format::Bc7, &data, 6, 5);
         assert!(texels.len() == 6 * 5 * 4 && texels.chunks(4).all(|t| t == [255, 1, 255, 255]));
+    }
+
+    /// A DXT5 `.dds` by the cluster-fit search alone, without [`encode_fine`]'s hue refit.
+    fn cluster_fit(width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
+        with_mips(true, width, height, rgba, *b"DXT5", |width, height, rgba| {
+            compress(texpresso::Format::Bc3, texpresso::Algorithm::ClusterFit, width, height, rgba)
+        })
+    }
+
+    #[test]
+    fn the_fine_encode_keeps_road_texels_on_their_hue_beside_cracks_and_stains() {
+        // Warm grey road with dark cracks (same hue, half the light) and some brown stained blocks: the
+        // road and crack texels stay within 2 % of the road's hue, the stains keep their colour.
+        let stain = |i: usize| (((i / 64) / 4) * 16 + (i % 64) / 4).is_multiple_of(7);
+        let rgba: Vec<u8> = (0..64 * 64)
+            .flat_map(|i| {
+                let l = 50. + 30. * (((i * 7919) % 101) as f32 / 101.) * if i % 5 == 0 { 0.5 } else { 1. };
+                if stain(i) {
+                    [(l * 1.5) as u8, (l * 0.9) as u8, (l * 0.4) as u8, 255]
+                } else {
+                    [(l * 1.06) as u8, (l * 0.99) as u8, (l * 0.88) as u8, 255]
+                }
+            })
+            .collect();
+        let ratio = |t: &[u8]| t[2] as f32 / (0.299 * t[0] as f32 + 0.587 * t[1] as f32 + 0.114 * t[2] as f32 + 1.);
+        let road_spread = |dds: &[u8]| {
+            let (_, _, back) = decode(dds).unwrap();
+            let road: Vec<f32> =
+                back.chunks_exact(4).enumerate().filter(|(i, _)| !stain(*i)).map(|(_, t)| ratio(t)).collect();
+            let m = road.iter().sum::<f32>() / road.len() as f32;
+            ((road.iter().map(|v| (v - m).powi(2)).sum::<f32>() / road.len() as f32).sqrt(), m)
+        };
+        let (plain, _) = road_spread(&cluster_fit(64, 64, rgba.clone()));
+        let (fine, m) = road_spread(&encode_fine(true, 64, 64, rgba.clone()));
+        assert!(fine < 0.75 * plain, "{fine} against {plain}");
+        let (_, _, back) = decode(&encode_fine(true, 64, 64, rgba)).unwrap();
+        let stained = back.chunks_exact(4).enumerate().filter(|(i, _)| stain(*i)).map(|(_, t)| ratio(t)).sum::<f32>()
+            / back.chunks_exact(4).enumerate().filter(|(i, _)| stain(*i)).count() as f32;
+        assert!(stained < m - 0.1, "{stained} {m}");
+    }
+
+    #[test]
+    fn the_fine_encode_keeps_a_dark_warm_grey_on_its_hue() {
+        // One hue (warm grey), only the light varies, dark: the refit's blocks stay within 2 % of it.
+        let rgba: Vec<u8> = (0..64 * 64)
+            .flat_map(|i| {
+                let l = 40. + 30. * (((i * 7919) % 101) as f32 / 101.);
+                [(l * 1.06) as u8, (l * 0.99) as u8, (l * 0.88) as u8, 255]
+            })
+            .collect();
+        let (_, _, back) = decode(&encode_fine(true, 64, 64, rgba)).unwrap();
+        let spread = |data: &[u8]| {
+            let r: Vec<f32> = data
+                .chunks_exact(4)
+                .map(|t| t[2] as f32 / (0.299 * t[0] as f32 + 0.587 * t[1] as f32 + 0.114 * t[2] as f32 + 1.))
+                .collect();
+            let m = r.iter().sum::<f32>() / r.len() as f32;
+            (r.iter().map(|v| (v - m).powi(2)).sum::<f32>() / r.len() as f32).sqrt()
+        };
+        assert!(spread(&back) < 0.02, "{}", spread(&back));
+    }
+
+    #[test]
+    fn the_fine_encode_refits_blocks_with_transparent_texels_on_their_opaque_ones() {
+        // The same warm grey, every texel of the left quarter of each row of blocks cut away (alpha 0, any colour):
+        // the opaque texels stay on the hue and the alpha stays as it was.
+        let clear = |i: usize| (i % 64).is_multiple_of(4) && (i / 64).is_multiple_of(2);
+        let rgba: Vec<u8> = (0..64 * 64)
+            .flat_map(|i| {
+                let l = 40. + 30. * (((i * 7919) % 101) as f32 / 101.);
+                if clear(i) {
+                    [200, 20, 20, 0]
+                } else {
+                    [(l * 1.06) as u8, (l * 0.99) as u8, (l * 0.88) as u8, 255]
+                }
+            })
+            .collect();
+        let (_, _, back) = decode(&encode_fine(true, 64, 64, rgba)).unwrap();
+        let ratio = |t: &[u8]| t[2] as f32 / (0.299 * t[0] as f32 + 0.587 * t[1] as f32 + 0.114 * t[2] as f32 + 1.);
+        let kept: Vec<f32> =
+            back.chunks_exact(4).enumerate().filter(|(i, _)| !clear(*i)).map(|(_, t)| ratio(t)).collect();
+        let m = kept.iter().sum::<f32>() / kept.len() as f32;
+        let spread = (kept.iter().map(|v| (v - m).powi(2)).sum::<f32>() / kept.len() as f32).sqrt();
+        assert!(spread < 0.02, "{spread}");
+        assert!(back.chunks_exact(4).enumerate().all(|(i, t)| (t[3] == 0) == clear(i)));
     }
 }

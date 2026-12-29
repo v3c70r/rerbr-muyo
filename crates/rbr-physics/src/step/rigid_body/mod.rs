@@ -36,12 +36,12 @@ pub(crate) use window::{
 pub(crate) fn with_solids<T>(host: &dyn Host, mem: &mut Mem, run: impl FnOnce(&mut SolidView) -> T) -> T {
     let t = host.typed();
     run(&mut SolidView::new(mem, &t.entities)
-        .with_defs(Some(&t.defs))
+        .with_defs(Some(&t.defs.world))
         .with_car(Some(&t.car.own))
         .with_link_targets(Some(&t.link_targets))
         .with_drag_flags(Some(t.core.drag_flags()))
         .with_debug_flags(Some(t.defs.physics().debug_flags))
-        .with_hinges(Some(&t.defs.hinges))
+        .with_hinges(Some(&t.defs.world.hinges))
         .with_damage_handler(t.damage_handler.as_ref()))
 }
 
@@ -73,22 +73,7 @@ pub(crate) fn held_entities(host: &dyn Host) -> Ref<'_, Entities> {
     held_solids(host)
 }
 
-pub const VF20_JUMP: u32 = 0x529200;
-pub const VF16_HELPER: u32 = 0x52b6d0;
 pub const VF17X: u32 = 0x529a50;
-pub const E43VFAC: u32 = 0x52ad40;
-pub const E43VFB0: u32 = 0x52add0;
-pub const E43VFA4: u32 = 0x52b110;
-pub const E43VFA8: u32 = 0x52b1f0;
-pub const E43VFB4: u32 = 0x52b2e0;
-pub const E43VFB8: u32 = 0x52b380;
-pub const E43VFBC: u32 = 0x52aec0;
-pub const E43VF64: u32 = 0x52cb20;
-pub const E43VF6C: u32 = 0x52cc30;
-pub const E43VFA0: u32 = 0x52ad10;
-pub const E43VF90: u32 = 0x52bf30;
-pub const E43VF94: u32 = 0x52c130;
-pub const VF54_HELPER: u32 = 0x52b6b0;
 
 const SLOT_SAMPLE_HOOK: u32 = 0x8; // slot 2 of the hook at the body's +0x3cc (BigA's sample sink)
 const SLOT_HOOK: u32 = 0x4; // slot 1 of the hook at the body's +0x3cc (E43Vf128's)

@@ -24,31 +24,30 @@
 use std::fmt::{self, Display, Formatter};
 
 pub mod camera;
+pub mod car;
 pub mod clock;
+pub mod course;
 pub mod damage;
-pub mod dash;
 pub mod detach;
 pub mod ffb;
 pub mod flow;
-pub mod gearbox;
-pub mod hub;
-pub mod hud;
 pub mod input;
 pub mod laps;
 pub mod live;
 pub mod menu;
 pub mod pacenote;
 pub mod particles;
+mod parts;
 pub mod peek;
 pub mod physics;
 pub mod pose;
+pub mod race;
 pub mod realtime;
 pub mod replay;
 pub mod school;
-pub mod shift;
+pub mod signals;
 pub mod sound;
 pub mod splits;
-pub mod tyre;
 
 /// First word of every frame: `'FRM1'` little-endian.
 pub const MAGIC: u32 = 0x314d_5246;
@@ -62,6 +61,9 @@ pub const STEP_SECONDS: f32 = 0.007;
 pub const CONTROL_BYTES: usize = 0x20;
 /// Size of one wheel block.
 pub const WHEEL_BYTES: usize = 0xa00;
+/// Size of the car block in a frame: `CCar`'s state the run reads and writes (0x1700 in 1.02); a live
+/// run's image holds the car's words in the first `CAR_BYTES` of its block.
+pub const CAR_BYTES: usize = 0x1700;
 /// Wheels stored after the car block.
 pub const WHEELS: usize = 4;
 
@@ -116,13 +118,18 @@ impl<'a> Frame<'a> {
 
     /// The control payload as eight little-endian f32 words.
     pub fn control_f32s(&self) -> [f32; 8] {
-        control_words(&self.control, f32::from_le_bytes)
+        control_f32s(&self.control)
     }
 
     /// The control payload as eight little-endian u32 words.
     pub fn control_u32s(&self) -> [u32; 8] {
         control_words(&self.control, u32::from_le_bytes)
     }
+}
+
+/// A control payload as eight little-endian f32 words.
+pub fn control_f32s(control: &[u8; CONTROL_BYTES]) -> [f32; 8] {
+    control_words(control, f32::from_le_bytes)
 }
 
 fn control_words<T>(control: &[u8; CONTROL_BYTES], decode: fn([u8; 4]) -> T) -> [T; 8] {
@@ -146,11 +153,6 @@ pub(crate) fn word_at(bytes: &[u8], at: usize) -> u32 {
 /// each site stay identical).
 pub(crate) fn invalid(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
-}
-
-/// `bytes` as exactly `N` bytes, or an `InvalidData` error with `message`.
-pub(crate) fn sized<const N: usize>(bytes: &[u8], message: impl Into<String>) -> std::io::Result<&[u8; N]> {
-    bytes.try_into().map_err(|_| invalid(message))
 }
 
 /// Little-endian u32 at `offset` in a car or wheel block, or `None` if the four

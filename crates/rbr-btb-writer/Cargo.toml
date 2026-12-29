@@ -5,6 +5,10 @@ edition = "2021"
 description = "The BTB stage writing the game converters share: textures, meshes, driveline and pacenotes, collision checks, the stage's preparation"
 license = "GPL-3.0-or-later"
 
+[features]
+# The glTF test models for the crates that bake glTF (never enabled in a normal build).
+test-models = []
+
 [dependencies]
 rbr-btb = { path = "../rbr-btb" }
 rbr-formats = { path = "../rbr-formats" }

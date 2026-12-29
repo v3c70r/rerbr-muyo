@@ -16,8 +16,6 @@ use crate::store::typed::Typed;
 use crate::step::Host;
 
 mod compare;
-#[cfg(feature = "poison")]
-mod gate;
 mod heap;
 mod image;
 mod playback;
@@ -89,8 +87,7 @@ pub struct Runner {
     raw: Mem,
     /// The boot's route (`store::boot_store`), until [`Runner::end_boot`].
     boot_route: Option<(std::ops::Range<u32>, Arc<dyn crate::mem::Backend>)>,
-    /// The image [`Runner::image`] and [`Runner::image_mut`] hand out: the same bytes, and with the `poison` feature the
-    /// gate's checks ([`gate`]).
+    /// The image [`Runner::image`] and [`Runner::image_mut`] hand out: the same bytes.
     mem: Mem,
     heap: Arc<Mutex<RunHeap>>,
     /// The bindings running, which the allocator's unwritten-read log watches.
@@ -125,25 +122,16 @@ pub struct Runner {
     pub singletons: Cell<Option<crate::exe_view::Singletons>>,
     /// The constant blocks the handover captured ([`Runner::set_typed`]): the image after it is these alone.
     consts: Option<Arc<crate::store::const_blocks::ConstBlocks>>,
-    /// The experimental physics models (ours) the runs step: one value, no hidden per-thread state.
-    pub models: crate::step::models::Models,
     /// The typed state from boot on ([`Runner::hold_for_boot`], then [`Runner::set_typed`]), held across steps: a step
     /// runs on it, [`Runner::image_mut`] drops it.
     held: RefCell<Option<Typed>>,
     /// The stage of a boot without a car, in the typed state's place for the world's queries ([`Runner::set_world`]).
     world: Option<World>,
-    /// The probe tree's subtree bounds (`TreeBounds`), built by the first ground query and kept for the stage: the tree
-    /// is static, and the query contexts ([`crate::step::read::StageWorld`], one per frame in a live drive) share it.
-    ground_bounds: RefCell<Option<Arc<crate::collision::mesh::TreeBounds>>>,
     /// Whether the held state changed since it was last lowered (a step or a run between steps on it).
     stale: Cell<bool>,
-    /// The gate's checks behind `mem` (the `poison` feature).
-    #[cfg(feature = "poison")]
-    gate: Arc<gate::Gate>,
-    /// `mem` with the typed state's words poisoned while a step holds them (the `poison` feature): the clones the runs
-    /// get ([`Runner::lend`]).
-    #[cfg(feature = "poison")]
-    poisoned: RefCell<Option<Mem>>,
+    /// The stage's water map (`rerbr_water`, `notes/water.md`): the stage world's queries (the physical car) take
+    /// their surface's wetness and the standing water from it. NGP's car never reads it.
+    water: RefCell<Option<Arc<rerbr_water::Field>>>,
 }
 
 impl Runner {
@@ -166,15 +154,8 @@ impl Runner {
         if let Some(runtime) = runtime {
             mem.set_ngp_runtime(runtime);
         }
-        #[cfg(feature = "poison")]
-        let gate = Arc::new(gate::Gate::new(mem.clone()));
         Runner {
-            #[cfg(not(feature = "poison"))]
             mem: mem.clone(),
-            #[cfg(feature = "poison")]
-            mem: gated(&gate, &mem),
-            #[cfg(feature = "poison")]
-            gate,
             raw: mem,
             boot_route,
             heap,
@@ -187,7 +168,6 @@ impl Runner {
             tyre_image: None,
             keep_steer_torques: false,
             steer_torques: RefCell::default(),
-            models: crate::step::models::Models::default(),
             captures: Watch::default(),
             ngp_base: 0,
             singletons: Cell::new(None),
@@ -195,10 +175,8 @@ impl Runner {
             app_state: Cell::new(None),
             held: RefCell::default(),
             world: None,
-            ground_bounds: RefCell::default(),
             stale: Cell::new(false),
-            #[cfg(feature = "poison")]
-            poisoned: RefCell::default(),
+            water: RefCell::new(None),
         }
     }
 
@@ -219,11 +197,6 @@ impl Runner {
         self.singletons.get().map_or_else(|| self.raw.u32(CAR_PTR), |globals| globals.car())
     }
 
-    /// The pointer globals the boot hands over.
-    pub fn globals(&self) -> crate::exe_view::Singletons {
-        self.singletons.get().expect("the globals are taken when the boot hands over")
-    }
-
     /// Whether the runner currently holds typed state.
     pub(crate) fn has_typed(&self) -> bool {
         self.held.borrow().is_some()
@@ -234,17 +207,8 @@ impl Runner {
     pub fn set_typed(&mut self, typed: Typed) {
         if self.singletons.get().is_none() {
             self.hand_over(&typed);
-            self.ground_bounds.take();
         }
-        self.hold(typed, true);
-    }
-
-    /// The stage's probe tree bounds, `build`t on the first call (a restart keeps them: the stage's tree is the same).
-    pub fn ground_bounds(
-        &self,
-        build: impl FnOnce() -> crate::collision::mesh::TreeBounds,
-    ) -> Arc<crate::collision::mesh::TreeBounds> {
-        self.ground_bounds.borrow_mut().get_or_insert_with(|| Arc::new(build())).clone()
+        self.hold(typed);
     }
 
     /// The boot's handover: the pointer globals ([`crate::exe_view::Singletons`]) and the application state as the
@@ -266,38 +230,24 @@ impl Runner {
         self.consts = Some(consts);
         self.singletons.set(Some(singletons));
         self.spare.borrow_mut().clear();
-        #[cfg(feature = "poison")]
-        self.poisoned.borrow_mut().take();
         self.mem = image.clone();
         self.raw = image;
     }
 
-    /// Holds the typed state the boot is building, for `UpdateMrr` ([`Runner::update_mrr`]) to run on: its owned
-    /// ranges poisoned under the `poison` feature, nothing retired yet. [`Runner::take_boot_typed`] takes it back.
+    /// Holds the typed state the boot is building, for `UpdateMrr` ([`Runner::update_mrr`]) to run on.
+    /// [`Runner::take_boot_typed`] takes it back.
     pub fn hold_for_boot(&self, typed: Typed) {
-        self.hold(typed, false);
+        self.hold(typed);
     }
 
-    /// Holds `typed`. Before the handover (`handed_over` false: the boot's `UpdateMrr`) its owned ranges are poisoned
-    /// under the `poison` feature; after it the image is the constant blocks alone, with nothing to poison.
-    fn hold(&self, typed: Typed, #[cfg_attr(not(feature = "poison"), allow(unused_variables))] handed_over: bool) {
-        #[cfg(feature = "poison")]
-        if !handed_over {
-            let owned = typed.owned();
-            self.gate.hold(&owned);
-            let mut poisoned = self.raw.clone();
-            poisoned.poison(owned);
-            poisoned.watch_writes(typed.watched());
-            *self.poisoned.borrow_mut() = Some(poisoned);
-        }
+    /// Holds `typed`; after the handover the image is the constant blocks alone.
+    fn hold(&self, typed: Typed) {
         *self.held.borrow_mut() = Some(typed);
         self.set_stale(false);
     }
 
     /// The typed state [`Runner::hold_for_boot`] held, back for the rest of the boot (NGP's init).
     pub fn take_boot_typed(&self) -> Typed {
-        #[cfg(feature = "poison")]
-        self.poisoned.borrow_mut().take();
         self.set_stale(false);
         self.held.borrow_mut().take().expect("the boot holds its typed state")
     }
@@ -335,27 +285,16 @@ impl Runner {
 
     fn set_stale(&self, stale: bool) {
         self.stale.set(stale);
-        #[cfg(feature = "poison")]
-        self.gate.set_stale(stale);
     }
 
     /// Drops the held typed state (nothing is lowered: every held word is retired, its typed copy the only one).
     pub(crate) fn release_held(&self) {
-        #[cfg(feature = "poison")]
-        self.poisoned.borrow_mut().take();
         self.held.borrow_mut().take();
         self.set_stale(false);
     }
 
     /// Drops the held typed state without lowering it (the image is about to be written whole: [`Runner::restore`]).
     fn drop_typed(&self) {
-        #[cfg(feature = "poison")]
-        {
-            self.poisoned.borrow_mut().take();
-            // The image is written whole next (a restart's boot image): nothing is retired from it until a typed state
-            // is held again ([`Runner::set_typed`] retires it afresh).
-            self.gate.retire(&[]);
-        }
         self.held.borrow_mut().take();
         self.set_stale(false);
     }
@@ -363,15 +302,7 @@ impl Runner {
     /// `raw` as the image, and `mem` over it.
     fn set_image(&mut self, raw: Mem) {
         assert!(self.held.borrow().is_none(), "the image changes with nothing held");
-        #[cfg(feature = "poison")]
-        {
-            self.gate = Arc::new(gate::Gate::new(raw.clone()));
-            self.mem = gated(&self.gate, &raw);
-        }
-        #[cfg(not(feature = "poison"))]
-        {
-            self.mem = raw.clone();
-        }
+        self.mem = raw.clone();
         self.raw = raw;
     }
 
@@ -453,8 +384,7 @@ impl Runner {
     /// The image for a reader between steps: what the step left, the typed state's words included. Every reader
     /// outside a step goes through this (or [`Runner::image_mut`]) rather than `mem`, so the typed state can stay held
     /// across steps: it is lowered into the image first when it changed since the last
-    /// lower (it stays held). Not inside a run. With the `poison` feature, a clone of it read after the next step
-    /// panics at a held word until this is called again.
+    /// lower (it stays held). Not inside a run.
     pub fn image(&self) -> &Mem {
         if self.stale.get() {
             self.lower_held();
@@ -481,6 +411,16 @@ impl Runner {
     }
 
     /// Holds `world` for the queries, in place of a typed state: the stage of a boot without a car.
+    /// The stage's water map from now on (`None`: none). A restart keeps it.
+    pub fn set_water(&self, field: Option<Arc<rerbr_water::Field>>) {
+        self.water.replace(field);
+    }
+
+    /// The stage's water map.
+    pub fn water(&self) -> Option<Arc<rerbr_water::Field>> {
+        self.water.borrow().clone()
+    }
+
     pub fn set_world(&mut self, world: World) {
         self.world = Some(world);
     }
@@ -490,16 +430,50 @@ impl Runner {
         self.world.as_ref()
     }
 
-    /// The image without lowering the held state, for a reader between steps of the words the typed state does not
-    /// hold (pointers, headers, definitions): a held word in it may be older than the held state's ([`Runner::with_held`]
-    /// reads those). With the `poison` feature, reading a held word through it while stale panics.
-    pub fn unheld_image(&self) -> &Mem {
-        &self.mem
+    /// The stage as a [`rbr_world::WorldHandle`]: clones of the held typed state's query parts (its entity
+    /// table, the world's definitions, its stage, stage blocks and collision solver state) where held, else of
+    /// the stage [`Runner::set_world`] holds, else the image alone with empty table and definitions. The image
+    /// is a clone sharing this runner's image bytes. For readers that hold the handle across queries (the
+    /// physical car's world): the held parts are static after the boot, so a snapshot answers as the held
+    /// state read at query time.
+    pub fn world_handle(&self) -> rbr_world::WorldHandle {
+        let car_pose = self.held.borrow().is_some().then(|| crate::step::read::car_pose(self));
+        let mem = self.unheld_image().clone();
+        self.with_held(|held| match (held, &self.world) {
+            (Some(t), _) => {
+                let mut handle = rbr_world::WorldHandle::image(
+                    mem,
+                    t.entities.clone(),
+                    t.defs.world.clone(),
+                    ([0.0; 3], [0.0; 4]),
+                    t.drive_line,
+                );
+                handle.stage_blocks = Some(t.stage_blocks.clone());
+                handle.stage = Some((*t.stage).clone());
+                handle.solver = Some(t.car.collision.clone());
+                handle.start = None;
+                handle.car_pose = car_pose;
+                handle.water = self.water();
+                handle.singletons = self.singletons.get();
+                handle
+            }
+            (None, Some(w)) => {
+                let mut handle =
+                    rbr_world::WorldHandle::image(mem, w.entities.clone(), w.defs.world.clone(), w.start, w.drive_line);
+                handle.water = self.water();
+                handle
+            }
+            (None, None) => {
+                rbr_world::WorldHandle::image(mem, Default::default(), Default::default(), ([0.0; 3], [0.0; 4]), 0)
+            }
+        })
     }
 
-    /// The constant blocks the handover captured, none before it.
-    pub fn const_blocks(&self) -> Option<&crate::store::const_blocks::ConstBlocks> {
-        self.consts.as_deref()
+    /// The image without lowering the held state, for a reader between steps of the words the typed state does not
+    /// hold (pointers, headers, definitions): a held word in it may be older than the held state's ([`Runner::with_held`]
+    /// reads those).
+    pub fn unheld_image(&self) -> &Mem {
+        &self.mem
     }
 
     /// Keeps the tyre lab's footprint spans as the boot's image holds them after NGP's init, `typed` the boot's
@@ -602,23 +576,14 @@ impl Runner {
         self
     }
 
-    /// The memory a step, an emit or a call between steps runs on: the image, and under the `poison` feature the image
-    /// with the typed state's words poisoned, so a read or write of a held word anywhere in the run panics.
+    /// The memory a step, an emit or a call between steps runs on.
     pub(super) fn step_mem(&self) -> Mem {
-        #[cfg(feature = "poison")]
-        if let Some(poisoned) = self.poisoned.borrow().as_ref() {
-            return poisoned.clone();
-        }
         self.raw.clone()
     }
 
     /// A clone of `mem`, from the spare ones when one still shares its bytes.
     #[inline(always)]
     fn lend(&self) -> Mem {
-        #[cfg(feature = "poison")]
-        if let Some(poisoned) = self.poisoned.borrow().as_ref() {
-            return poisoned.clone();
-        }
         match self.spare.borrow_mut().pop() {
             Some(mem) if mem.shares(&self.raw) => mem,
             _ => self.raw.clone(),
@@ -633,13 +598,9 @@ impl Runner {
         r
     }
 
-    /// Keeps a clone of [`Runner::lend`] for the next run (not a poisoned one).
+    /// Keeps a clone of [`Runner::lend`] for the next run.
     #[inline(always)]
     fn give_back(&self, mem: Mem) {
-        #[cfg(feature = "poison")]
-        if self.poisoned.borrow().is_some() {
-            return;
-        }
         self.spare.borrow_mut().push(mem);
     }
 
@@ -678,22 +639,11 @@ impl Runner {
     /// places are below `esp`, and the frame is named in [`Runner::chain`] (the driver's own emits).
     #[inline(always)]
     pub fn with_frame<T>(&self, addr: u32, esp: u32, f: impl FnOnce() -> T) -> T {
-        let _tracked = crate::mem::frame_reads::enter(addr, esp);
         self.frames.borrow_mut().push((addr, esp));
         let out = f();
         self.frames.borrow_mut().pop();
         out
     }
-}
-
-/// `mem` behind `gate`'s checks, with its NGP runtime.
-#[cfg(feature = "poison")]
-fn gated(gate: &Arc<gate::Gate>, mem: &Mem) -> Mem {
-    let mut gated = Mem::with_backend(gate.clone());
-    if let Some(runtime) = mem.ngp_runtime().cloned() {
-        gated.set_ngp_runtime(runtime);
-    }
-    gated
 }
 
 /// [`Runner`] as its bindings' host.
@@ -727,12 +677,7 @@ impl Host for Runner {
             }
             Event::EngineFire => self.captures.push_engine_fire(self.keep_tyre_particles),
             Event::Speech { code } => self.captures.push_speech(code),
-            Event::Damper { strut, signal } => self.captures.push_damper(strut, signal),
         }
-    }
-
-    fn models(&self) -> Option<&crate::step::models::Models> {
-        Some(&self.models)
     }
 
     fn time_keeper(&self) -> Ref<'_, crate::step::timekeeper::layout::TimeKeeperOwn> {

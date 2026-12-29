@@ -29,6 +29,8 @@ Two layers, by who may change the file. Embedded-only, read only from the compil
 `Misc/prime.lsp` (the existing table; the boot always uses it), `Misc/nice_w.ini`, `bad_w.ini`, `track_w.ini`,
 `times.ini`, `Misc/ai/ai.ini`, `aidrv.ini` (all complete), `Strings/bstrings.eng` and
 `Maps/track-41_M.fnc` (a BTB `prepare` copies it: 2 fence groups, 24 posts, drawn and physical as under RSF).
+`Physics/s_i2003/repair.ini` (2026-12-24; the same file in seven of the eight retail cars) is the service park's
+repair tree for a car with none of its own and no NGP archive to read one from (`service::built_in_repair_parts`).
 These hash identical between the vanilla retail and the RSF installs; the generator also compares them against
 `RBR_RSF` in check mode. Install-first, with the embedded copy as fallback through `Data`'s bytes API:
 `Cars/Cars.ini` (`Data::read`) and `track-41_M.ini` (a prepared BTB stage's `.ini` is never read, so `prepare`
@@ -73,8 +75,8 @@ Map 41 stage template: BTB prepare copies the embedded `Maps/track-41_M.fnc` + `
 Rendering (viewer screenshot, 56 lines): the 1.02 patch's car shaders `VertexShaders/Fog/*.vso` +
 `PixelShaders/Fog/*.pso` (version-token check, `car/files.rs:110` via `car/mod.rs:527-528`); the characters add their
 `.ini`, `_shaders.ini`, `SGS/textures/*.dds` and `.sga` clips for the animals and birds only (the rescue
-helicopter is ours since 2026-12-03, built in: no `rescuechopper.*` read; the people too, the crowd and the flip
-helpers built in: no spectator, media or marshal model, `anim_flip_car_*` or set-piece clip read, 108 fewer unique lines
+helicopter is ours since 2026-12-03, built in: no `rescuechopper.*` read; the people too, the crowd and the recovery's
+crew built in: no spectator, media or marshal model, `anim_flip_car_*` or set-piece clip read, 108 fewer unique lines
 on track-34_E, none added). The fences draw ours, made in code.
 
 HUD/strings: `Root/strings.rbz` → `Strings/bstrings.eng` (`strings.rs:46`, launcher list only);
@@ -138,7 +140,7 @@ from main's only in the five removed `member ... found` lines (`Misc/prime.lsp`,
 `track_w.ini`, `Misc/times.ini` are never read from disc now); `ai.ini`/`aidrv.ini` leave no lines either way
 (no quick-race read). The dry and wet screenshots are byte-identical. Disc-less screenshots differ slightly
 (RMSE 0.3-1.0%: no characters, crew, flip spectators or fence cloth, as in 3a; since 2026-12-03 our crowd and
-flip helpers draw disc-less, built in); the sky and light come from the
+recovery crew draw disc-less, built in); the sky and light come from the
 embedded complete sky file.
 
 ## Disc-less run (phase 3a)
@@ -166,7 +168,7 @@ The A list (tolerated, skipped with a log line, no error):
   scripts are missing (silent); when the scripts resolve (patch) but the spectator models
   (`SGS/mo_spectator_*.sgs`) do not, each script logs `flip spectators skipped: ...` and contributes nothing
   (`interactive handles 0`). The viewer's characters log `characters: not loaded: Scripts.rbz: not found`
-  and draw without them; our crowd, flip helpers and in-car crew (built in) draw either way.
+  and draw without them; our crowd, recovery crew and in-car crew (built in) draw either way.
 - `Textures/fence.dat`: not read (2026-12-03); the fences always draw our textures made in code
   (`fences/mod.rs:stand_in`). The particles are built in (`particles/builtin.rs`), so no file is missing for them.
 - `Cars/GhostCarSettings.ini`: no longer read (2026-12-02); `ghost::Look::default` holds its three values (ambient
@@ -176,10 +178,8 @@ The A list (tolerated, skipped with a log line, no error):
   are our vector icons (`hud::stock::pace_vector`; text calls still words). The stage picture stays `None` disc-less: the loading screen shows the title and bar without one
   and the launcher falls back to the driveline outline, so nothing visible is wrong and no placeholder was added.
 - `Strings/bstrings.eng` (`rbr-formats/src/strings.rs:english`): always the embedded table; nothing to miss.
-- `Root/audio.dat` (`rbr-sound/src/data.rs:CarBank::load`): the retail voices are silent (`sound: no Root/audio.dat:
-  retail voices silent, FMOD and embedded sounds still play`); the bank keeps our embedded sounds (splashes,
-  wet road, grass, brush, branches, thuds, scrape, tarmac skid, glass) with default gains/distances and an empty
-  engine, the co-driver empty; the FMOD bank plays the engine. `SchoolBank` is untouched (disc-less has no school).
+- `Root/audio.dat` supplies only the rally school voice in the game. Driving and menu sounds are embedded
+  ([sound sources](sound.md#sound-sources-in-play-2026-12-29)).
 - The car shadow texture (`Textures/car_dpshad2.tga`): not read (its decal removed 2026-12-03; our contact shadow
   always). The cloud faces (`Maps/Clouds.lbs`, `Maps/Clouds.ini`, `Maps/Clouds_textures.rbz`) and the stages'
   baked shadow light maps (`ShadowTexture`, `track-*_textures/shadow_*.dat`): not read (the retail look removed
@@ -235,7 +235,7 @@ and the Drive/Circuit/Capture pages draw their empty states instead of indexing 
 draws the main pages with content and the empty state (fresh home, no content); with the install set `rerbr
 --command` is byte-identical to main (BTB + retail, ignoring the replay timestamp and binary paths).
 `Catalog::scan` lists no retail slots and keeps added cars per car, a model-less one unavailable with `needs the
-RBR install (no model of its own)`; Welcome offers `Start without RBR`, Settings adds the install back or clears
+RBR install (no model of its own)`; Welcome offers `Continue without it`, Settings adds the install back or clears
 to no install, and the NGP download works with no install. Skipped: retail cars and stages (none listed), the
 rally school (no retail maps), and model-less added cars (listed, not drivable). `scripts/discless-smoke.sh`
 repeats this end to end on a fresh home (launcher commands, autopilot, screenshot, sound, log scan).

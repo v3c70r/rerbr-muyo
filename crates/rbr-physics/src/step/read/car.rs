@@ -3,6 +3,8 @@ use crate::car_body::store::CarStore;
 use crate::rigid_body::layout::car_motion;
 
 use super::state;
+pub use rbr_recording::input::PollState;
+
 use crate::step::runner::Runner;
 
 /// The car's state after a step, independent of its backend storage.
@@ -29,6 +31,13 @@ pub fn car_state(runner: &Runner) -> CarState {
             }
         })
     })
+}
+
+/// The car model's origin in the car's frame, `-vecCenterOfGravity` (the body definition's), where
+/// `CCar::Xform8130` (0x4e8130) of zero puts the drawn car.
+pub fn model_root(runner: &Runner) -> [f32; 3] {
+    let centre = state(runner, |s| s.car(|view, car| view.body_base(view.body(car)))).expect("the body's definition");
+    [-centre.x, -centre.y, -centre.z]
 }
 
 /// `CDriveLine::Sample` (0x50b180) on the physics' drive line at `distance`: its xyz.
@@ -92,13 +101,6 @@ pub fn wheel_speeds(runner: &Runner) -> [f32; 4] {
             }
         })
     })
-}
-
-/// The input poll's inputs: whether the car is missing, the VCU's enable word and the drive's gear in use.
-pub struct PollState {
-    pub car_missing: bool,
-    pub vcu_enabled: u32,
-    pub gear_in_use: u32,
 }
 
 /// The VCU and drive words for the input poll.

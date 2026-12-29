@@ -15,23 +15,36 @@
 //!   closing speed ([`restitution`]), Coulomb friction per contact ([`ground_friction`], [`SCENERY_FRICTION`]), and
 //!   the penetration worked off in time, not in steps, by a [`Push`] on the pose alone (split impulse), not by
 //!   velocity.
+//! - [`Give`]: the most a contact pushes in a step, by what the body carries where it is hit, and each hit whole and once
+//!   for what wears and sounds.
 //!
+//! - [`crush`](fn@crush): how deep the step's impulses crush the body, over the part of it the object reaches.
+//! - [`wheel::against`]: what stands against a wheel beside its ground, for the car's own step to push it by.
+//! - [`slope::under`]: what a wheel touches of the ground where that is not one plane, a bank's or a sloped kerb's edges.
 //! - [`Props`] (`props`): the movable props as bodies of their own, stepped with the car's contacts in one solve.
 //!
 //! Material values: `notes/vehicle-dynamics-evidence.md` (source ids there); the solver's own settings are labelled
 //! as such.
 
+use glam::{DMat3, DQuat, Mat3};
+
 mod body;
+mod crush;
 mod find;
 #[cfg(test)]
 mod fixtures;
+mod give;
 mod manifold;
 mod props;
 mod scenery;
+pub mod slope;
 mod solve;
+pub mod wheel;
 pub use body::{BodyShape, BodyTemplate, SAMPLE_SPACING};
+pub use crush::{crush, Crush, Objects, POLE_STIFFNESS, SPRINGBACK};
 pub use find::{find, find_held, ground_friction, ground_frictions, held, query_bounds, Contact, Held, Source};
-pub use props::{PropObject, PropPose, Props, PropsStats};
+pub use give::Give;
+pub use props::{CarSolve, PropObject, PropPose, Props, PropsStats};
 pub use scenery::{Hull, Placement, Scenery};
 pub use solve::{push_speed, restitution, solve, Body, Push};
 
@@ -39,6 +52,16 @@ pub use solve::{push_speed, restitution, solve, Body, Push};
 /// 0.3-0.4 (`tn:warner-1983-sae830612`); bark and rock are not measured there, so the upper end stands for them, a
 /// guess.
 pub const SCENERY_FRICTION: f32 = 0.4;
+
+/// A pose's orientation, normalised in `DQuat`: plain arithmetic on every system, where glam's `Quat` rounds one way on
+/// x86 and another on ARM.
+fn rotation(orientation: [f32; 4]) -> DQuat {
+    DQuat::from_array(orientation.map(f64::from)).normalize()
+}
+
+fn matrix(q: DQuat) -> Mat3 {
+    DMat3::from_quat(q).as_mat3()
+}
 
 /// The box's query margin, m.
 const MARGIN: f32 = 0.1;

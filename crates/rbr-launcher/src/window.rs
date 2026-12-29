@@ -37,7 +37,7 @@ impl Form {
             .map(|m| (m.size().width, m.size().height))
             .chain([(full.width, full.height)])
             .chain(COMMON_SIZES.into_iter().filter(|&(w, h)| w <= full.width && h <= full.height))
-            .chain([self.size])
+            .chain([self.display.size])
             .collect();
         sizes.sort_by_key(|&(w, h)| std::cmp::Reverse((w * h, w)));
         sizes.dedup();
@@ -219,8 +219,13 @@ impl App {
     pub fn new(start: Start, mut form: Option<Form>) -> App {
         if let Some(form) = &mut form {
             form.log_missing_programs();
-            form.page = form.first_page();
-            form.offer_cars();
+            // A player from before there were packs is shown them, once.
+            if crate::official::catalogue::unseen(&App::player(&start)) {
+                form.page = Page::News;
+            } else {
+                form.page = form.first_page();
+                form.offer_cars();
+            }
         }
         let list = List::load(&App::player(&start), &read_settings(&start.settings));
         // A saved list that does not load says why; at the first start, the usual install places' first with NGP.
@@ -284,8 +289,8 @@ impl App {
                 ..
             } = event
             {
-                if state == ElementState::Pressed && form.controls.key(&mut form.bindings, key) {
-                    form.save();
+                if state == ElementState::Pressed {
+                    form.controls.key(&mut form.bindings, key);
                 }
                 gfx.window.request_redraw();
                 return;
@@ -294,7 +299,7 @@ impl App {
         let response = gfx.egui.on_window_event(&gfx.window, &event);
         match event {
             WindowEvent::CloseRequested => {
-                if let Some(form) = &self.form {
+                if let Some(form) = &mut self.form {
                     form.save();
                 }
                 event_loop.exit();
@@ -324,7 +329,7 @@ impl App {
                 };
                 // A confirmed change: the form saved and closed (its work stopped) before the files move.
                 if self.folder.ready() {
-                    if let Some(form) = self.form.take() {
+                    if let Some(mut form) = self.form.take() {
                         form.save();
                     }
                 }
@@ -339,8 +344,22 @@ impl App {
                     data_folder::Step::Reload => self.load(&gfx.window, gfx.device_type),
                     data_folder::Step::Stay => {}
                 }
-                // A new install folder: the form is loaded again (once the viewer has closed).
-                if self.form.as_ref().is_some_and(|f| f.reload && f.child.is_none()) {
+                // An update is in its place: the new launcher takes over.
+                if let Some(form) = &mut self.form {
+                    if let Some(launcher) = form.update.installed.take() {
+                        form.save();
+                        if let Err(e) = data_folder::start(&launcher) {
+                            eprintln!("launcher: {e}");
+                        }
+                        event_loop.exit();
+                        return;
+                    }
+                }
+                // New content: the form is saved and loaded again (once the viewer has closed and a car download, which goes
+                // with the form, has ended).
+                let idle = |f: &Form| f.child.is_none() && f.adding_running().is_none();
+                if let Some(form) = self.form.as_mut().filter(|f| f.reload && idle(f)) {
+                    form.save();
                     self.load(&gfx.window, gfx.device_type);
                 }
                 if delay.is_zero() {
@@ -360,23 +379,26 @@ impl App {
     /// Loads the form from the settings file.
     pub fn load(&mut self, window: &Window, device_type: wgpu::DeviceType) {
         let settings = read_settings(&self.start.settings);
-        // The Add's notice survives the reload that follows an NGP being added.
-        let notice = self.form.as_mut().map(|f| std::mem::take(&mut f.content.notice));
+        // The Add's notice and toast, and the first start's picks, survive the reload that follows an NGP or a pack being
+        // added.
+        let kept =
+            |f: &mut Form| (std::mem::take(&mut f.content.notice), f.content.toast.take(), f.picked_packs.take());
+        let kept = self.form.as_mut().map(kept);
         match load(&self.start, settings) {
             Ok(mut form) => {
                 form.apply_device_default(device_type);
-                form.content.notice = notice.unwrap_or_default();
+                (form.content.notice, form.content.toast, form.picked_packs) = kept.unwrap_or_default();
                 form.set_monitor(window);
                 form.log_missing_programs();
-                let first = |form: &Form| if self.welcomed { Page::Welcome } else { form.first_page() };
+                let first = |form: &Form| if self.welcomed { Page::Pick } else { form.first_page() };
                 form.page = self.form.as_ref().map_or_else(|| first(&form), |f| f.page);
                 self.welcomed = false;
                 // The rally school is retail-only: a saved School page gives way disc-less.
                 if form.no_install && form.page == Page::School {
                     form.page = form.first_page();
                 }
-                // The first start's last step has its own Get cars….
-                if form.page != Page::Welcome {
+                // The first start offers them itself.
+                if !form.page.first_start() {
                     form.offer_cars();
                 }
                 self.form = Some(form);
@@ -415,6 +437,11 @@ impl ApplicationHandler for App {
                 event_loop.exit();
             }
         }
+    }
+
+    /// The window goes while the event loop's Wayland connection is open: egui's clipboard thread uses it as it ends.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.gfx = None;
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {

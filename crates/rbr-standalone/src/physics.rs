@@ -12,10 +12,9 @@ use rbr_gameplay::game::{PhysicsStep, StepSample};
 use rbr_gameplay::markers::TickInput;
 use rbr_gameplay::stage::{Stage, State};
 use rbr_physics::step::runner::{self, Playback};
-use rbr_recording::sound::TyreMax;
+use rbr_recording::car::TyreMax;
 
 use crate::boot;
-use crate::profile::Profile;
 use crate::stage::StageData;
 
 /// `PhysicsEngine.MaxTimeStep` of the retail `physics.lsp`, for an image that does not hold the loaded definition.
@@ -44,6 +43,7 @@ impl CarState {
             driveline_parameter: self.driveline_parameter,
             notify_a_speed: self.notify_a_speed,
             notify_a_vector: None,
+            stick_lateral_speed: None,
             marker: TickInput {
                 dot150: driveline::dot150(track, self.driveline_parameter, self.velocity).unwrap_or_default(),
                 finish_to_menu: true,
@@ -79,7 +79,7 @@ pub struct Runner<'a> {
     /// `StepForward(40)`; the image's own call). Each later driving substep is one `StepForward(1)`, as
     /// `TicPhysicsRecording` runs them; the load's later substeps are inside the first call.
     pub substeps: u32,
-    /// The frame's tyre block word 1 (`rbr_recording::sound::TyreMax`), for the live sound record (the terms are kept
+    /// How fast the ground pressed each tyre in over the frame (`rbr_recording::car::TyreMax`), for the live car record (the terms are kept
     /// with the tyre particles).
     pub tyre_max: TyreMax,
 }
@@ -122,50 +122,6 @@ impl PhysicsStep for Runner<'_> {
     fn assist(&mut self) {
         self.playback.assist();
     }
-}
-
-/// `--physics` (`profile`) on the car in `playback`, `car` its identity: fresh models of the profile's systems for the
-/// runs on this thread (none for NGP 7's).
-pub fn fit_physics(playback: &Playback, profile: Profile, car: &rbr_engine::Car) -> Result<(), String> {
-    if profile.is_physical() {
-        return Err(
-            "--physics physical steps our physical car against the booted world; it is not fitted into NGP's car"
-                .into(),
-        );
-    }
-    let engine = match profile.engine {
-        "ngp" => None,
-        name => rbr_engine::model(name, &layout::engine_params(playback, car.clone()))?,
-    };
-    playback.runner.models.set_engine(engine);
-    let tyre = match profile.tyre {
-        "ngp" => None,
-        name => rbr_tyre::model(name, &layout::tyre_wheels(playback), &profile.tyre_tuning)?,
-    };
-    playback.runner.models.set_tyre(tyre);
-    playback.runner.models.set_four_wheel_drive_loss(profile.drive_loss);
-    playback.runner.models.set_force_path(profile.force_path);
-    playback.runner.models.set_aero(profile.aero)
-}
-
-/// `--replay-tyre`: the tyre model `name` (`rbr_tyre::model`'s names, untuned) fitted afresh to the car in `playback`, in place of
-/// the profile's from this step on (research).
-pub fn switch_tyre_model(playback: &Playback, name: &str) -> Result<(), String> {
-    let tyre = rbr_tyre::model(name, &layout::tyre_wheels(playback), &rbr_tyre::Tuning::MODEL)?;
-    playback.runner.models.set_tyre(tyre);
-    Ok(())
-}
-
-/// The car's engine for an engine model, as NGP's car init left it, for `car`.
-#[cfg(test)]
-pub fn engine_params(playback: &Playback, car: rbr_engine::Car) -> rbr_engine::Params {
-    layout::engine_params(playback, car)
-}
-
-/// The engine wrapper's last answer as the drive step took it (its ratio ring's newest entry).
-#[cfg(test)]
-pub fn ratio_ring_newest(playback: &Playback) -> f32 {
-    layout::ratio_ring_newest(playback)
 }
 
 /// Why a step's panic stopped the run: a port's failure.
@@ -211,26 +167,31 @@ pub fn boot_playback(
     let typed = typed.finish_boot(playback.runner.image(), init);
     playback.runner.end_boot();
     playback.runner.set_typed(typed);
+    playback.runner.set_water(image.water.clone());
     Ok((playback, image))
 }
 
-/// The stage of `race` without a car (ours, `--physics physical`): the world's boot ([`boot::build_world`]) on an unheld
-/// runner, the stage's entities and definitions held beside it ([`rbr_physics::step::runner::Runner::set_world`]), for
-/// the world queries and the scenery. No NGP car, runtime or init, and no physics archive: the world's definitions
-/// are the generated tables'. The runner is never stepped.
+/// The stage of `race` without a car (ours, `--physics physical`): the world's boot ([`boot::build_world`])
+/// as a [`rbr_world::WorldHandle`] over the boot image, for the world queries and the scenery. No NGP car,
+/// runtime or init, and no physics archive: the world's definitions are the generated tables'.
 pub fn boot_world(
     data: &Data,
     stage: &StageData,
     name: &str,
     race: &boot::Race,
-) -> Result<(Playback, boot::Image), String> {
+) -> Result<(rbr_world::WorldHandle, boot::Image), String> {
     let state = Stage::quick_race(stage.number, stage.car).load_ready().state();
     let image = boot::build_world(data, name, state.value(), race)?;
-    let mut playback = Playback::from_image(image.mem.clone(), image.physics, image.slot);
     // The boot's route stays as the image's memory: the stage's words live in the store, which nothing freezes.
-    let world = boot::world_of(&image, playback.runner.unheld_image());
-    playback.runner.set_world(world);
-    Ok((playback, image))
+    let mut world = rbr_world::WorldHandle::image(
+        image.mem.clone(),
+        image.entities.clone(),
+        rbr_world::store::defs::WorldDefs::world(&image.mem, &image.store.view(), image.solid_defs.clone()),
+        image.start,
+        image.drive_line,
+    );
+    world.water = image.water.clone();
+    Ok((world, image))
 }
 
 /// The running frames at a panic (`runner::Runner::take_chain`, outermost first) as it prints them:
@@ -254,6 +215,10 @@ mod contact_runs;
 #[cfg(test)]
 pub mod crash_runs;
 #[cfg(test)]
+mod damage_probe;
+#[cfg(test)]
 mod damage_runs;
+#[cfg(test)]
+mod roll_runs;
 #[cfg(test)]
 mod world_boot;

@@ -75,6 +75,9 @@ pub struct StepSample {
     /// when the host cannot walk it (a recorded car block): the speed fade input is then `|notify_a_speed|`, a
     /// placeholder.
     pub notify_a_vector: Option<[f32; 4]>,
+    /// Body +X speed (m/s) for stick slip release on hosts without a NotifyA vector. Keeping
+    /// it separate leaves the grid's speed input for keyboard and wheel steering unchanged.
+    pub stick_lateral_speed: Option<f32>,
     /// Host inputs read by `E12_AnimSet::Load3b0` (0x4783b0). `x` is replaced
     /// with the typed driveline sample; the remaining words are supplied by
     /// the stage/animation host.
@@ -200,6 +203,7 @@ pub struct Game {
     max_time_step: f32,
     elapsed: f64,
     filter_speed: f32,
+    filter_motion: Option<(f32, [f32; 4])>,
     last_sample: Option<StepSample>,
     race_clock: RaceClock,
     /// The penalties the race clock took so far: the outside-assistance ones and the jump start, s.
@@ -212,8 +216,7 @@ pub struct Game {
     start_camera: Option<StartCamera>,
     /// The stage's finish zone.
     finish_zone: FinishZone,
-    /// The jump start is armed whatever the stage's number ([`Game::with_forced_jump_start`]).
-    jump_start_forced: bool,
+    free_roam: bool,
     /// Ours: the fall off the world's latch ([`crate::fall`]).
     fall_rescue: FallRescue,
     /// Ours: the steps the stuck check ran on ([`crate::stuck`]), for the timekeeper's sample.
@@ -245,6 +248,7 @@ impl Game {
             max_time_step: tick::step_interval(max_time_step),
             elapsed: CLOCK_START,
             filter_speed: 0.0,
+            filter_motion: None,
             last_sample: None,
             race_clock: RaceClock::default(),
             penalties: 0.0,
@@ -253,7 +257,7 @@ impl Game {
             pending_flags: 0,
             start_camera: None,
             finish_zone: FinishZone::load(None),
-            jump_start_forced: false,
+            free_roam: false,
             fall_rescue: FallRescue::default(),
             stuck_steps: 0,
         }
@@ -264,10 +268,16 @@ impl Game {
         Self { finish_zone, ..self }
     }
 
-    /// Arms the jump start whatever the stage's number (ours: a BTB stage; the original plays it as map 41, which is
-    /// armed, and `race_host_result % 10 < 8` of its own number would arm only most of them).
-    pub fn with_forced_jump_start(self) -> Self {
-        Self { jump_start_forced: true, ..self }
+    /// Untimed driving. Keep elapsed time for recovery and physics, past the countdown and GO display.
+    pub fn with_free_roam(mut self) -> Self {
+        self.free_roam = true;
+        self.race_clock = RaceClock { countdown: -2.0, running: true, start_fired: true, ..RaceClock::default() };
+        self.markers = MarkerTicker::from_keys(Vec::new());
+        self
+    }
+
+    pub fn free_roam(&self) -> bool {
+        self.free_roam
     }
 
     /// The go from the camera's start orbit (`crate::camera_go`) instead of the host's [`FrameInput::camera_go`]: the
@@ -534,6 +544,7 @@ impl Game {
             }
             for index in 0..nsteps {
                 self.filter.set_speed(self.filter_speed);
+                self.filter.set_motion(self.filter_motion);
                 let filtered = self.filter.tic(self.max_time_step);
                 // `CReplayManager::ClsTick` (0x4996c0) ORs the sticky flags into the entry; `E19ClsScan` clears
                 // them once it is stored.
@@ -558,6 +569,9 @@ impl Game {
     /// `CCar::Vf28x`'s `CSigCarGeneralState` reaches the finish zone (`E12_Rep::CbB50`) before the driveline
     /// parameter reaches the marker ticker. Its `CSigEndRace` takes the race clock before this frame's HUD tick.
     fn check_finish_zone(&mut self, physics: &mut impl PhysicsStep) -> Option<StageEnd> {
+        if self.free_roam {
+            return None;
+        }
         let sample = self.last_sample;
         let entered =
             self.stage.state() == State::Driving && sample.is_some_and(|s| self.finish_zone.check(s.position, s.speed));
@@ -591,8 +605,6 @@ impl Game {
                 marker_input.start_line.game_host_result = self.assist_settings.school() as i32;
                 marker_input.start_line.menu_host_result = self.race_clock.counting_down() as i32;
                 marker_input.start_line.application_state = marker_state.value();
-                marker_input.start_line.race_host_result = self.stage.track();
-                marker_input.start_line.jump_start_forced = self.jump_start_forced;
                 marker_input.finish_to_menu = FlowMode(self.assist_settings.mode).finish_to_menu();
                 let ticker = std::mem::replace(&mut self.markers, MarkerTicker::from_keys(Vec::new()));
                 let (next, events) = ticker.tick(marker_input);
@@ -609,7 +621,7 @@ impl Game {
         if self.stage.state() != State::Driving {
             return None;
         }
-        let ended = rules.frame(dt, self.race_clock.time)?;
+        let ended = rules.frame(dt, self.race_clock.time as f32)?;
         let time = match ended {
             FormatEnd::FinishedIn(time) => Some(time + self.penalties),
             FormatEnd::Finished | FormatEnd::Retired => None,
@@ -636,7 +648,7 @@ impl Game {
         let mut clock_events = ClockEvents::default();
         let mut flow_events = FlowEvents { end, ..FlowEvents::default() };
         if self.stage.state() == State::Driving {
-            let clock_at_markers = self.race_clock.time;
+            let clock_at_markers = self.race_clock.time as f32;
             let settings = self.assist_settings;
             for event in marker_events {
                 match event {
@@ -707,17 +719,21 @@ impl Game {
         if let Some(code) = sample.outside_assistance {
             self.race_clock = self.race_clock.outside_assistance(code);
         }
+        let forward = if sample.notify_a_speed < 0.0 { 0.0 } else { sample.notify_a_speed };
         self.filter_speed = match sample.notify_a_vector {
             // `Vf28x` clamps the speed at 0 before the emit.
-            Some(vector) => {
-                filter::notify_a(if sample.notify_a_speed < 0.0 { 0.0 } else { sample.notify_a_speed }, vector)
-            }
+            Some(vector) => filter::notify_a(forward, vector),
             None => sample.notify_a_speed.abs(),
         };
+        let motion = sample
+            .notify_a_vector
+            .or_else(|| sample.stick_lateral_speed.map(|side| [side, -sample.notify_a_speed, 0.0, 0.0]));
+        self.filter_motion = motion.map(|vector| (forward, vector));
         let distance = driveline::sample_x(&self.driveline_values, sample.driveline_parameter);
         let mut checkpoint = None;
         let elapsed = self.elapsed;
-        if let Some(x) = distance {
+        // An empty marker list still gives the timekeeper a finish at zero. Skip recording entirely.
+        if let Some(x) = distance.filter(|_| !self.free_roam) {
             // `Record` is inside Vf6cx and observes the current elapsed time;
             // StepForward advances the clock only after this call returns.
             let (keeper, passed) = self.timekeeper.record(x, self.elapsed, self.max_time_step);
@@ -771,7 +787,8 @@ impl Game {
         let Some(contact) = self.last_sample.and_then(|sample| sample.wall_contact) else { return };
         self.stuck_steps = self.stuck_steps.wrapping_add(1);
         let gate_open = crate::flow::assistance_gate(self.assist_settings);
-        let (keeper, stuck) = stuck::wall_stuck(self.timekeeper, self.stuck_steps, event.elapsed, contact, gate_open);
+        let (keeper, stuck) =
+            stuck::wall_stuck(self.timekeeper, self.stuck_steps, self.max_time_step, event.elapsed, contact, gate_open);
         self.timekeeper = keeper;
         match stuck {
             Some(Stuck::Retire(code)) => event.retire = Some(code),
@@ -926,7 +943,10 @@ mod tests {
         let events = game.frame(now, FrameInput { retire: true, ..FrameInput::default() }, &mut Still);
         assert!(events.substeps.is_empty());
         let end = events.flow.end.expect("the retire ends the race");
-        assert_eq!((end.cause, end.finished(), end.end_race.time), (crate::flow::EndCause::Retired, false, clock.time));
+        assert_eq!(
+            (end.cause, end.finished(), end.end_race.time),
+            (crate::flow::EndCause::Retired, false, clock.time as f32)
+        );
         assert_eq!(game.stage().state(), State::Ended);
         now += f64::from(dt);
         assert_eq!(game.frame(now, FrameInput { retire: true, ..FrameInput::default() }, &mut Still).flow.end, None);
@@ -1114,6 +1134,25 @@ mod tests {
         let mut game = new_game(Stage::quick_race(54, 6).load_ready().load_tick(150));
         game.frame(DT, FrameInput { confirm: true, ..FrameInput::default() }, &mut Still);
         assert!(!game.stage().armed());
+    }
+
+    #[test]
+    fn free_roam_skips_the_countdown_and_ignores_the_finish_zone() {
+        let zone = FinishZone::load(Some([10.0f32, 0.0, 0.0, 5.0].map(f32::to_bits)));
+        let mut game = new_game(Stage::driving(54, 6)).with_finish_zone(zone).with_free_roam();
+        game.driveline_values = vec![1.0, 2.0];
+        let mut parked = Parked([10.0, 3.0, 4.0]);
+        for i in 1..16 {
+            let frame = game.frame(DT * f64::from(i), FrameInput::default(), &mut parked);
+            assert!(frame.substeps.iter().all(|step| step.checkpoint.is_none()));
+        }
+        assert!(game.time_card().finish_time.is_none());
+        let events = game.frame(16.0 * DT, FrameInput::default(), &mut parked);
+        assert_eq!(events.substeps.len(), 1);
+        assert!(events.race_clock.running && !events.race_clock.counting_down());
+        assert_eq!(events.clock_events, ClockEvents::default());
+        assert_eq!(events.flow.end, None);
+        assert_eq!(game.stage().state(), State::Driving);
     }
 
     /// Physics whose car stands at `position`.

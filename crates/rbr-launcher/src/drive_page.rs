@@ -3,7 +3,7 @@
 use egui::{Align, Color32, ComboBox, CornerRadius, Frame, Key, Layout, Margin, RichText, Sense, Stroke, Ui};
 use rbr_gameplay::race_options::{DamageLevel, Skill};
 use rbr_gameplay::weather::{self, Preset, Weather};
-use rbr_input::shifter::{CarBox, Engagement};
+use rbr_input::shifter::{CarBox, Engagement, Shifting};
 use rbr_render::glass::model::Switch;
 
 use crate::browser::{self, STAR};
@@ -12,8 +12,9 @@ use crate::catalog::{self, TyreChoice};
 use crate::ghosts::{self, GhostChoice};
 use crate::kit::{self, Rows};
 use crate::pages::{combo, Choice, Issue};
+use crate::physics::{self, PhysicsProfile};
 use crate::responsive;
-use crate::settings::{Clouds, Fog, Rain, CLOUDS, FOGS, RAINS, SEQUENTIAL};
+use crate::settings::{Clouds, Fog, Rain, TyreSet, TyreStart, CLOUDS, FOGS, RAINS, SEQUENTIAL};
 use crate::stage_browser::{self, Action, StageRow};
 use crate::theme::{self, ERROR, LINE, PANEL, TEXT, TEXT_2, TEXT_3, TEXT_LABEL, WARN};
 use crate::time_of_day::{self, StartTime};
@@ -61,31 +62,36 @@ impl Look {
 }
 
 /// The Custom weather's looks, the third (Fair, [`Form::apply_look`]) the one Custom starts on.
-const LOOKS: [Look; 8] = [
-    look(["Sunny"; 2], Clouds::Clear, Rain::None, Fog::Off, 0),
-    look(["Mackerel sky"; 2], Clouds::Dimpled, Rain::None, Fog::Off, 0),
-    look(["Fair"; 2], Clouds::Partly, Rain::None, Fog::Off, 0),
-    look(["Cloudy"; 2], Clouds::Broken, Rain::None, Fog::Off, 0),
-    look(["Overcast"; 2], Clouds::Heavy, Rain::None, Fog::Off, 0),
-    look(["Drizzle", "Flurries"], Clouds::Heavy, Rain::Light, Fog::Light, 1),
-    look(["Rain", "Snow"], Clouds::Heavy, Rain::Heavy, Fog::Off, 2),
-    look(["Foggy"; 2], Clouds::Broken, Rain::None, Fog::Heavy, 1),
-];
+fn looks(snowy: bool) -> [Look; 8] {
+    let light_fog = if snowy { Fog::Light } else { Fog::Off };
+    [
+        look(["Sunny"; 2], Clouds::Clear, Rain::None, Fog::Off, 0),
+        look(["Mackerel sky"; 2], Clouds::Dimpled, Rain::None, Fog::Off, 0),
+        look(["Fair"; 2], Clouds::Partly, Rain::None, Fog::Off, 0),
+        look(["Cloudy"; 2], Clouds::Broken, Rain::None, Fog::Off, 0),
+        look(["Overcast"; 2], Clouds::Heavy, Rain::None, Fog::Off, 0),
+        look(["Drizzle", "Flurries"], Clouds::Heavy, Rain::Light, light_fog, 1),
+        look(["Rain", "Snow"], Clouds::Heavy, Rain::Heavy, Fog::Off, 2),
+        look(["Foggy"; 2], Clouds::Broken, Rain::None, Fog::Heavy, 1),
+    ]
+}
 
 impl Form {
     /// Sets the Custom weather to `look` (the Stage weather's choice is kept for going back to it).
     fn apply_look(&mut self, look: Look) {
-        self.clouds = Some(look.clouds);
-        self.precipitation = Some(look.rain);
-        self.fog = Some(look.fog);
-        self.wetness = Some(look.wetness);
+        self.custom.clouds = Some(look.clouds);
+        self.custom.precipitation = Some(look.rain);
+        self.custom.fog = Some(look.fog);
+        self.custom.wetness = Some(look.wetness);
     }
 
     /// The Custom look the clouds, rain, fog and wetness make, `None` for an own mix.
     fn look(&self) -> Option<&'static str> {
-        let now = (self.clouds, self.precipitation, self.fog, self.wetness);
-        let look = LOOKS.iter().find(|l| now == (Some(l.clouds), Some(l.rain), Some(l.fog), Some(l.wetness)));
-        look.map(|l| l.name(self.snowy()))
+        let now = (self.custom.clouds, self.custom.precipitation, self.custom.fog, self.custom.wetness);
+        let snowy = self.snowy();
+        let look =
+            looks(snowy).into_iter().find(|l| now == (Some(l.clouds), Some(l.rain), Some(l.fog), Some(l.wetness)));
+        look.map(|l| l.name(snowy))
     }
 
     /// Whether what falls is snow: a snow stage's (the viewer's emitter, `Rain::chosen`).
@@ -95,11 +101,11 @@ impl Form {
 
     /// For the screenshots: the Custom weather on the Rain look at the default time of day, and with `adjust` its controls open on an own mix.
     pub(crate) fn screenshot_custom_weather(&mut self, adjust: bool) {
-        self.apply_look(LOOKS[6]);
-        self.start_time = StartTime::default();
+        self.apply_look(looks(self.snowy())[6]);
+        self.custom.start_time = StartTime::default();
         self.weather_adjust = adjust;
         if adjust {
-            self.precipitation = Some(Rain::Light);
+            self.custom.precipitation = Some(Rain::Light);
         }
     }
 }
@@ -176,6 +182,11 @@ impl Form {
         hint: Option<&str>,
     ) -> bool {
         let mut pressed = false;
+        // The physics it runs on is said here, where a drive starts.
+        let sub = match summary.sub.as_str() {
+            "" => String::new(),
+            sub => format!("{sub} · {}", self.drive_physics().label()),
+        };
         kit::footer(ui, id, |ui| {
             // What blocks the action, with its fix; the last event (`status`) is on the sidebar's status line.
             if let Some(issue) = blocker.as_ref().filter(|_| self.child.is_none() || hint.is_none()) {
@@ -217,7 +228,7 @@ impl Form {
                         }
                         let (text, color) = match &summary.problem {
                             Some(problem) => (problem, WARN),
-                            None => (&summary.sub, TEXT_2),
+                            None => (&sub, TEXT_2),
                         };
                         ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).truncate());
                     });
@@ -263,12 +274,7 @@ impl Form {
     /// The summary of the drive: car and stage, then the stage's facts and the conditions.
     fn rally_summary(&self) -> Summary {
         let Some(map) = self.catalog.maps.get(self.map) else {
-            return Summary {
-                title: "No stage yet".into(),
-                sub: String::new(),
-                problem: Some("no stage yet: add one on Library > Stages".into()),
-                hover: None,
-            };
+            return Summary { title: "No stage yet".into(), sub: String::new(), problem: None, hover: None };
         };
         let car = self.car_browser.row(self.car).map(|r| r.title.clone());
         let title = match car {
@@ -278,7 +284,9 @@ impl Form {
         match self.selection() {
             Ok((stage, weather)) => {
                 let mut parts = Vec::new();
-                if let Some(row) = self.stage_browser.row(self.map) {
+                if map.free_roam() {
+                    parts.push("Free roam".to_owned());
+                } else if let Some(row) = self.stage_browser.row(self.map) {
                     parts.extend(row.km.map(|km| format!("{km:.1} km")));
                     parts.push(stage_browser::SURFACES[row.surface as usize].to_owned());
                 }
@@ -293,8 +301,8 @@ impl Form {
     pub(crate) fn conditions_summary(&self, weather: &Weather) -> String {
         let wear = catalog::WEARS[weather.wear.min(2) as usize];
         let mut parts = vec![self.weather_name()];
-        if self.custom() {
-            parts.push(self.start_time.label().to_owned());
+        if self.custom.on() {
+            parts.push(self.custom.start_time.label().to_owned());
         }
         parts.push(weather.mat_words().1.to_owned());
         parts.push(format!("{wear} wear"));
@@ -325,6 +333,56 @@ impl Form {
         if open {
             self.car_browser.open_on(target, self.car, &self.favourite_cars, None);
         }
+        let suggested = self.car().is_some_and(|car| self.drive_physics().suggests_ours(car));
+        if suggested && physics::suggestion(ui) {
+            // The choice is the player's from here on, over a `--physics` session.
+            (self.physics, self.session_physics) = (PhysicsProfile::Physical, None);
+        }
+    }
+
+    /// The Circuit page restores the Rally map between frames, including while editing a setup.
+    pub(crate) fn setup_map(&self) -> Option<&catalog::Map> {
+        use crate::pages::Page;
+        if self.page == Page::Setup && self.setup_from == Page::Circuit {
+            self.circuit.session.map.and_then(|number| self.catalog.map(number))
+        } else {
+            self.catalog.maps.get(self.map)
+        }
+    }
+
+    /// Mixed stages have one declared surface. The player can take the gravel car onto a
+    /// tarmac stage without changing the map's materials, weather or championship setup.
+    pub(crate) fn car_surface(&self) -> u32 {
+        self.setup_map().map_or(0, |map| self.car_surface_for(map))
+    }
+
+    pub(crate) fn car_surface_for(&self, map: &catalog::Map) -> u32 {
+        use crate::pages::Page;
+        let page = if self.page == Page::Setup { self.setup_from } else { self.page };
+        if matches!(page, Page::Drive | Page::Circuit | Page::Cars)
+            && map.surface() == 1
+            && self.road.gravel_maps.contains(&map.number)
+        {
+            0
+        } else {
+            map.surface()
+        }
+    }
+
+    fn car_surface_row(&mut self, rows: &mut Rows) {
+        let Some(map) = self.catalog.maps.get(self.map).filter(|m| m.surface() == 1) else { return };
+        let mut gravel = self.road.gravel_maps.contains(&map.number);
+        let tip = "Shared by NGP and Physical on this stage. Changes the car’s brakes, suspension and Auto tyres. \
+                   Gravel is useful on mixed roads. A tyre picked by hand stays selected.";
+        let changed = labelled(rows, "Car spec", tip, |ui| {
+            kit::segmented(ui, "car surface", &mut gravel, &[(false, "Tarmac"), (true, "Gravel")]).changed()
+        });
+        if changed {
+            self.road.gravel_maps.retain(|&id| id != map.number);
+            if gravel {
+                self.road.gravel_maps.push(map.number);
+            }
+        }
     }
 
     /// The gearbox and setup rows of the car.
@@ -332,14 +390,15 @@ impl Form {
         if self.car().is_none() {
             return;
         }
-        self.select_setup();
         let mut edit = false;
         kit::panel(ui, |rows| {
-            if self.bindings.shifter.advanced {
+            if self.bindings.shifting == Shifting::Realistic {
                 self.gearbox_row(rows);
             }
-            let tip = "Any saved setup of the car, the stage surface's first; the pick is kept for the car and the \
-                       surface. Edit… makes and changes them";
+            self.car_surface_row(rows);
+            self.select_setup();
+            let tip =
+                "Remembered separately for each car, spec and physics model. Each physics model has its own setups.";
             labelled(rows, "Setup", tip, |ui| {
                 let width = (ui.available_width() - 60.0).clamp(120.0, 230.0);
                 ui.allocate_ui_with_layout(egui::vec2(width, 26.0), Layout::left_to_right(Align::Center), |ui| {
@@ -352,16 +411,24 @@ impl Form {
         }
     }
 
-    /// The advanced H-shifter's gearbox of the car, kept for the car.
+    /// Realistic shifting's gearbox of the car: its spec's where that states one, else the player's, kept for the car.
     fn gearbox_row(&mut self, rows: &mut Rows) {
-        let Some(car) = self.car().map(|c| c.name.clone()) else { return };
-        let tip = "The car's gearbox for the advanced H-shifter, kept for this car. Sequential: the gear up and down \
-                   actions, with the game's gearbox aids. H-pattern: the shifter's gears need the clutch or matched \
-                   revs, without Clutch Help and the automatic gearbox; dog gears go in without the clutch within a \
-                   wider range of revs than synchro ones";
+        let Some((car, stated)) = self.car().map(|c| (c.name.clone(), c.gearbox)) else { return };
+        if let Some(gearbox) = stated {
+            labelled(rows, "Gearbox", "The gearbox this car has, from its specification", |ui| {
+                ui.label(gearbox_label(gearbox))
+            });
+            return;
+        }
+        let tip = "This car does not say its gearbox: pick it here, kept for this car. Sequential: gear up and gear \
+                   down. H-pattern: the lever, with the clutch or matched revs; dog gears go in without the clutch \
+                   within a wider range of revs than synchro ones";
         let mut gearbox = self.gearboxes.of(&car);
         labelled(rows, "Gearbox", tip, |ui| {
-            _ = combo(ui, "gearbox", DROPDOWN, &mut gearbox, &GEARBOXES, gearbox_label)
+            _ = combo(ui, "gearbox", DROPDOWN, &mut gearbox, &GEARBOXES, |g| match g {
+                SEQUENTIAL => "Not known: sequential",
+                g => gearbox_label(g),
+            })
         });
         if gearbox != self.gearboxes.of(&car) {
             self.gearboxes.set(&car, gearbox);
@@ -377,7 +444,7 @@ impl Form {
             let map = &self.catalog.maps[self.map];
             match self.previews.stage_picture(ui, map, width, radius) {
                 Some((meta, problem)) => CardText {
-                    meta,
+                    meta: if map.free_roam() { "No timer or pace notes. Drive anywhere.".into() } else { meta },
                     notes: problem.map(|p| (format!("Cannot load: {p}"), ERROR)).into_iter().collect(),
                 },
                 None => CardText::default(),
@@ -386,12 +453,17 @@ impl Form {
         if open {
             self.stage_browser.open_on(self.map, &self.favourite_maps, None);
         }
-        if let Some(best) = self.best_line(ui.ctx()) {
-            kit::hint(ui, &best);
+        let free_roam = self.catalog.maps[self.map].free_roam();
+        if !free_roam {
+            if let Some(best) = self.best_line(ui.ctx()) {
+                kit::hint(ui, &best);
+            }
         }
-        kit::group_label(ui, "Race", None);
+        kit::group_label(ui, if free_roam { "Free roam" } else { "Race" }, None);
         kit::panel(ui, |rows| {
-            self.ghost_row(rows);
+            if !free_roam {
+                self.ghost_row(rows);
+            }
             self.damage_rows(rows);
         });
     }
@@ -421,9 +493,13 @@ impl Form {
         let summary = match self.selection() {
             Ok((_, weather)) => {
                 let wear = catalog::WEARS[weather.wear.min(2) as usize];
-                let tyre = match self.tyre {
-                    TyreChoice::Auto => "Auto".to_owned(),
-                    TyreChoice::Fixed(t) => catalog::tyre_label(self.drive_physics().tyre_kind(t)).to_owned(),
+                let tyre = match self.road.tyre {
+                    TyreChoice::Auto => "Auto",
+                    TyreChoice::Fixed(t) => self.drive_physics().tyre_label(t),
+                };
+                let tyre = match self.drive_physics().tyres() {
+                    TyreSet::Pro => tyre.to_owned(),
+                    TyreSet::Classic => format!("Classic · {tyre}"),
                 };
                 sentence(&format!("{} · {} · {tyre}", weather.mat_words().1, sentence(wear)))
             }
@@ -458,16 +534,16 @@ impl Form {
         let tip = "Stage weather: the game's presets (good, bad, or random as the game draws it from the stage's \
                    season), or one of the stage's own season rows, exactly as authored. Custom: our sky over the \
                    stage's good weather, from a few looks or set by hand (needs the Sky and Clouds additions)";
-        let mut custom = self.clouds.is_some();
+        let mut custom = self.custom.clouds.is_some();
         labelled(rows, "Weather", tip, |ui| {
             _ = kit::segmented(ui, "weather mode", &mut custom, &[(false, own), (true, "Custom")])
         });
-        if custom != self.clouds.is_some() {
+        if custom != self.custom.clouds.is_some() {
             // Custom's other choices stay for going back to it (the Stage weather does not read them).
             if custom {
-                self.apply_look(LOOKS[2]);
+                self.apply_look(looks(self.snowy())[2]);
             } else {
-                self.clouds = None;
+                self.custom.clouds = None;
             }
         }
 
@@ -478,16 +554,16 @@ impl Form {
                  its baked light and road; the bad weather's on a damp or wet road"
             );
             let snowy = self.snowy();
-            let looks = self.look();
+            let selected = self.look();
             labelled(rows, "Sky", &tip, |ui| {
                 let mut picked = None;
                 ComboBox::from_id_salt("sky look")
                     .width(SKY_DROPDOWN)
-                    .selected_text(looks.unwrap_or("Own mix"))
+                    .selected_text(selected.unwrap_or("Own mix"))
                     .show_ui(ui, |ui| {
-                        for look in LOOKS {
+                        for look in looks(snowy) {
                             let name = look.name(snowy);
-                            if ui.selectable_label(looks == Some(name), name).clicked() {
+                            if ui.selectable_label(selected == Some(name), name).clicked() {
                                 picked = Some(look);
                             }
                         }
@@ -500,7 +576,7 @@ impl Form {
             rows.hint(&format!("over the stage's {base} weather"));
             if self.weather_adjust {
                 labelled(rows, "Clouds", "", |ui| {
-                    combo(ui, "clouds", DROPDOWN, &mut self.clouds, &CLOUDS.map(Some), |clouds| {
+                    combo(ui, "clouds", DROPDOWN, &mut self.custom.clouds, &CLOUDS.map(Some), |clouds| {
                         clouds.map_or("Clear", Clouds::label)
                     });
                 });
@@ -510,14 +586,16 @@ impl Form {
                     ("Rain", "What falls and is heard; snow on a snow stage")
                 };
                 labelled(rows, falls, tip, |ui| {
-                    combo(ui, "precipitation", DROPDOWN, &mut self.precipitation, &RAINS.map(Some), |rain| {
+                    combo(ui, "precipitation", DROPDOWN, &mut self.custom.precipitation, &RAINS.map(Some), |rain| {
                         rain.unwrap_or(Rain::None).label()
                     });
                 });
                 let tip = "Ours, over any weather (needs the Sky addition in Graphics), not the game's: off, light, \
                            moderate or heavy";
                 labelled(rows, "Fog", tip, |ui| {
-                    combo(ui, "fog", DROPDOWN, &mut self.fog, &FOGS.map(Some), |fog| fog.unwrap_or(Fog::Off).label());
+                    combo(ui, "fog", DROPDOWN, &mut self.custom.fog, &FOGS.map(Some), |fog| {
+                        fog.unwrap_or(Fog::Off).label()
+                    });
                 });
             }
         } else {
@@ -559,13 +637,32 @@ impl Form {
             });
         }
 
+        // The physical car's air: the stage's own estimate, or one set by hand.
+        if self.drive_physics().is_physical() {
+            if let Ok((_, weather)) = self.selection() {
+                let stage = self.drive_temperatures(&weather, None);
+                let tip = "The air at the tyres, brakes and radiator. Auto: the stage's own, by its place, season, \
+                           hour and clouds. The sun heats the road over it";
+                labelled(rows, "Air temperature", tip, |ui| {
+                    combo(ui, "air", DROPDOWN, &mut self.road.air, &AIRS, |air| match (air, stage) {
+                        (Some(air), _) => format!("{air} °C"),
+                        (None, Some([air, _])) => format!("Auto — {air} °C"),
+                        (None, None) => "Auto".to_owned(),
+                    });
+                });
+                if let Some([_, road]) = self.drive_temperatures(&weather, self.road.air) {
+                    rows.hint(&format!("Road {road} °C"));
+                }
+            }
+        }
+
         if custom {
             let tip = "Ours: relights the stage at a moment of its rally's day, solved from where the sun stands on \
                        that date: the sun, its light and shadows, and dusk and night lit by the car's lamps. As baked \
                        is the sun the stage's light was baked with";
             labelled(rows, "Time of day", tip, |ui| _ = self.time_of_day_box(ui).on_hover_text(tip));
             let site = time_of_day::site(&self.catalog.maps[self.map]);
-            let start = self.start_time.minutes(site);
+            let start = self.custom.start_time.minutes(site);
             rows.full(|ui| {
                 ui.vertical(|ui| {
                     ui.add_space(6.0);
@@ -576,7 +673,7 @@ impl Form {
         }
     }
 
-    /// The road, the tyre and the wipers.
+    /// The road, the tyre with its warmers, and the wipers.
     fn road_rows(&mut self, rows: &mut Rows) {
         // The Stage weather's wetness is the variant's: not shown.
         let ghost = self.ghost_weather();
@@ -586,12 +683,12 @@ impl Form {
             labelled(rows, "Wetness", tip, |ui| {
                 _ = ui.label(format!("following the ghost: {}", weather.mat_words().1))
             });
-        } else if self.custom() {
-            let mut wetness = self.wetness.unwrap_or(0).min(2);
+        } else if self.custom.on() {
+            let mut wetness = self.custom.wetness.unwrap_or(0).min(2);
             labelled(rows, "Wetness", tip, |ui| {
                 kit::segmented(ui, "wetness", &mut wetness, &[(0, "Dry"), (1, "Damp"), (2, "Wet")]);
             });
-            self.wetness = Some(wetness);
+            self.custom.wetness = Some(wetness);
         }
 
         // The wears the stage really has (`stage_wear`); none when they are all alike. Drawn is the random weather's.
@@ -604,7 +701,7 @@ impl Form {
         } else if let Ok((stage, weather)) = self.selection() {
             let offered = self.stage_wears(&stage.name);
             if !offered.is_empty() {
-                let drawn = !self.custom() && self.weather_row.is_none() && self.options.weather == Preset::Random;
+                let drawn = !self.custom.on() && self.weather_row.is_none() && self.options.weather == Preset::Random;
                 let names = catalog::WEARS.map(sentence);
                 let options: Vec<(Option<u32>, &str)> = drawn
                     .then_some((None, "Drawn"))
@@ -612,27 +709,55 @@ impl Form {
                     .chain(offered.iter().map(|&w| (Some(w), names[w as usize].as_str())))
                     .collect();
                 // An unoffered choice shows what runs: the draw, else the weather's wear.
-                let shown = self.wear.filter(|w| offered.contains(w)).or((!drawn).then_some(weather.wear));
+                let shown = self.road.wear.filter(|w| offered.contains(w)).or((!drawn).then_some(weather.wear));
                 let mut wear = shown;
                 labelled(rows, "Wear", wear_tip, |ui| _ = kit::segmented(ui, "wear", &mut wear, &options));
                 if wear != shown {
-                    self.wear = wear;
+                    self.road.wear = wear;
                 }
             }
         }
 
+        if self.drive_physics().is_physical() {
+            let sets = TyreSet::ALL.iter().map(|&set| (set, set.label())).collect::<Vec<_>>();
+            if let Some(car) = self.catalog.cars.get(self.car) {
+                let mut set = self.car_tyres.of(car);
+                labelled(rows, "Tyre set", TYRE_SET_HELP, |ui| _ = kit::segmented(ui, "tyre set", &mut set, &sets));
+                self.car_tyres.pick(car, set);
+            }
+        }
         let default_tyre = self.selection().ok().and_then(|(_, weather)| self.tyre_id(&weather).ok());
-        // The tyres the drive's physics has (`PhysicsProfile::tyre_kind`): the brush has no damp tarmac tyre.
+        // The tyres the drive's physics has (`PhysicsProfile::tyre_kind`): the physical car those of its set.
         let physics = self.drive_physics();
         let offered = |tyre: &TyreChoice| !matches!(tyre, TyreChoice::Fixed(kind) if physics.tyre_kind(*kind) != *kind);
         let tyres: Vec<TyreChoice> = TYRES.into_iter().filter(offered).collect();
-        labelled(rows, "Tyres", "Auto takes the game's tyre for the surface and the road's wetness", |ui| {
-            combo(ui, "tyre", DROPDOWN, &mut self.tyre, &tyres, |tyre| match tyre {
+        let tip = if physics == PhysicsProfile::PhysicalClassic {
+            "Auto picks by the surface and the road's wetness. The tarmac and gravel tyres work at 35 to 80 °C"
+        } else if physics.is_physical() {
+            "Auto picks by the surface, the road's wetness and the temperatures. Tarmac soft works at 20 to 60 °C: \
+             cool roads and tyres that start cold. Tarmac medium works at 50 to 90 °C: hot roads, long stages and \
+             preheated tyres; the soft one overheats there"
+        } else {
+            "Auto follows the car spec and road wetness"
+        };
+        labelled(rows, "Tyres", tip, |ui| {
+            combo(ui, "tyre", DROPDOWN, &mut self.road.tyre, &tyres, |tyre| match tyre {
                 TyreChoice::Auto => default_tyre
-                    .map_or_else(|| "Auto".to_owned(), |tyre| format!("Auto — {}", catalog::tyre_label(tyre))),
-                TyreChoice::Fixed(fixed) => catalog::tyre_label(physics.tyre_kind(fixed)).to_owned(),
+                    .map_or_else(|| "Auto".to_owned(), |tyre| format!("Auto — {}", physics.tyre_label(tyre))),
+                TyreChoice::Fixed(fixed) => physics.tyre_label(fixed).to_owned(),
             });
         });
+        // The physical car's tyres that have a temperature: all but the snow tyre.
+        let has_heat = |tyre| rerbr_tyre_model::catalogue::for_kind(tyre).thermal.is_some();
+        if physics.is_physical() && default_tyre.is_some_and(has_heat) {
+            let tip = "What the tyres start at. Cold: no warmers, the air's temperature. 35 °C: the most the WRC \
+                       allows. 60 °C: fully preheated. Below its working temperature a tarmac tyre loses 0.5 % of \
+                       its grip per degree; on gravel it hardly differs";
+            let options = TyreStart::ALL.iter().map(|&start| (start, start.label())).collect::<Vec<_>>();
+            labelled(rows, "Tyre warmers", tip, |ui| {
+                _ = kit::segmented(ui, "tyre start", &mut self.road.tyre_start, &options);
+            });
+        }
 
         let tip = "The wiper switch at the start; auto follows the rain and the mud on the glass. I steps it while \
                    driving";
@@ -644,12 +769,19 @@ impl Form {
     /// The Car damage row, with what calling for help costs.
     pub(crate) fn damage_rows(&mut self, rows: &mut Rows) {
         let penalty = self.options.assist_settings().penalty();
-        let tip = format!("Off, Safe, Reduced or Realistic. Calling for help costs {penalty} s at this level");
+        let timed = !self.catalog.maps.get(self.map).is_some_and(catalog::Map::free_roam);
+        let tip = if timed {
+            format!("Off, Safe, Reduced or Realistic. Calling for help costs {penalty} s at this level")
+        } else {
+            "Off, Safe, Reduced or Realistic".to_owned()
+        };
         labelled(rows, "Car damage", &tip, |ui| {
             combo(ui, "damage", DROPDOWN, &mut self.options.damage, &DamageLevel::ALL, DamageLevel::label)
                 .on_hover_text(&tip);
         });
-        rows.hint(&format!("Calling for help costs {penalty} s at this level"));
+        if timed {
+            rows.hint(&format!("Calling for help costs {penalty} s at this level"));
+        }
     }
 
     /// Makes car `index` of the catalog the car, and the most recent pick.
@@ -724,7 +856,7 @@ impl Form {
         if self.ghost_weather().is_some() {
             return weather::name(self.options.weather).to_owned();
         }
-        if self.clouds.is_some() {
+        if self.custom.clouds.is_some() {
             return self.look().unwrap_or("custom").to_owned();
         }
         if let Some(section) = &self.weather_row {
@@ -750,9 +882,15 @@ impl Form {
             };
             let (good, bad) = (weather(Preset::Good), weather(Preset::Bad));
             let weathers = if good == bad { good } else { format!("good {good} · bad {bad}") };
-            let ghost =
-                if ghosts::ghost_files(&records, row.number).is_empty() { "none yet" } else { "kept from your drives" };
-            let mut facts = vec![("Weather", weathers), ("Ghost", ghost.to_owned())];
+            let mut facts = vec![("Weather", weathers)];
+            if !catalog.maps[row.index].free_roam() {
+                let ghost = if ghosts::ghost_files(&records, row.number).is_empty() {
+                    "none yet"
+                } else {
+                    "kept from your drives"
+                };
+                facts.push(("Ghost", ghost.to_owned()));
+            }
             facts.extend(catalog.also_in_fact(row.number));
             facts
         };
@@ -849,7 +987,16 @@ fn gearbox_label(gearbox: CarBox) -> &'static str {
     }
 }
 
+/// The Air temperature row's choices, °C: the stage's own, or one of these.
+pub(crate) const AIRS: [Option<i32>; 11] =
+    [None, Some(-10), Some(-5), Some(0), Some(5), Some(10), Some(15), Some(20), Some(25), Some(30), Some(35)];
+
 /// The Tyre row's choices: the game's tyre, or one of 0 through 6.
+/// What the tyre sets are (the physical car's).
+pub(crate) const TYRE_SET_HELP: &str = "Pro: today's rally tyres. Classic: like the 1970s' and 80s', with less grip \
+     (about 15 % on tarmac, 10 % on gravel and 5 % on snow), a slower turn-in and a gentler slide. Times, ghosts and \
+     records are kept apart";
+
 const TYRES: [TyreChoice; 8] = [
     TyreChoice::Auto,
     TyreChoice::Fixed(0),
@@ -872,10 +1019,10 @@ impl Form {
     fn time_of_day_box(&mut self, ui: &mut egui::Ui) -> egui::Response {
         ComboBox::from_id_salt("time of day")
             .width(DROPDOWN)
-            .selected_text(self.start_time.label())
+            .selected_text(self.custom.start_time.label())
             .show_ui(ui, |ui| {
                 for start in StartTime::all() {
-                    ui.selectable_value(&mut self.start_time, start, start.label());
+                    ui.selectable_value(&mut self.custom.start_time, start, start.label());
                 }
             })
             .response
@@ -886,4 +1033,16 @@ impl Form {
 fn sentence(word: &str) -> String {
     let mut chars = word.chars();
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drizzle_has_clear_air_and_damp_grip() {
+        let drizzle = looks(false)[5];
+        assert_eq!((drizzle.rain, drizzle.fog, drizzle.wetness), (Rain::Light, Fog::Off, 1));
+        assert_eq!(looks(true)[5].fog, Fog::Light);
+    }
 }

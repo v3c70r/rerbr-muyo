@@ -1,17 +1,22 @@
 //! [`Physical`]: our car with what the game reads of it beside the contract: its step against the world and its
 //! contacts, the brake walls, the outside assistance and the placement, the progress on the drive line.
 
+use rbr_formats::trk::DriveLineRecord;
 use rbr_gameplay::control::CarControl;
-use rbr_physics::engine_driveline::line_search::{hermite_point_f32, tangent_lerp_f32};
-use rbr_physics::stage::typed::DriveLine;
 use rbr_recording::particles::CarDamage;
+use rbr_world::line_search::{hermite_point_f32, tangent_lerp_f32};
+use rbr_world::stage::typed::DriveLine;
+use rbr_world::WorldHandle;
 use rerbr_car_contract::{CarPhysics, CarPose, WheelRead, WorldQuery};
 use rerbr_car_physics::aids::{Aids, Settings};
 
 use super::damage::Damage;
-use super::payload::{car_damage, Gearing};
-use super::place::{lane_test, on_ground};
+use super::doors::Doors;
+use super::payload::car_damage;
+use super::place::{drive_line, lane_test, on_ground, start_pose};
 use super::rest::Rest;
+use super::seat::Seat;
+use super::state::Gearing;
 use crate::physics::contacts::{Contacts, StageObjects, StepContacts};
 use crate::physics::rescue::Rescue;
 use crate::physics::walls::Walls;
@@ -46,8 +51,6 @@ pub struct Physical {
     pub(super) ffb_sensitivity: Option<f32>,
     /// The frame words the race and the car fix ([`Rest`]).
     pub(super) rest: Rest,
-    /// The road's texture (`--ffb-surface`), folded a step at a time ([`Physical::set_texture`]).
-    pub(super) texture: Option<rbr_ffb::surface_ffb::Texture>,
     /// The control the last step took (the brake lamps, the FMOD block's brake).
     pub(super) control: CarControl,
     /// The body's contacts with the stage (contract item 5), once [`Physical::with_contacts`] gave the scenery.
@@ -57,8 +60,14 @@ pub struct Physical {
     /// The damage the body's impacts do ([`Damage`]), once [`Physical::with_damage`] gave the car its rules, and what
     /// the damaged parts do to the car's physics ([`Damage::effects`], [`Physical::apply_damage_effects`]).
     damage: Option<Damage>,
-    /// Seconds the starter's word stays up after the starter last turned the engine ([`STARTER_WORD_HOLD`]).
-    pub(super) starter_word: f32,
+    /// The side doors, loose once the damage broke their latch.
+    doors: Doors,
+    /// Seconds the sound hears the starter for after it last turned the engine ([`STARTER_HOLD`]).
+    pub(super) starter: f32,
+    /// Seconds the sound hears a shift for after a gear went in or out ([`SHIFT_HOLD`]).
+    pub(super) shift: f32,
+    /// The driver in the seat, for the picture.
+    pub(super) seat: Seat,
     /// The outside assistance (the call for help, the fall rescue) the game's step runs ([`super::game::PhysicalStep`]).
     pub(super) rescue: Rescue,
     /// A script character's box was reached since the game's step took it ([`Physical::take_character_hit`]).
@@ -71,38 +80,50 @@ pub struct Physical {
 }
 
 impl Physical {
-    /// `car` (built from `spec`) on `line`, placed at `start` and settled there (`settle`'s world, at `dt`; none: as
-    /// placed).
+    /// `car` (built from `spec`) placed at the start of `world`'s stage, whose `.trk` records are `track`.
+    pub fn at_start(
+        car: rerbr_car_physics::Car,
+        spec: &rbr_car_spec::car::Car,
+        world: &WorldHandle,
+        track: &[DriveLineRecord],
+    ) -> Physical {
+        let start = start_pose(&car, world);
+        Physical::new(car, spec, drive_line(world, track), start)
+    }
+
+    /// `car` (built from `spec`) on `line`, placed at `start`.
     pub fn new(
         car: rerbr_car_physics::Car,
         spec: &rbr_car_spec::car::Car,
         line: DriveLine,
         start: CarPose,
-        settle: Option<(&mut dyn WorldQuery, f32)>,
     ) -> Physical {
         let body = car.body();
         let start_hint = line.progress(start.at_point(body.cg, [0.0; 3]).position, 0.0);
+        let radii = std::array::from_fn(|i| car.rolling_radius(i));
         let mut physical = Physical {
             car,
             line,
             hint: start_hint,
             start,
             start_hint,
-            gearing: Gearing::of(spec),
+            gearing: Gearing::of(spec, radii),
             ffb_sensitivity: None,
             rest: Rest::default(),
-            texture: None,
             control: CarControl::default(),
             contacts: None,
             impacts: Vec::new(),
             damage: None,
-            starter_word: 0.0,
+            doors: Doors::default(),
+            starter: 0.0,
+            shift: 0.0,
+            seat: Seat::default(),
             rescue: Rescue::default(),
             character_hit: false,
             walls: Walls::default(),
             aids: Aids::new(Settings::default()),
         };
-        physical.place(settle);
+        physical.place(None);
         physical
     }
 
@@ -162,13 +183,13 @@ impl Physical {
         }
     }
 
-    /// A hit the contacts did not make (impulses at world points, as [`Contacts::impulses`]), for the tests: the damage's
+    /// A hit the contacts did not make (as [`Contacts::crushes`]), for the tests: the damage's
     /// rules on it and the parts' effects after.
     #[cfg(test)]
-    pub fn strike(&mut self, impulses: &[([f32; 3], [f32; 3])]) {
+    pub fn strike(&mut self, crushes: &[rerbr_contacts::Crush]) {
         let pose = self.car.pose();
         if let Some(damage) = self.damage.as_mut() {
-            damage.step(&pose, impulses);
+            damage.step(&pose, crushes);
         }
         self.apply_damage_effects();
     }
@@ -195,6 +216,18 @@ impl Physical {
         hermite_point_f32(&self.line, index as i32, t)
     }
 
+    /// The stage's solids replaced, for the damage probe.
+    #[cfg(test)]
+    pub fn set_objects(&mut self, objects: StageObjects) {
+        self.contacts = Some(Contacts::new(objects));
+    }
+
+    /// The last step's impulses on the body (world point, N s), for the damage probe.
+    #[cfg(test)]
+    pub fn impulses(&self) -> &[([f32; 3], [f32; 3])] {
+        self.contacts.as_ref().map_or(&[], |c| &c.impulses)
+    }
+
     /// The last step's contacts themselves, for the tests' traces.
     #[cfg(test)]
     pub fn found(&self) -> &[rerbr_contacts::Contact] {
@@ -208,10 +241,10 @@ impl Physical {
 
     /// The props moved since the boot or the last placement, at their poses now (the picture's SCN1 scenery: the
     /// viewer keeps a prop's last pose and draws the others at their placements).
-    pub fn prop_poses(&self) -> Vec<rbr_physics::step::read::InteractivePose> {
+    pub fn prop_poses(&self) -> Vec<rbr_recording::pose::InteractivePose> {
         self.contacts.as_ref().map_or_else(Vec::new, |c| {
             c.moved_props()
-                .map(|p| rbr_physics::step::read::InteractivePose {
+                .map(|p| rbr_recording::pose::InteractivePose {
                     handle: p.handle,
                     position: p.position,
                     orientation: p.orientation,
@@ -227,9 +260,7 @@ impl Physical {
         }
         self.rescue = Rescue::default();
         self.walls = Walls::default();
-        if let Some(texture) = &self.texture {
-            texture.reset();
-        }
+        self.impacts.clear();
         // The discs at the start's heat as the build made them, whatever the last drive heated.
         self.car.restart_discs();
         // The damage as the stage started it, and the car's parts with it, before the settle.
@@ -237,6 +268,8 @@ impl Physical {
             damage.restart();
         }
         self.apply_damage_effects();
+        // The settle is on the start's tyres too: on the last drive's, worn, the car would come to rest elsewhere.
+        self.car.renew_tyres();
         self.apply_tyre_state();
         self.car.restart_engine_heat();
         self.place_at(self.start, self.start_hint, settle);
@@ -249,6 +282,7 @@ impl Physical {
     /// `settle`'s world at its step as at the start; the props stay where they are (an outside assistance).
     pub fn place_at(&mut self, pose: CarPose, hint: f32, settle: Option<(&mut dyn WorldQuery, f32)>) {
         self.car.place(pose);
+        self.doors = Doors::default();
         if let Some(contacts) = self.contacts.as_mut() {
             contacts.car_placed();
         }
@@ -261,7 +295,7 @@ impl Physical {
                 if k == steps / 2 || k == 3 * steps / 4 {
                     self.car.relax_tyres();
                 }
-                self.car.step(dt, &hold, world);
+                self.step_car(dt, &hold, world);
                 if let Some(contacts) = self.contacts.as_mut() {
                     contacts.step(dt, &mut self.car, world);
                 }
@@ -270,6 +304,24 @@ impl Physical {
         self.hint = self.line.progress(self.pose().position, hint);
         self.control = CarControl::default();
         self.aids.reset();
+        self.shift = 0.0;
+        self.seat = Seat::default();
+    }
+
+    /// The car's own step, with what stands against its wheels.
+    fn step_car(&mut self, dt: f32, control: &CarControl, world: &mut dyn WorldQuery) {
+        if let Some(contacts) = self.contacts.as_mut() {
+            contacts.wheels(dt, &mut self.car, world);
+        }
+        let whole = self.car.resets().none();
+        self.car.step(dt, control, world);
+        let resets = self.car.resets();
+        if whole && !resets.none() {
+            eprintln!(
+                "rbr-standalone: the physical car lost a hub's or a tyre's state (not a finite number) and put it back, \
+                 which is a bug; the drive goes on: {resets:?}"
+            );
+        }
     }
 
     /// Steps the car under the game's `control` (NGP's gear numbers) for `dt` against `world`; the progress after.
@@ -281,21 +333,21 @@ impl Physical {
                 self.car.kill_engine();
             }
         }
-        self.car.step(dt, &self.control, world);
+        let (control, gear) = (self.control, self.car.drive().gear);
+        self.step_car(dt, &control, world);
         if self.car.engine_heat().failure().is_some() {
             if let Some(damage) = self.damage.as_mut() {
                 damage.kill_engine();
             }
         }
-        self.starter_word =
-            if self.car.drive().cranking { STARTER_WORD_HOLD } else { (self.starter_word - dt).max(0.0) };
-        self.fold_texture(dt, world);
+        self.starter = if self.car.drive().cranking { STARTER_HOLD } else { (self.starter - dt).max(0.0) };
+        self.shift = if self.car.drive().gear != gear { SHIFT_HOLD } else { (self.shift - dt).max(0.0) };
         if let Some(contacts) = self.contacts.as_mut() {
             let hit = contacts.step(dt, &mut self.car, world);
             self.character_hit |= hit.character_hit;
             let (pose, mass) = (self.car.pose(), self.car.body().mass);
-            let strike = self.damage.as_mut().and_then(|d| d.step(&pose, &contacts.impulses));
-            if !contacts.impulses.is_empty() {
+            let strike = self.damage.as_mut().and_then(|d| d.step(&pose, &contacts.crushes));
+            if !contacts.crushes.is_empty() {
                 self.apply_damage_effects();
             }
             // A picture takes them; a headless run never does, so the list stops at a record's worth.
@@ -305,7 +357,7 @@ impl Physical {
         }
         // The wheels' loads wear the top mounts, rods and hubs, as the game's wheel step does every step.
         if let Some(damage) = self.damage.as_mut() {
-            let changed = damage.wheel_loads(&self.car.wheel_loads(), dt);
+            let changed = damage.wheel_loads(&self.car.wheel_loads(), dt) | damage.arms(self.car.arm_bend());
             // The rim's pinch cuts a tyre, or not, by the level; the tyres' air is the part words.
             for (w, cut) in damage.punctures(self.car.tyre_pinch(), self.car.tyre_leaking()).into_iter().enumerate() {
                 if let Some(pinch) = cut {
@@ -328,6 +380,14 @@ impl Physical {
             self.car.apply_impulse(origin.to_world(body.cg), impulse);
         }
         self.hint = self.line.progress(self.pose().position, self.hint);
+        let latched = self.damage.as_ref().map_or([true; 2], Damage::doors_latched);
+        self.doors.step(dt, &self.pose(), latched);
+        self.seat.step(dt, &self.pose());
+    }
+
+    /// The side doors' hinge angles, for the picture.
+    pub fn doors(&self) -> [rbr_recording::detach::DoorAngle; 2] {
+        self.doors.angles()
     }
 
     /// The game's `control` before a step through the outside assistance: a call for help asks to stop first or
@@ -361,7 +421,7 @@ impl Physical {
         }
     }
 
-    /// The engine fires and damage speech codes the impacts raised since the last picture (SND1's words).
+    /// The engine fires and damage speech codes the impacts raised since the last picture (SIG1).
     pub fn take_damage_emits(&mut self) -> (u32, u32) {
         self.damage.as_mut().map_or((0, 0), Damage::take_emits)
     }
@@ -439,29 +499,32 @@ impl Physical {
     pub fn rev_limit_rpm(&self) -> f32 {
         self.car.drive().rev_limit * 30.0 / std::f32::consts::PI
     }
+
+    /// How many forward gears the box has.
+    pub fn top_gear(&self) -> i32 {
+        self.car.top_gear()
+    }
 }
 
-/// Ours (G, presentation): how long the sound's starter word stays up after the starter last turned the engine, s. The
-/// starter spins the dead engine to cranking speed in about 25 ms, shorter than a live frame can be (a picture reads
-/// the word once), so the word would be missed.
-const STARTER_WORD_HOLD: f32 = 0.1;
+/// Ours (G, presentation): how long the sound hears the starter after it last turned the engine, s. It spins the dead
+/// engine to cranking speed in about 25 ms, shorter than a live frame can be, so a picture would miss it.
+const STARTER_HOLD: f32 = 0.1;
+
+/// Ours (G, presentation): how long the sound hears a shift after the gear changed, s: long enough for the next picture
+/// to read it (a step is shorter than a picture), gone before the next shift, whose click is its rise.
+const SHIFT_HOLD: f32 = 0.03;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rbr_car_spec::car::Car as SpecCar;
-    use rbr_physics::engine_driveline::drive_line::DriveLinePoint;
-    use rbr_physics::stage::typed::LineEntry;
+    use rbr_car_spec::fixture::checks_spec;
+    use rbr_recording::car::celsius;
+    use rbr_world::drive_line::DriveLinePoint;
+    use rbr_world::stage::typed::LineEntry;
     use rerbr_car_contract::{BrakeWallHit, CarPhysics, GroundHit, SurfaceRead, WorldQuery};
+    use rerbr_car_physics::catalogue;
     use std::cell::Cell;
-
-    /// The committed Golf spec (`data/cars/vw-golf-ii-gti-16v-gra`): built on our car, its unsprung hubs stand
-    /// off its centre of gravity, so its sprung and whole centres differ.
-    fn golf() -> SpecCar {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/cars/vw-golf-ii-gti-16v-gra/car.json");
-        SpecCar::read(&path).expect("the Golf spec reads")
-    }
 
     /// The flat plane with (or without) a brake wall, recording the wall query and the spokes' centre.
     struct WallPlane {
@@ -496,8 +559,8 @@ mod tests {
     /// A straight three-point drive line along world x, enough for the progress search.
     fn drive_line() -> DriveLine {
         let point = |x: f32| DriveLinePoint {
-            position: rbr_physics::math::vec::Vec4 { x, y: 0.0, z: 0.0, w: 0.0 },
-            tangent: rbr_physics::math::vec::Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+            position: rbr_world::math::vec::Vec4 { x, y: 0.0, z: 0.0, w: 0.0 },
+            tangent: rbr_world::math::vec::Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
             distance: x,
             tag: 0,
         };
@@ -509,15 +572,153 @@ mod tests {
 
     fn physical(spec: &SpecCar, start: CarPose) -> Physical {
         let car = rerbr_car_physics::build(spec).expect("the Golf builds");
-        Physical::new(car, spec, drive_line(), start, None)
+        Physical::new(car, spec, drive_line(), start)
+    }
+
+    /// A restart after a drive that wore and heated the tyres stands the car as its first start did, to the bit: the
+    /// settle is on the start's tyres.
+    #[test]
+    fn a_restart_on_worn_tyres_stands_as_the_first_start_did() {
+        let Some(spec) = checks_spec() else { return };
+        let tyres = crate::car_tests::catalogue_tyres(&spec, 0, "tarmac", None).unwrap();
+        let car = super::super::build::build_physical_car(&spec, &tyres, "curve", "tarmac", None).unwrap();
+        let start = CarPose {
+            position: [0.0, 0.0, car.origin_height_at_init()],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            velocity: [0.0; 3],
+        };
+        let mut world = WallPlane::new(None);
+        let mut car = Physical::new(car, &spec, drive_line(), start);
+        car.place(Some((&mut world, STEP)));
+        let first = car.digest();
+        // Thrown sideways and braked, the tyres scrub.
+        car.place_at(CarPose { velocity: [20.0, 0.0, 0.0], ..start }, 0.0, None);
+        for _ in 0..1440 {
+            car.step(STEP, CarControl { brake: 1.0, ..CarControl::default() }, &mut world);
+        }
+        let wear = car.state().wheels.map(|wheel| wheel.tyre.wear());
+        assert!(wear.iter().all(|&wear| wear > 0.0), "{wear:?}");
+        car.place(Some((&mut world, STEP)));
+        assert_eq!(car.digest(), first);
+    }
+
+    /// The sound hears each wheel where the car has it: on its own side of the centre of gravity, on the ground.
+    #[test]
+    fn the_sound_has_the_wheels_where_they_stand() {
+        let Some(spec) = checks_spec() else { return };
+        let height = rerbr_car_physics::build(&spec).expect("the Golf builds").origin_height_at_init();
+        let start = CarPose { position: [30.0, 40.0, height], orientation: [0.0, 0.0, 0.0, 1.0], velocity: [0.0; 3] };
+        let mut car = physical(&spec, start);
+        car.place(Some((&mut WallPlane::new(None), STEP)));
+        let (heard, at) = (car.state(), car.pose().position);
+        for (k, wheel) in heard.wheels.iter().enumerate() {
+            let [x, y, z] = wheel.at;
+            // Forward is -y, left +x.
+            let (left, ahead) = (x - at[0], at[1] - y);
+            assert!((0.6..0.9).contains(&(left * if k % 2 == 0 { 1.0 } else { -1.0 })), "{k}: {left}");
+            assert!((0.7..1.8).contains(&(ahead * if k < 2 { 1.0 } else { -1.0 })), "{k}: {ahead}");
+            assert!(z.abs() < 0.03, "{k}: {z}");
+        }
+    }
+
+    /// A shift is in the sound for a moment, and braking moves the driver's head forward in the frame's seat words; a
+    /// placement leaves neither.
+    #[test]
+    fn a_shift_clicks_once_and_braking_moves_the_driver() {
+        let Some(spec) = checks_spec() else { return };
+        let height = rerbr_car_physics::build(&spec).expect("the Golf builds").origin_height_at_init();
+        let start = CarPose { position: [0.0, 0.0, height], orientation: [0.0, 0.0, 0.0, 1.0], velocity: [0.0; 3] };
+        let mut car = physical(&spec, start);
+        let mut world = WallPlane::new(None);
+        let dt = 1.0 / 720.0;
+        let click = |car: &Physical| car.state().driveline.shift;
+        let head = |car: &Physical| car.body().shake[2][1];
+        let mut rises = 0;
+        for k in 0..720 {
+            let was = click(&car);
+            // Up into first, NGP's flag for one step.
+            let flags = u32::from(k == 100);
+            car.step(dt, CarControl { flags, clutch: 1.0, ..CarControl::default() }, &mut world);
+            rises += u32::from(was == 0.0 && click(&car) > 0.0);
+        }
+        assert_eq!((car.car.drive().gear, rises, click(&car)), (1, 1, 0.0));
+        car.place_at(CarPose { velocity: [0.0, -20.0, 0.0], ..start }, 0.0, None);
+        assert_eq!((click(&car), head(&car)), (0.0, 0.0));
+        for _ in 0..720 {
+            car.step(dt, CarControl { brake: 1.0, clutch: 1.0, ..CarControl::default() }, &mut world);
+        }
+        assert!((-0.05..-0.002).contains(&head(&car)), "{}", head(&car));
+    }
+
+    /// The oil and the voltage are the car's own.
+    #[test]
+    fn the_gauges_read_the_oil_and_the_voltage() {
+        let Some(spec) = checks_spec() else { return };
+        let height = rerbr_car_physics::build(&spec).expect("the Golf builds").origin_height_at_init();
+        let start = CarPose { position: [0.0, 0.0, height], orientation: [0.0, 0.0, 0.0, 1.0], velocity: [0.0; 3] };
+        let mut car = physical(&spec, start);
+        for _ in 0..200 {
+            car.step(STEP, CarControl::default(), &mut WallPlane::new(None));
+        }
+        let state = car.state();
+        let oil = state.engine.oil.expect("our car has oil");
+        assert!(state.engine.runs && (80.0..100.0).contains(&celsius(oil.temperature)), "{oil:?}");
+        assert!((1.0..4.7).contains(&oil.pressure), "an idling engine's: {oil:?}");
+        assert_eq!(state.battery, 13.8);
+        car.starter = STARTER_HOLD;
+        assert_eq!(car.state().battery, 10.5, "the starter pulls it down");
+    }
+
+    /// A low rock in the left front's way at 60 km/h: it stands against the wheel (the body passes over it), and the arm it
+    /// bends is the level's: broken at Realistic, bent at Safe, whole at Off, on the same way.
+    #[test]
+    fn a_rock_bends_the_arm_of_the_wheel_that_meets_it_by_the_level() {
+        let Some(spec) = checks_spec() else { return };
+        let height = rerbr_car_physics::build(&spec).expect("the Golf builds").origin_height_at_init();
+        let start =
+            CarPose { position: [0.0, 0.0, height], orientation: [0.0, 0.0, 0.0, 1.0], velocity: [0.0, -16.7, 0.0] };
+        let run =
+            |level: u32| {
+                // The catalogue's tyre on its rim, as the game's cars have.
+                let tyres = catalogue::boxes(&catalogue::sized(&spec, 0, "tarmac", None).expect("a tyre"));
+                let options = rerbr_car_physics::BuildOptions { tyres, ..Default::default() };
+                let car = rerbr_car_physics::build_with(&spec, options).expect("the Golf builds");
+                let mut car = Physical::new(car, &spec, drive_line(), start);
+                let [x, y, _] = car.car.wheels()[0].pose.centre();
+                let rock: Vec<[f32; 3]> = (0..8)
+                    .map(|k| {
+                        let side = |bit: u32, low: f32, high: f32| if k >> bit & 1 == 0 { low } else { high };
+                        [side(0, x - 0.2, x + 0.2), side(1, y - 2.4, y - 2.0), side(2, -0.2, 0.18)]
+                    })
+                    .collect();
+                let rock = [rerbr_contacts::Placement {
+                    key: 0,
+                    vertices: &rock,
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                    position: [0.0; 3],
+                }];
+                let fixed = std::sync::Arc::new(rerbr_contacts::Scenery::of(rock));
+                car = car.with_contacts(StageObjects { fixed, ..StageObjects::default() }, None).with_damage(
+                    Damage::new(level, None, 1000.0, super::super::damage::Zones::Octants { centre: [0.0; 3] }),
+                );
+                for _ in 0..200 {
+                    car.step(1.0 / 720.0, CarControl::default(), &mut WallPlane::new(None));
+                }
+                car.damage().unwrap().effects().control_arm
+            };
+        let [off, safe, real] = [0, 1, 3].map(run);
+        assert_eq!(off, [0.0; 4]);
+        assert!(safe[0] > 0.05 && safe[0] < 0.5, "{safe:?}");
+        assert_eq!((real[0], real[1]), (1.0, 0.0), "{real:?}");
     }
 
     /// The wall's clamp on the physical car: queried at the whole car's centre of gravity, its spokes from the
     /// body origin, and its impulse applied at the sprung centre, so the whole centre's velocity into the wall
-    /// is taken out and no torque is added (the twin without the wall steps identically otherwise).
+    /// is taken out and no torque is added (the twin without the wall steps identically otherwise). On the checks' car: its
+    /// hubs stand off its centre of gravity, so its sprung and whole centres differ.
     #[test]
     fn the_wall_impulse_clamps_the_whole_centre_without_torque() {
-        let spec = golf();
+        let Some(spec) = checks_spec() else { return };
         let probe = rerbr_car_physics::build(&spec).expect("the Golf builds");
         let (whole, sprung) = (probe.body().cg, probe.collision_body().cg);
         assert!(

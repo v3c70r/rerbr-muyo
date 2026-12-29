@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use egui::Id;
 use rbr_sound::menu::MenuPlayer;
+use rbr_sound::Lever;
 
 use crate::car_browser;
 use crate::catalog::{self, car_label};
@@ -52,9 +53,14 @@ impl Section {
                 (Page::Replays, "Replays"),
                 (Page::Times, "Times"),
             ],
-            Section::Settings => {
-                &[(Page::Settings, "General"), (Page::Controls, "Controls"), (Page::Graphics, "Graphics & sound")]
-            }
+            Section::Settings => &[
+                (Page::Settings, "General"),
+                (Page::Controls, "Controls"),
+                (Page::Display, "Display"),
+                (Page::Graphics, "Graphics"),
+                (Page::Hud, "HUD"),
+                (Page::Sound, "Sound"),
+            ],
         }
     }
 
@@ -87,12 +93,34 @@ pub enum Page {
     /// Adding content: the recent downloads and Add (the Get more sites are modals on Cars, Stages and Co-drivers).
     Import,
     Controls,
-    /// The window, the camera, the HUD, the pace notes, the sound and the renderer's additions.
+    /// The driving window, the camera and the player's screens.
+    Display,
+    /// The renderer's additions, the render scale and the upscaled textures.
     Graphics,
+    /// The HUD's parts, its speed unit, the FPS counter and the pace notes on the screen.
+    Hud,
+    /// The volumes and how the car sounds.
+    Sound,
     /// The install folder, the physics, the telemetry and the advanced paths.
     Settings,
-    /// The first start's last step (`welcome`): what is still needed to drive; no sidebar, in no group.
+    /// The first start's step three (`welcome`): the published packs and gvrc.de's cars to pick from.
+    Pick,
+    /// The same choice for a player from before there were packs, once ([`Form::news_page`]).
+    News,
+    /// The first start's last step (`welcome`): what is still needed to drive.
     Welcome,
+}
+
+impl Page {
+    /// Whether it is one of the first start's steps, or like them: no sidebar, in no group.
+    pub fn first_start(self) -> bool {
+        self.picks() || self == Page::Welcome
+    }
+
+    /// Whether packs are picked on it, to download together.
+    pub fn picks(self) -> bool {
+        matches!(self, Page::Pick | Page::News)
+    }
 }
 
 impl Page {
@@ -154,7 +182,7 @@ pub trait Choice: Copy + PartialEq + 'static {
     fn label(self) -> &'static str;
     /// The settings word's value; `None` for anything else (unknown text keeps the default).
     fn parse(text: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|choice| choice.name() == text)
+        rbr_render::options::named(Self::ALL, Self::name, text)
     }
 }
 
@@ -204,8 +232,10 @@ pub enum Fix {
     Settings,
     /// The Settings page with NGP 7.4.778's download asked (`Form::ask_download_ngp`).
     DownloadNgp,
-    /// The Cars page with the Get more cars dialog open on gvrc.de's list.
-    DownloadCars,
+    /// Get more cars, over the Cars page.
+    GetCars,
+    /// Get more stages, over the Stages page.
+    GetStages,
 }
 
 impl Fix {
@@ -213,30 +243,32 @@ impl Fix {
         match self {
             Fix::Settings => "Open Settings",
             Fix::DownloadNgp => "Download NGP 7.4.778",
-            Fix::DownloadCars => "Download cars…",
+            Fix::GetCars => "Get cars…",
+            Fix::GetStages => "Get stages…",
         }
     }
 }
 
-/// What the launcher says without NGP's archive.
-pub const NO_NGP: &str = "NGP 7.4.778 is missing. Download it or select Experimental (Physical) in Settings.";
-/// Which NGP version to use and where it goes, under the Settings page's NGP row.
-pub const NGP_WHY: &str = "The NGP 7 model requires version 7.4.778. The download stays in ReRBR’s folder. \
-                           Experimental (Physical) runs without NGP.";
-/// What the launcher says without a car NGP drives.
-pub const NO_CARS: &str = "No cars yet. Download cars from gvrc.de's NGP car packs on Library > Cars, or \
-                          add a source with community cars (Sources in Settings > General).";
+/// What the launcher says without a car or a stage.
+pub const NO_CARS: &str = "No cars yet.";
+pub const NO_STAGES: &str = "No stages yet.";
 /// What the player sees when the viewer or `rbr-standalone` is missing; the paths go to the log
 /// ([`Form::log_missing_programs`]).
 const INCOMPLETE: &str = "ReRBR is incomplete: its driving window or physics program is missing. Reinstall ReRBR.";
 
 impl Form {
-    /// What the game lacks to drive: NGP's archive ([`NO_NGP`]), or a car NGP drives ([`NO_CARS`]).
-    pub fn no_ngp(&self) -> Option<String> {
-        if self.drive_physics() != crate::physics::PhysicsProfile::Physical && self.ngp_revision.is_none() {
-            return Some(NO_NGP.to_owned());
+    /// What there is not to drive with: a car, a stage, or NGP 7 for a session that asks for it (`--physics ngp`;
+    /// without NGP the saved choice falls back to our own physics, [`Form::drive_physics`]).
+    pub fn lacks(&self) -> Option<Issue> {
+        let ngp = self.drive_physics() == crate::physics::PhysicsProfile::Ngp;
+        if let Some(problem) = self.ngp_problem.as_ref().filter(|_| ngp) {
+            let fix = Some(if self.can_download_ngp() { Fix::DownloadNgp } else { Fix::Settings });
+            return Some(Issue { text: format!("NGP 7 can't drive. {problem}"), fix });
         }
-        self.catalog.cars.is_empty().then(|| NO_CARS.to_owned())
+        if self.catalog.cars.is_empty() {
+            return Some(Issue { text: NO_CARS.into(), fix: Some(Fix::GetCars) });
+        }
+        self.catalog.maps.is_empty().then(|| Issue { text: NO_STAGES.into(), fix: Some(Fix::GetStages) })
     }
 
     /// The viewer and `rbr-standalone`, when missing.
@@ -268,22 +300,13 @@ impl Form {
             })
     }
 
-    /// What the install lacks, on every page's status line: a missing program, NGP's archive or DLL (not for the
-    /// physical car, which drives without NGP), or a car to drive; with the fix when there is one.
+    /// What keeps every drive from starting, on every page's status area: a missing program, or what [`Form::lacks`];
+    /// with the fix when there is one.
     pub fn readiness(&self) -> Option<Issue> {
         if self.missing_programs().next().is_some() {
             return Some(Issue { text: INCOMPLETE.into(), fix: None });
         }
-        // NGP's archive or DLL missing: its download when the game folder takes one.
-        let fix = Some(if self.can_download_ngp() { Fix::DownloadNgp } else { Fix::Settings });
-        let ngp = self.drive_physics() != crate::physics::PhysicsProfile::Physical;
-        if ngp && self.ngp_revision.is_none() {
-            return Some(Issue { text: NO_NGP.into(), fix });
-        }
-        if let Some(text) = self.ngp_dll.problem(&self.data, &self.game_root()).filter(|_| ngp) {
-            return Some(Issue { text, fix });
-        }
-        self.catalog.cars.is_empty().then(|| Issue { text: NO_CARS.into(), fix: Some(Fix::DownloadCars) })
+        self.lacks()
     }
 
     /// The page a fresh start opens on: Settings while something is missing, else Drive.
@@ -320,16 +343,15 @@ impl Form {
                 self.page = Page::Settings;
                 self.ask_download_ngp();
             }
-            Fix::DownloadCars => {
-                self.open_get_more(GetMore::Cars);
-            }
+            Fix::GetCars => self.open_get_more(GetMore::Cars),
+            Fix::GetStages => self.open_get_more(GetMore::Stages),
         }
     }
 
-    /// A game with no cars to drive (just set up from the disc, say) opens the Cars page's gvrc.de list.
+    /// A game with no cars to drive (just set up from the disc, say) opens Get more cars.
     pub fn offer_cars(&mut self) {
-        if self.readiness().is_some_and(|issue| issue.fix == Some(Fix::DownloadCars)) {
-            self.apply(Fix::DownloadCars);
+        if self.readiness().is_some_and(|issue| issue.fix == Some(Fix::GetCars)) {
+            self.apply(Fix::GetCars);
         }
     }
 
@@ -341,18 +363,20 @@ impl Form {
         if !park && self.menu_sound.is_none() {
             return;
         }
-        let volume = self.volume;
+        let volume = self.sound.volumes[Lever::Overall];
         if let Some(player) = self.menu_player() {
             player.set_volume(volume);
             player.set_park(park);
         }
     }
 
-    /// The menus' sound, started on first use; `None` without an audio device or data.
+    /// The menus' sound, started on first use; `None` without an audio device.
     pub fn menu_player(&mut self) -> Option<&MenuPlayer> {
         self.menu_sound
             .get_or_insert_with(|| {
-                MenuPlayer::start(&self.data, self.volume).map_err(|e| eprintln!("launcher: no menu sound: {e}")).ok()
+                MenuPlayer::start(self.sound.volumes[Lever::Overall])
+                    .map_err(|e| eprintln!("launcher: no menu sound: {e}"))
+                    .ok()
             })
             .as_ref()
     }
@@ -360,12 +384,12 @@ impl Form {
     pub fn ui(&mut self, ctx: &egui::Context) {
         crate::theme::apply(ctx);
         self.poll();
-        let (bindings, ffb) = (self.bindings.clone(), self.ffb.clone());
+        self.ngp_problem = self.find_ngp_problem();
         let running = self.child.is_some();
         self.controls.poll(&mut self.bindings, running);
         // The first start with a gamepad and nothing bound to it: the Controls page is shown, once the game
         // is ready to drive (Settings says what it lacks first).
-        if !running && self.page != Page::Welcome && self.readiness().is_none() && self.controls.offer(&self.bindings) {
+        if !running && !self.page.first_start() && self.readiness().is_none() && self.controls.offer(&self.bindings) {
             self.page = Page::Controls;
         }
         // While the viewer runs the window wakes only for its exit (`POLL`): the car turntable stands still and the
@@ -377,22 +401,10 @@ impl Form {
             let live = self.page == Page::Controls && !running;
             ctx.request_repaint_after(if live { Duration::from_millis(30) } else { POLL });
         }
-        let old_selection = self.selection_key();
-        let old_setup = self.setup.choices.clone();
-        let old_ghost = self.ghost.clone();
-        let old_graphics = self.graphics_key();
-        let old_paths = self.ngp_physics.clone();
-        let old_telemetry = self.telemetry_udp.clone();
-        let old_head_gasket = (self.head_gasket, self.physics);
-        let old_car_picks = (self.gearboxes.clone(), self.skins.chosen.clone());
-        let old_recent = (self.recent_cars.clone(), self.recent_maps.clone(), self.favourite_maps.clone());
-        let old_codriver =
-            (self.codriver, self.codriver_voice.clone(), self.codriver_style.clone(), self.codriver_pack.clone());
-        let old_notes = self.notes_inputs();
-        let browsers_open = (self.stage_browser.open, self.car_browser.open, self.circuit_browser.open);
-        let old_circuit = (self.circuit.map, self.circuit.laps);
-        let readiness = self.readiness();
-        let nav = if self.page == Page::Welcome { None } else { self.nav_ui(ctx) };
+        let (old_notes, old_pack) = (self.notes_inputs(), self.codriver.pack.clone());
+        let old_ngp_physics = self.ngp_physics.clone();
+        let (readiness, page) = (self.readiness(), self.page);
+        let nav = if self.page.first_start() { None } else { self.nav_ui(ctx) };
         if let Some(page) = nav {
             if page == Page::Replays {
                 self.replays.refresh(&self.here());
@@ -402,7 +414,8 @@ impl Form {
         }
         // Over the page, on every page: the Add's progress and result.
         self.content_notice(ctx);
-        // The browsers are a page's body: leaving the page closes them.
+        // The browsers and the gamepad's page are a page's body: leaving the page closes them.
+        self.controls.gamepad.open &= self.page == Page::Controls;
         self.stage_browser.open &= self.shows(self.stage_browser.target);
         self.circuit_browser.open &= self.page == Page::Circuit;
         self.car_browser.open &= self.shows(self.car_browser.target);
@@ -412,9 +425,11 @@ impl Form {
                 .show(root, |ui| self.page_ui(ui))
         });
         self.get_more_modal(ctx);
+        self.pack_view_modal(ctx);
         self.dirt_modal(ctx);
         self.crash.ui(ctx);
-        crate::update::popup(ctx);
+        let idle = self.can_add_cars();
+        self.update.popup(ctx, idle);
         self.content_drop(ctx);
         // A dropdown's item picked with Enter or Space: egui closes dropdowns only on a mouse click. The focus goes
         // back to the dropdown (the last control focused outside one).
@@ -431,42 +446,22 @@ impl Form {
             Some(r) => _ = ctx.data_mut(|d| d.insert_temp(outside, r.id)),
             None => {}
         }
-        // A page changed what the status line shows: drawn again with it.
-        if self.readiness() != readiness {
+        // Another page, or one that changed what the status line shows: drawn again with it.
+        if self.page != page || self.readiness() != readiness {
             ctx.request_repaint();
         }
-        if old_codriver.3 != self.codriver_pack {
-            // Another voice pack: its voices, styles and range sets, with the choices aligned to what it
-            // offers (before the save below, so the aligned choices persist).
+        if old_pack != self.codriver.pack {
+            // Another voice pack: its voices, styles and range sets, with the choices aligned to what it offers.
             self.reselect_codriver();
             self.normalize_codriver();
         }
         // The notes summary is cached: mark it dirty and repaint, or a switch keeps the old text until the map
         // changes.
         self.invalidate_notes_cache(ctx, old_notes);
-        if (browsers_open.0 && !self.stage_browser.open)
-            || (browsers_open.1 && !self.car_browser.open)
-            || (browsers_open.2 && !self.circuit_browser.open)
-            || old_circuit != (self.circuit.map, self.circuit.laps)
-            || self.bindings != bindings
-            || self.ffb != ffb
-            || old_selection != self.selection_key()
-            || old_setup != self.setup.choices
-            || old_ghost != self.ghost
-            || old_paths != self.ngp_physics
-            || old_telemetry != self.telemetry_udp
-            || old_head_gasket != (self.head_gasket, self.physics)
-            || old_car_picks != (self.gearboxes.clone(), self.skins.chosen.clone())
-            || old_graphics != self.graphics_key()
-            || old_recent != (self.recent_cars.clone(), self.recent_maps.clone(), self.favourite_maps.clone())
-            || old_codriver
-                != (self.codriver, self.codriver_voice.clone(), self.codriver_style.clone(), self.codriver_pack.clone())
-        {
-            self.save();
-        }
-        if old_paths != self.ngp_physics {
+        if old_ngp_physics != self.ngp_physics {
             self.list_cars();
         }
+        self.save_changes(ctx);
     }
 
     /// Whether the page a browser of `target` belongs to is shown.
@@ -477,38 +472,6 @@ impl Form {
                 car_browser::Target::Championship => Page::Championship,
                 car_browser::Target::Circuit => Page::Circuit,
             }
-    }
-
-    /// The choices that make up the selection, whose change is saved.
-    fn selection_key(&self) -> impl PartialEq {
-        (
-            self.map,
-            self.car,
-            self.options,
-            self.weather_row.clone(),
-            self.wetness,
-            self.fog,
-            self.clouds,
-            self.precipitation,
-            self.wear,
-            self.tyre,
-        )
-    }
-
-    /// The graphics choices, whose change is saved.
-    fn graphics_key(&self) -> impl PartialEq {
-        (
-            self.graphics,
-            self.render_scale,
-            self.anti_aliasing,
-            self.upscale_textures,
-            self.present,
-            self.max_fps,
-            self.fullscreen,
-            self.hdr,
-            self.perf_log,
-            self.start_time,
-        )
     }
 
     /// The page shown in the central area; each draws its own header, footer and padding, the Settings group under the
@@ -526,14 +489,19 @@ impl Form {
             Page::Stages => self.stages_page(ui),
             Page::Codrivers => self.codrivers_page(ui),
             Page::Import => self.import_page(ui),
+            Page::Pick => self.pick_page(ui),
+            Page::News => self.news_page(ui),
             Page::Welcome => self.welcome_page(ui),
-            Page::Settings | Page::Controls | Page::Graphics => {
+            Page::Settings | Page::Controls | Page::Display | Page::Graphics | Page::Hud | Page::Sound => {
                 if let Some(page) = self.settings_header(ui) {
                     self.page = page;
                 }
                 match self.page {
                     Page::Controls => self.controls_page(ui),
+                    Page::Display => self.display_page(ui),
                     Page::Graphics => self.graphics_page(ui),
+                    Page::Hud => self.hud_page(ui),
+                    Page::Sound => self.sound_page(ui),
                     _ => self.settings_page(ui),
                 }
             }
@@ -591,10 +559,14 @@ impl Form {
         let index = self.setup_car.unwrap_or(self.car);
         self.select_setup_of(index);
         let car = self.catalog.cars.get(index).map_or_else(|| "no car".to_owned(), car_label);
-        let map = self.catalog.maps.get(self.map).map_or_else(|| "no stage".to_owned(), catalog::map_label);
+        let map = self.setup_map().map_or_else(|| "no stage".to_owned(), catalog::map_label);
         let subtitle = format!("{car} · {map}");
+        self.setup.test_blocker = self.test_drive_blocker();
         if self.setup.ui(ui, self.setup_from.name(), &subtitle) {
             self.page = self.setup_from;
+        }
+        if std::mem::take(&mut self.setup.test_clicked) {
+            self.test_drive();
         }
     }
 }
@@ -605,6 +577,7 @@ mod tests {
 
     use super::*;
     use crate::graphics_page::WetRoads;
+    use crate::physics::PhysicsProfile;
     use crate::settings::{load, Clouds, Fog, Rain, Settings};
     use crate::{Start, SETTINGS_FILE};
     use rbr_gameplay::race_options::{DamageLevel, Skill};
@@ -636,7 +609,9 @@ mod tests {
         assert_eq!(press(Page::Cars, Key::PageUp, ctrl), Some(Page::Times));
         assert_eq!(press(Page::Setup, Key::Tab, ctrl), None);
         assert_eq!(press(Page::Import, Key::Num2, ctrl), Some(Page::Stages));
-        assert_eq!(press(Page::Graphics, Key::Tab, ctrl), Some(Page::Settings));
+        assert_eq!(press(Page::Display, Key::Tab, ctrl), Some(Page::Graphics));
+        assert_eq!(press(Page::Graphics, Key::Tab, ctrl), Some(Page::Hud));
+        assert_eq!(press(Page::Sound, Key::Tab, ctrl), Some(Page::Settings));
         assert_eq!(press(Page::Drive, Key::Num3, Modifiers::NONE), None);
         assert_eq!(press(Page::Drive, Key::Tab, Modifiers::NONE), None);
     }
@@ -683,7 +658,7 @@ mod tests {
         round_trips(crate::physics::PhysicsProfile::Ngp);
     }
 
-    /// The first start opens on Settings while NGP, a car or a program is missing, with the fix for it, and on Drive
+    /// The first start opens on Settings while a car, a stage or a program is missing, with the fix for it, and on Drive
     /// once everything is there (`RBR_DATA`, `RBR_PATCH`, `RBR_NGP_PHYSICS`: the test archive drives retail slots).
     #[test]
     fn the_first_start_opens_on_what_needs_attention() {
@@ -712,20 +687,23 @@ mod tests {
         let retail = format!("{data}/Root/physics.rbz");
         let page = |form: &Form| (form.first_page(), form.readiness().map(|i| (i.text, i.fix)));
         assert_eq!(page(&form(&ngp, true)), (Page::Drive, None));
-        let no_ngp = (Page::Settings, Some((NO_NGP.to_owned(), Some(Fix::Settings))));
-        assert_eq!(page(&form(&retail, true)), no_ngp);
-        // The physical car drives without NGP: no NGP issue (its cars are the pack and spec cars).
-        let mut physical = form(&retail, true);
-        physical.physics = crate::physics::PhysicsProfile::Physical;
-        assert_ne!(physical.no_ngp().as_deref(), Some(NO_NGP));
-        assert!(physical.readiness().is_none_or(|i| i.text != NO_NGP), "{:?}", physical.readiness().map(|i| i.text));
+        // Without NGP our own physics drive, and nothing is missing; the saved choice stays for when NGP is there. A
+        // session that asks for NGP is told.
+        let mut without = form(&retail, true);
+        assert_eq!((without.physics, without.drive_physics()), (PhysicsProfile::Ngp, PhysicsProfile::Physical));
+        assert_eq!(page(&without), (Page::Drive, None));
+        without.session_physics = Some(PhysicsProfile::Ngp);
+        assert_eq!(without.readiness().unwrap().text, "NGP 7 can't drive. Not installed.");
         assert_eq!(page(&form(&ngp, false)), (Page::Settings, Some((INCOMPLETE.to_owned(), None))));
         let mut no_cars = form(&ngp, true);
         no_cars.catalog.cars.clear();
-        assert_eq!(page(&no_cars), (Page::Settings, Some((NO_CARS.to_owned(), Some(Fix::DownloadCars)))));
+        assert_eq!(page(&no_cars), (Page::Settings, Some((NO_CARS.to_owned(), Some(Fix::GetCars)))));
         no_cars.page = Page::Drive;
         no_cars.offer_cars();
         assert_eq!((no_cars.page, no_cars.get_more), (Page::Cars, Some(GetMore::Cars)));
+        let mut no_stages = form(&ngp, true);
+        no_stages.catalog.maps.clear();
+        assert_eq!(page(&no_stages), (Page::Settings, Some((NO_STAGES.to_owned(), Some(Fix::GetStages)))));
         std::fs::remove_dir_all(&here).unwrap();
     }
 }

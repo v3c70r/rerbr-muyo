@@ -50,7 +50,7 @@ pub struct Rec {
 
 impl Rec {
     fn u32(&self, at: usize) -> u32 {
-        self.body.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+        rbr_formats::le::u32_at(&self.body, at).unwrap_or(0)
     }
 
     fn blob(&self, at: usize) -> &[u8] {
@@ -256,7 +256,7 @@ pub fn replay(recs: &[Rec], process: &mut Option<Process>) -> Result<Report, Str
         if n == last {
             // NGP's emit (`0x100ed540`): with the automatic gearbox off, the direct gear actions' selection.
             let raw = poll.tic();
-            let (flags, gear) = ngp_direct_gears(raw.flags, raw.gear, poll.gear_actions(), 0);
+            let (flags, gear) = ngp_direct_gears(raw.flags, raw.gear, &poll.gear_actions(), 0);
             emitted.push(Emitted { qpc: r.qpc, raw: Raw { flags, gear, ..raw } });
         }
     }

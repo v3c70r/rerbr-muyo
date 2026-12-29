@@ -1,6 +1,7 @@
-//! The car model writer the converters of other games' cars share (`rbr-dirt-rally`, `rbr-ac-cars`): pieces of a
-//! mesh with their materials, written over a template car's model and ini (`Cars/<name>/<name>.sgc`, `.ini`,
+//! The car model writer our cars' models are made with (in rerbr-cars, `notes/car-model.md`): pieces
+//! of a mesh with their materials, written over a template car's model and ini (`Cars/<name>/<name>.sgc`, `.ini`,
 //! `_shaders.ini`). The template keeps its collision hulls, helper nodes, points, cameras and shader settings.
+use rbr_formats::le::{cstr_at, f32_at};
 use rbr_formats::sgc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -136,11 +137,6 @@ pub enum Source {
 }
 
 impl Source {
-    /// Whether a livery's file holds it (a skin's texture).
-    pub fn of_livery(&self) -> bool {
-        matches!(self, Source::Livery(_) | Source::LiveryClass(..))
-    }
-
     /// The file a map is written as, once whatever reads it: `dr_<name>.dds`, with the file's class where the name is a
     /// class file's (`dr_cme_wheel_nm_tm.dds`, `dr_tread_nm_gr.dds`).
     pub fn file(&self) -> String {
@@ -326,12 +322,12 @@ const CREW: [&str; 6] = [
 
 /// A helper node's `body` with its place mirrored across the car's middle: the translation's x and the world matrix's.
 fn mirrored(body: &[u8]) -> Option<Vec<u8>> {
-    let name = body.iter().position(|&b| b == 0)?;
+    let name = cstr_at(body, 0)?.len();
     // The name, the id and the parent, then 14 words of transform and the 3x4 world matrix, row by row.
     let transform = name + 1 + 8;
     let mut out = body.to_vec();
     for at in [transform, transform + 14 * 4 + 3 * 4] {
-        let x = f32::from_le_bytes(out.get(at..at + 4)?.try_into().ok()?);
+        let x = f32_at(&out, at)?;
         out[at..at + 4].copy_from_slice(&(-x).to_le_bytes());
     }
     Some(out)
@@ -438,13 +434,9 @@ pub fn ini_file(template: &str, pieces: &[Piece], eyes: &BTreeMap<&str, [f32; 3]
     out
 }
 
-/// The body's mud mask, on the body atlas's UVs (`car_dirt`).
-pub const DIRT_FILE: &str = "dr_dirt.dds";
-
 /// `<name>_shaders.ini`: every material by its key with its texture, and its normal map as the
 /// `[<material>_bump_bitmap]` section the renderer's cars read (`rbr_formats::car_parts::bump_path`).
-/// With `dirt`, the body's mud mask ([`DIRT_FILE`]) is the texture the renderer's `Dirt` friendly name finds.
-pub fn shaders_file(name: &str, styles: &BTreeMap<String, &Style>, dirt: bool) -> String {
+pub fn shaders_file(name: &str, styles: &BTreeMap<String, &Style>) -> String {
     let mut out = String::from(
         "[Default Material]\nAmbient=0.500000 0.500000 0.500000\nDiffuse=0.500000 0.500000 0.500000\n\
          Specular=0.500000 0.500000 0.500000\nShininess=0.000000\nShineStrenth=0.000000\nTransparency=0.000000\n\
@@ -452,22 +444,14 @@ pub fn shaders_file(name: &str, styles: &BTreeMap<String, &Style>, dirt: bool) -
          BumpChannel=false\nSelfIllumunationChannel=false\nSpecularColorChannel=false\n\n[TSDefault]\n",
     );
     let normal = |style: &Style| style.maps.normal.as_ref().map(Source::file);
-    let files: BTreeSet<String> = styles
-        .values()
-        .flat_map(|style| [Some(file(&style.key)), normal(style)])
-        .chain([dirt.then(|| DIRT_FILE.to_owned())])
-        .flatten()
-        .collect();
+    let files: BTreeSet<String> =
+        styles.values().flat_map(|style| [Some(file(&style.key)), normal(style)]).flatten().collect();
     for f in &files {
         out += &format!("{f} = cars\\{name}\\textures\\{f}\n");
     }
     out += "\n[TextureSets]\nTextureSet0 = TSDefault\n\n[Textures]\n";
     for (i, f) in files.iter().enumerate() {
         out += &format!("Texture{i} = {f}\n");
-    }
-    if dirt {
-        out +=
-            &format!("\n[{DIRT_FILE}]\nCreateCopy = false\nFriendlyName = Dirt\nGlossMap = false\nNoMipMaps = false\n");
     }
     for (material, style) in styles {
         let m = material_name(material);

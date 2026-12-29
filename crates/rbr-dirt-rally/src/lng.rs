@@ -4,6 +4,7 @@
 //! in `LNGB`; `SIDA`'s size leaves out the count), `SIDB` (NUL terminated key names), `LNGB` (NUL terminated UTF-8
 //! texts). Checked on `language_eng.lng`: 12597 keys, every offset a string.
 
+use rbr_formats::le::cstr_at;
 use std::collections::HashMap;
 
 /// A language file's texts by key.
@@ -15,9 +16,7 @@ fn u32_at(b: &[u8], at: usize) -> Option<usize> {
 }
 
 fn string(blob: &[u8], at: usize) -> Option<String> {
-    let rest = blob.get(at..)?;
-    let end = rest.iter().position(|&c| c == 0)?;
-    Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+    Some(String::from_utf8_lossy(cstr_at(blob, at)?).into_owned())
 }
 
 impl Lng {
@@ -92,6 +91,7 @@ mod tests {
         let lng = Lng::parse(&file).unwrap();
         assert_eq!((lng.get("lng_a"), lng.get("lng_b"), lng.get("lng_c")), (Some("Alpha"), Some("Beta"), None));
         assert!(Lng::parse(b"nope").is_err());
+        rbr_formats::damage::never_panics(&file, &[0, 0x7f, 0xff], |b| drop(Lng::parse(b)));
     }
 
     /// Over the DiRT Rally 2.0 install (`RBR_DIRT_RALLY_2`; skipped when unset): the English table's stage names.

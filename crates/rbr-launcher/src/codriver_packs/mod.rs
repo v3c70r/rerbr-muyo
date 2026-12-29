@@ -15,26 +15,19 @@
 //! - `notes/<pack>/`: stage-note INI files (the plugin's BTB/MyPacenotes format, `rbr_formats::pacenote::notes`),
 //!   relative paths preserved; looked up recursively, so stage folders may nest.
 //!
-//! Sources: an extracted folder (a Pacenote plugin folder, a MyPacenotes folder, a folder with both, or a whole
-//! existing install to COPY from — never modified), or a downloaded ZIP/7z archive of the same. The plugin is
-//! found at the top, in a direct `Pacenote` (or `Plugins/Pacenote`) folder beside the notes, or under a single
-//! wrapper directory (including `wrapper/Pacenote` and `wrapper/Plugins/Pacenote`); note paths are always kept
-//! whole, so stage folders keep their names. A source holding several installs (up to 4 folders deep, never inside
-//! a plugin) imports each as its own pack `<source> - <install folder>`, so call styles never collide. Only relevant files are copied: `PaceNote.ini`,
-//! `config/**/*.ini`, voice audio (`sounds/`, `.ogg`/`.wav`/`.mp3`/`.flac`/`.oga`) and parseable note INIs. No
-//! DLLs, executables or anything else. A failed import leaves no active partial pack: everything stages in a temp
-//! folder beside the destination and is renamed only when validated. Existing packs are never overwritten: a taken
-//! name gets a `-2`, `-3` suffix. An audio-only download without the style/range definitions it needs fails with an
-//! actionable error (or a pack listed with its missing dependency), and never appears ready.
+//! Sources: what the Add opens (`content::source`: a folder, or an archive of one) with a Pacenote plugin's folder, a
+//! MyPacenotes folder, both, or a whole existing install to COPY from — never modified. A plugin is found up to 4
+//! folders deep; note paths are always kept whole, so stage folders keep their names. A source holding several
+//! installs (never inside a plugin) imports each as its own pack `<source> - <install folder>`, so call styles never
+//! collide. Only relevant files are copied: `PaceNote.ini`, `config/**/*.ini`, voice audio (`sounds/`,
+//! `.ogg`/`.wav`/`.mp3`/`.flac`/`.oga`) and parseable note INIs. No DLLs, executables or anything else. A failed import
+//! leaves no active partial pack: everything is extracted to a temp folder beside the packs and renamed only when
+//! validated. Existing packs are never overwritten: a taken name gets a `-2`, `-3` suffix. An audio-only download
+//! without the style/range definitions it needs fails with an actionable error (or a pack listed with its missing
+//! dependency), and never appears ready.
 
-#[cfg(test)]
-use std::fs;
 use std::path::Path;
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(test)]
-use rbr_formats::pacenote::codriver;
 use rbr_formats::pacenote::notes;
 
 use crate::command::CodriverMods;
@@ -46,9 +39,6 @@ pub const NOTES_DIR: &str = "notes";
 /// The built-in co-driver pack's reserved name in `codriver_pack` and the pack lists: Kokoro's bm_daniel voice,
 /// installed like a downloaded pack on first run ([`builtin`]).
 pub const BUILTIN_PACK: &str = rbr_sound::custom_codriver::BUILTIN_PACK;
-/// The archive suffixes taken as downloads.
-pub(crate) const ZIP: &str = ".zip";
-pub(crate) const SEVEN_Z: &str = ".7z";
 
 type Fail = String;
 
@@ -67,18 +57,12 @@ mod import;
 mod scan;
 
 pub use choices::{choices, Choice, Source};
-pub use import::{cli, import, remove_notes, remove_voice};
-#[cfg(test)]
-use import::{import_both, import_voice_from, publish, publish_pair, stage};
-#[cfg(test)]
-use scan::copy_voice;
-#[cfg(test)]
-use scan::set_label;
+pub use import::{cli, import, import_path, remove_notes, remove_voice};
+use scan::check_voice;
 pub(crate) use scan::walk;
 pub use scan::{
     call_sets_differ, note_packs, pick_notes, voice_packs, NotePack, NoteSource, NotesPick, NotesSummary, VoicePack,
 };
-use scan::{check_voice, is_plugin_dir};
 
 /// A voice source's name: an owned pack's, or the RallySimFans install.
 pub fn source_name(pack: Option<&str>) -> &str {
@@ -108,7 +92,7 @@ impl Form {
                 dir: &m.dir,
                 voices: &m.voices,
                 styles: &m.styles,
-                current: &self.codriver_style,
+                current: &self.codriver.style,
                 ranges,
             })
             .collect();
@@ -142,16 +126,16 @@ impl Form {
         let found = self.catalog.map(map);
         let names = found.and_then(|m| m.stages.first()).map(|stage| self.stage_note_names(stage));
         let stage = found.map(|m| m.name()).unwrap_or_default();
-        let voice = self.codriver_mods.as_ref().and_then(|m| m.voice(self.codriver_voice.as_deref()));
-        let few = voice.as_deref().filter(|_| self.codriver).and_then(|v| self.few_calls(v));
+        let voice = self.codriver_mods.as_ref().and_then(|m| m.voice(self.codriver.voice.as_deref()));
+        let few = voice.as_deref().filter(|_| self.codriver.on).and_then(|v| self.few_calls(v));
         let mut summary = NotesSummary { stage, ..NotesSummary::default() };
-        summary.text = match (self.codriver, voice) {
+        summary.text = match (self.codriver.on, voice) {
             (false, _) => "no co-driver, no notes are called".into(),
             (true, None) => "the built-in co-driver calls the stage's own notes".into(),
             (true, Some(voice)) => {
                 // The built-in voice and a catalogued one by their names, others by their folder.
                 let voice = match catalog::find(&voice) {
-                    _ if self.codriver_pack.as_deref() == Some(BUILTIN_PACK) => builtin::NAME.to_owned(),
+                    _ if self.codriver.pack.as_deref() == Some(BUILTIN_PACK) => builtin::NAME.to_owned(),
                     Some((_, v)) => v.person.to_owned(),
                     None => voice,
                 };
@@ -179,13 +163,13 @@ impl Form {
     /// Why the chosen voice cannot speak the notes: its pack or folder is gone, or it has a take for under
     /// [`FEW_CALLS`] of every style's calls. `None` with the co-driver off or the built-in pack chosen.
     fn voice_lacks(&self) -> Option<String> {
-        if !self.codriver || self.codriver_pack.as_deref() == Some(BUILTIN_PACK) {
+        if !self.codriver.on || self.codriver.pack.as_deref() == Some(BUILTIN_PACK) {
             return None;
         }
         let Some(mods) = &self.codriver_mods else {
-            return self.codriver_pack.as_ref().map(|pack| format!("{pack} is not installed"));
+            return self.codriver.pack.as_ref().map(|pack| format!("{pack} is not installed"));
         };
-        let voice = mods.voice(self.codriver_voice.as_deref())?;
+        let voice = mods.voice(self.codriver.voice.as_deref())?;
         match self.current_choice() {
             None if mods.voices.contains(&voice) => Some(format!("{voice} has no take for any call")),
             None => Some(format!("{voice} is not installed")),
@@ -200,11 +184,11 @@ impl Form {
     /// Plays a style the chosen voice speaks: a saved one it does not (see [`Choice::repair`]) becomes its best,
     /// with a log line.
     pub fn repair_codriver_style(&mut self) {
-        let Some(best) = self.current_choice().and_then(|c| c.repair(&self.codriver_style)).map(str::to_owned) else {
+        let Some(best) = self.current_choice().and_then(|c| c.repair(&self.codriver.style)).map(str::to_owned) else {
             return;
         };
-        eprintln!("launcher: co-driver style {} does not fit the voice, playing {best}", self.codriver_style);
-        self.codriver_style = best;
+        eprintln!("launcher: co-driver style {} does not fit the voice, playing {best}", self.codriver.style);
+        self.codriver.style = best;
     }
 
     /// Chooses the built-in pack's voice, installing the pack first when it is gone.
@@ -213,7 +197,7 @@ impl Form {
             self.codriver_status = builtin::install(&self.here()).err().map(Err);
             self.rescan_codrivers();
         }
-        (self.codriver, self.codriver_pack, self.codriver_voice) = (true, Some(BUILTIN_PACK.to_owned()), None);
+        (self.codriver.on, self.codriver.pack, self.codriver.voice) = (true, Some(BUILTIN_PACK.to_owned()), None);
     }
 
     /// Marks the summary dirty when the co-driver switch or the voice changed since `before`: it refreshes on the
@@ -227,7 +211,7 @@ impl Form {
 
     /// What the notes summary depends on besides the map and the scanned packs.
     pub fn notes_inputs(&self) -> NotesInputs {
-        (self.codriver, self.codriver_voice.clone(), self.codriver_style.clone())
+        (self.codriver.on, self.codriver.voice.clone(), self.codriver.style.clone())
     }
 
     /// `only 138 of 912 calls have a take: this style is made for another voice` when the voice has files for under
@@ -235,7 +219,7 @@ impl Form {
     fn few_calls(&self, voice: &str) -> Option<String> {
         let mods = self.codriver_mods.as_ref()?;
         let calls =
-            rbr_formats::pacenote::codriver::load(&mods.dir, &self.codriver_style, &mods.default_ranges()).ok()?;
+            rbr_formats::pacenote::codriver::load(&mods.dir, &self.codriver.style, &mods.default_ranges()).ok()?;
         let (have, total) = rbr_formats::pacenote::codriver::coverage(&mods.dir, voice, &calls)?;
         let few = (have as f32) < FEW_CALLS * total as f32;
         few.then(|| format!("only {have} of {total} calls have a take: this style is made for another voice"))
@@ -246,10 +230,10 @@ impl Form {
     /// listed as not ready, or failing validation, is refused: the viewer never gets a pack that cannot
     /// speak.
     pub fn active_mods(&self) -> Option<crate::command::CodriverMods> {
-        if let Some(pack) = self.codriver_pack.as_deref() {
+        if let Some(pack) = self.codriver.pack.as_deref() {
             let listed = self.owned_voices.iter().find(|p| p.name == pack).is_some_and(|p| p.problem.is_none());
             let dir = self.here().join(VOICES_DIR).join(pack);
-            if listed && is_plugin_dir(&dir) && check_voice(&dir).is_ok() {
+            if listed && check_voice(&dir).is_ok() {
                 return crate::command::CodriverMods::from_dir(dir);
             }
             return None;
@@ -268,12 +252,12 @@ impl Form {
     /// style the voice does not speak its best.
     pub fn normalize_codriver(&mut self) {
         let Some(mods) = self.codriver_mods.clone() else { return };
-        if self.codriver_voice.as_deref().is_some_and(|v| !mods.voices.iter().any(|o| o == v)) {
-            self.codriver_voice = None;
+        if self.codriver.voice.as_deref().is_some_and(|v| !mods.voices.iter().any(|o| o == v)) {
+            self.codriver.voice = None;
         }
-        if !mods.styles.contains(&self.codriver_style) {
-            self.codriver_style = mods
-                .style_for(&self.codriver_style)
+        if !mods.styles.contains(&self.codriver.style) {
+            self.codriver.style = mods
+                .style_for(&self.codriver.style)
                 .unwrap_or_else(|| rbr_sound::custom_codriver::DEFAULT_STYLE.into());
         }
         self.repair_codriver_style();
@@ -282,9 +266,14 @@ impl Form {
 
 #[cfg(test)]
 mod tests {
+    use super::import::publish;
+    use super::scan::set_label;
     use super::*;
-    use std::fs::File;
+    use crate::content::source;
+    use rbr_formats::pacenote::codriver;
+    use std::fs::{self, File};
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
 
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -292,7 +281,7 @@ mod tests {
     }
 
     fn imported(home: &Path, src: &Path) -> Result<Vec<String>, String> {
-        import(home, src, &AtomicBool::new(false))
+        import_path(home, src)
     }
 
     /// A minimal plugin source: one style, one range set, one voice take.
@@ -323,7 +312,7 @@ mod tests {
         let home = dir.join("home");
         let lines = imported(&home, &src).unwrap();
         assert_eq!(lines.len(), 1, "{lines:?}");
-        let pack = home.join(VOICES_DIR).join(scan::pack_name(&src));
+        let pack = home.join(VOICES_DIR).join("download");
         assert!(pack.join("PaceNote.ini").is_file());
         assert!(pack.join("config/pacenotes/calls.ini").is_file());
         assert!(pack.join("sounds/english/steve/one_left.ogg").is_file());
@@ -357,15 +346,27 @@ mod tests {
         let install = dir.join("rsf");
         plugin_source(&install.join("Plugins/Pacenote"));
         notes_source(&install.join("Plugins/NGPCarMenu/MyPacenotes"), "Tanner");
+        // A game's folder: its stages' own notes and another plugin in it are not the player's.
+        write(&install.join("Cars/Cars.ini"), "");
+        notes_source(&install.join("Maps"), "Kormoran");
+        plugin_source(&install.join("Extras/Pacenote"));
         let home = dir.join("home");
         let lines = imported(&home, &install).unwrap();
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines, ["Co-driver rsf: 2 call styles, 1 range sets.", "Stage notes rsf: 1 files."]);
         // The source is only read.
         assert!(install.join("Plugins/Pacenote/PaceNote.ini").is_file());
         let voice = home.join(VOICES_DIR).join("rsf");
         let notes = home.join(NOTES_DIR).join("rsf");
         assert!(voice.join("PaceNote.ini").is_file());
         assert!(tanner(&notes).is_some());
+        // Its settings may put the notes outside the install.
+        let elsewhere = dir.join("elsewhere");
+        notes_source(&elsewhere, "Tanner");
+        let settings = format!("[Default]\nMyPacenotesPath={}\n", elsewhere.display());
+        write(&install.join("Plugins/NGPCarMenu.ini"), &settings);
+        fs::remove_dir_all(install.join("Plugins/NGPCarMenu")).unwrap();
+        imported(&home, &install).unwrap();
+        assert!(tanner(&home.join(NOTES_DIR).join("rsf-2")).is_some());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -478,20 +479,9 @@ mod tests {
     fn seven_z_and_notes_only_archives() {
         let dir = crate::test_dir("codriver-seven");
         let src = dir.join("notes-src");
-        notes_source(&src, "Tanner");
+        notes_source(&src.join("top"), "Tanner");
         let archive = dir.join("tanner-notes.7z");
-        {
-            let mut out = sevenz_rust2::ArchiveWriter::create(&archive).unwrap();
-            for (rel, path) in walk(&src) {
-                if path.is_dir() {
-                    continue;
-                }
-                let name = format!("top/{rel}");
-                let bytes = fs::read(&path).unwrap();
-                out.push_archive_entry(sevenz_rust2::ArchiveEntry::new_file(&name), Some(bytes.as_slice())).unwrap();
-            }
-            out.finish().unwrap();
-        }
+        make_seven(&archive, &src);
         let home = dir.join("home");
         let lines = imported(&home, &archive).unwrap();
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -703,20 +693,20 @@ mod tests {
     fn a_failed_combined_import_publishes_nothing() {
         let dir = crate::test_dir("codriver-atomic");
         let home = dir.join("home");
-        let voice = dir.join("voice");
-        plugin_source(&voice);
-        // Notes that read as a folder but validate as nothing: the voice must not publish alone.
-        let notes = dir.join("notes");
-        write(&notes.join("Tanner/broken.ini"), "[SETTINGS]\nfoo = bar\n");
-        let err = import_both(&home, "combo", &AtomicBool::new(false), &voice, &notes).unwrap_err();
-        assert!(err.contains("no stage notes"), "{err}");
-        assert!(!home.join(VOICES_DIR).join("combo").exists());
-        assert!(!home.join(NOTES_DIR).join("combo").exists());
+        // Audio alone is no voice pack: the notes beside it must not publish alone.
+        let combo = dir.join("combo");
+        write(&combo.join("sounds/english/steve/one_left.ogg"), "OggS fake");
+        notes_source(&combo, "Tanner");
+        let err = imported(&home, &combo).unwrap_err();
+        assert!(err.contains("no call styles"), "{err}");
+        // No pack, and nothing left of what was extracted.
+        let left = || fs::read_dir(home.join(VOICES_DIR)).unwrap().count() + note_packs(&home).len();
+        assert_eq!(left(), 0);
         // A cancelled import publishes nothing either.
-        let cancelled = AtomicBool::new(true);
-        let err = import(&home, &voice, &cancelled).unwrap_err();
-        assert!(err.ends_with("cancelled"), "{err}");
-        assert!(!home.join(VOICES_DIR).join("voice").exists());
+        plugin_source(&combo);
+        let src = source::open(&combo).unwrap();
+        assert_eq!(import(&home, src.as_ref(), &AtomicBool::new(true)), Err("cancelled".into()));
+        assert_eq!(left(), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -726,14 +716,59 @@ mod tests {
         let mut zip = zip::ZipWriter::new(file);
         let options = zip::write::SimpleFileOptions::default();
         for (rel, path) in walk(base) {
-            if path.is_dir() {
-                continue;
-            }
             zip.start_file(rel, options).unwrap();
             let bytes = fs::read(&path).unwrap();
             std::io::Write::write_all(&mut zip, &bytes).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    /// A 7z archive of the folder `base`.
+    fn make_seven(archive: &Path, base: &Path) {
+        let mut out = sevenz_rust2::ArchiveWriter::create(archive).unwrap();
+        for (rel, path) in walk(base) {
+            let bytes = fs::read(&path).unwrap();
+            out.push_archive_entry(sevenz_rust2::ArchiveEntry::new_file(&rel), Some(bytes.as_slice())).unwrap();
+        }
+        out.finish().unwrap();
+    }
+
+    /// A RAR archive of the folder `base`.
+    fn make_rar(archive: &Path, base: &Path) {
+        let mut out = rars::Builder::new(rars::ArchiveVersion::Rar50).solid(true);
+        for (rel, path) in walk(base) {
+            out.add_bytes(rel.into_bytes(), fs::read(&path).unwrap(), None, None).unwrap();
+        }
+        fs::write(archive, out.to_bytes().unwrap()).unwrap();
+    }
+
+    /// A download gives the same packs as a folder, a ZIP, a 7z and a RAR: one install with stage notes, and several.
+    #[test]
+    fn every_container_imports_the_same_packs() {
+        let dir = crate::test_dir("codriver-containers");
+        let one = dir.join("one/Voice");
+        plugin_source(&one.join("Plugins/Pacenote"));
+        notes_source(&one.join("MyPacenotes"), "Tanner");
+        write(&one.join("Readme.ini"), "[ABOUT]\ntext = hello\n");
+        let several = dir.join("several/Voice");
+        two_installs(&several);
+        notes_source(&several.join("MyPacenotes"), "Tanner");
+        for (src, packs) in [(one, 2), (several, 3)] {
+            let imports = |src: &Path| {
+                let home = crate::test_dir("codriver-containers-home");
+                let lines = imported(&home, src).unwrap();
+                let files: Vec<String> = walk(&home).into_iter().map(|(rel, _)| rel).collect();
+                (lines, files)
+            };
+            let folder = imports(&src);
+            assert_eq!(folder.0.len(), packs, "{:?}", folder.0);
+            for (ending, make) in [("zip", make_zip as fn(&Path, &Path)), ("7z", make_seven), ("rar", make_rar)] {
+                let archive = src.with_extension(ending);
+                make(&archive, &src);
+                assert_eq!(imports(&archive), folder, "{ending}");
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -760,17 +795,7 @@ mod tests {
         let install = dir.join("zipped-install");
         plugin_source(&install.join("wrapper/Plugins/Pacenote"));
         let archive = dir.join("zipped-install.7z");
-        {
-            let mut out = sevenz_rust2::ArchiveWriter::create(&archive).unwrap();
-            for (rel, path) in walk(&install) {
-                if path.is_dir() {
-                    continue;
-                }
-                let bytes = fs::read(&path).unwrap();
-                out.push_archive_entry(sevenz_rust2::ArchiveEntry::new_file(&rel), Some(bytes.as_slice())).unwrap();
-            }
-            out.finish().unwrap();
-        }
+        make_seven(&archive, &install);
         let lines = imported(&home, &archive).unwrap();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(home.join(VOICES_DIR).join("zipped-install").join("PaceNote.ini").is_file());
@@ -855,8 +880,8 @@ mod tests {
         assert!(has_call(&home, "English - Numeric A", 0) && has_call(&home, "English - Hybrid B", 7));
         assert!(!home.join(VOICES_DIR).join("English - Broken").exists());
         // Cancelled: nothing is reported as a partial failure.
-        let cancel = AtomicBool::new(true);
-        assert!(import(&dir.join("home2"), &src, &cancel).is_err());
+        let src = source::open(&src).unwrap();
+        assert_eq!(import(&home, src.as_ref(), &AtomicBool::new(true)), Err("cancelled".into()));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -880,7 +905,7 @@ mod tests {
         // A valid voice with an unrelated INI next to it: the voice imports alone, nothing pruned loudly.
         let src = dir.join("download");
         plugin_source(&src);
-        write(&src.join("Readme.ini"), "[ABOUT]\ntext = hello\n");
+        write(&src.join("Extras/Readme.ini"), "[ABOUT]\ntext = hello\n");
         let archive = dir.join("voice.zip");
         make_zip(&archive, &src);
         let lines = imported(&home, &archive).unwrap();
@@ -894,6 +919,7 @@ mod tests {
         let lines = imported(&home, &archive).unwrap();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(tanner(&home.join(NOTES_DIR).join("both")).is_some());
+        assert_eq!(fs::read_dir(home.join(NOTES_DIR).join("both")).unwrap().count(), 1);
         // A notes-only archive with no parseable notes still fails loudly and publishes nothing.
         let junk = dir.join("junk");
         write(&junk.join("Readme.ini"), "[ABOUT]\ntext = hello\n");
@@ -907,45 +933,21 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_after_staging_publishes_nothing() {
-        let dir = crate::test_dir("codriver-late-cancel");
-        let home = dir.join("home");
-        let src = dir.join("voice");
-        plugin_source(&src);
-        let cancel = AtomicBool::new(false);
-        // The copy flips the flag after staging, as a Cancel pressed during validation would: the commit,
-        // checked immediately before renaming, refuses.
-        let err = import_voice_from(&home, "late", &cancel, |d, c| {
-            let n = copy_voice(&src, d, c)?;
-            c.store(true, Ordering::Relaxed);
-            Ok(n)
-        })
-        .unwrap_err();
-        assert!(err.ends_with("cancelled"), "{err}");
-        assert!(!home.join(VOICES_DIR).join("late").exists());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_second_publish_failure_rolls_the_voice_back() {
+    fn a_failed_or_cancelled_publish_leaves_no_pack() {
         let dir = crate::test_dir("codriver-rollback");
         let home = dir.join("home");
-        let no_cancel = AtomicBool::new(false);
-        // A notes publish that cannot rename (its staging is gone): the just-published voice is removed again,
-        // so a dual publish never leaves a lone voice behind.
-        let voice = stage(&home, VOICES_DIR, "pair").unwrap();
-        let notes = stage(&home, NOTES_DIR, "pair").unwrap();
-        write(&voice.staged.join("PaceNote.ini"), "[SETTINGS]\nsounds=english/steve\n");
-        fs::remove_dir_all(&notes.staged).unwrap();
-        let err = publish_pair(&voice, &notes, &no_cancel).unwrap_err();
-        assert!(!home.join(VOICES_DIR).join("pair").exists(), "{err}");
+        let voice = dir.join("voice");
+        plugin_source(&voice);
+        // Cancelled once everything is extracted: the commit, checked immediately before renaming, refuses.
+        let cancelled = publish(&home, "late", Some(voice.clone()), None, &AtomicBool::new(true));
+        assert_eq!(cancelled, Err("cancelled".into()));
+        assert!(voice.is_dir() && !home.join(VOICES_DIR).exists());
+        // Notes that cannot be renamed (their folder is gone): the just-published voice is removed again, so a voice
+        // and its notes are published both or neither.
+        let gone = Some((dir.join("gone"), 1));
+        let err = publish(&home, "pair", Some(voice.clone()), gone, &AtomicBool::new(false)).unwrap_err();
+        assert!(!voice.exists() && !home.join(VOICES_DIR).join("pair").exists(), "{err}");
         assert!(!home.join(NOTES_DIR).join("pair").exists(), "{err}");
-        // A cancel checked immediately before the commit publishes nothing either.
-        let staged = stage(&home, VOICES_DIR, "late").unwrap();
-        let cancel = AtomicBool::new(true);
-        let err = publish(&staged, &cancel).unwrap_err();
-        assert!(err.ends_with("cancelled"), "{err}");
-        assert!(!home.join(VOICES_DIR).join("late").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -963,8 +965,7 @@ mod tests {
         let problem = packs[0].problem.as_deref().expect("a dangling pack lists its problem");
         assert!(problem.contains("calls.ini"), "{problem}");
         // The same reason activation refuses with: the list and the activation agree.
-        let refused = check_voice(&broken).unwrap_err();
-        assert!(refused.ends_with(problem), "{refused}");
+        assert_eq!(check_voice(&broken).unwrap_err(), problem);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -993,7 +994,6 @@ mod tests {
     #[test]
     fn owned_packs_list_with_their_problems() {
         use crate::job::Progress;
-        use std::sync::atomic::AtomicBool;
         let dir = crate::test_dir("codriver-list");
         let src = dir.join("voice");
         plugin_source(&src);
@@ -1004,7 +1004,6 @@ mod tests {
         assert_eq!(voices[0].problem, None);
         let progress = Progress { step: "Importing", ..Progress::default() };
         assert_eq!(progress.line(), "Importing…");
-        let _ = AtomicBool::new(false);
         fs::remove_dir_all(&dir).unwrap();
     }
 

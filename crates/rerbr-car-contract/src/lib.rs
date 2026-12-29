@@ -8,10 +8,11 @@
 pub mod control;
 pub mod pose;
 pub mod traits;
+pub mod worlds;
 
 pub use control::CarControl;
 pub use pose::{CarPose, WheelPose};
 pub use traits::{
-    BodyRead, BrakeWallHit, CarPhysics, CollisionBox, DriveRead, GroundHit, SteerRead, SurfaceRead, WheelRead,
-    WorldQuery,
+    BodyRead, BrakeWallHit, Bump, CarPhysics, CollisionBox, DriveRead, GroundHit, Patch, SteerRead, SurfaceRead,
+    WheelDisc, WheelObstacle, WheelRead, WorldQuery,
 };

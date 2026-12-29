@@ -1,6 +1,6 @@
 //! Autopilot (`rbr-standalone --autopilot OUT`): a driveline-following controller
-//! that drives the step from the boot and writes the controls as a playback (`harness/play.sh`'s
-//! `RBRRecompPlayback.bin`), so the original can replay them open-loop.
+//! that drives the step from the boot and writes the controls as a playback (an FRM1 with the
+//! plugin's playback layout), so a recorded drive can be replayed open-loop.
 //!
 //! The playback has one frame per live step (`live/`). Each
 //! frame holds the run's car and wheels after its step, so the playback is also the Rust run's recording.
@@ -30,8 +30,8 @@
 //! default's, byte for byte.
 //!
 //! On RSF stages (ours): the target swings around heavy props near the driveline (`HEAVY`),
-//! a driveline segment that loops is flattened (`LOOP`, `BACK`), and a car leaning over steers towards its low side
-//! (`TIP`).
+//! a driveline segment that loops is flattened (`LOOP`, `BACK`), and a slow car leaning over steers towards its low side
+//! (`TIP`). At speed it keeps tracking the line and eases off the throttle.
 //!
 //! Under NGP (ours): upshifts come before the car's rev limit, a standing start revs in
 //! neutral before it selects first, a car bogged in first goes back to neutral and starts again, the throttle
@@ -43,9 +43,8 @@
 
 use rbr_formats::trk::{DriveLineRecord, Vec3};
 use rbr_gameplay::control::QuantizedControl;
-use rbr_physics::step::runner;
 use rbr_recording::pose::CarPose;
-use rbr_recording::{CONTROL_BYTES, HEADER_BYTES, STEP_SECONDS, WHEELS, WHEEL_BYTES};
+use rbr_recording::STEP_SECONDS;
 
 mod drive;
 mod hairpin;
@@ -136,7 +135,10 @@ const NEUTRAL: u32 = 1;
 const LUG_ENGINE: f32 = 600.0;
 const LUG_SPEED: f32 = 12.0;
 const FIRST: u32 = 2;
+/// The top gear the driver shifts to in a car with fewer: sixth ([`Driver::top_gear`]).
 const TOP_GEAR: u32 = 7;
+/// The gear words of a car with seven gears.
+const GEAR_WORDS: usize = rbr_recording::car::GEARS;
 /// Steps driven on (braking) after the finish.
 const AFTER_FINISH: u32 = 300;
 /// The car counts as stuck, once it has moved faster than `MOVING` (m/s), while under `STUCK_SPEED` before the finish
@@ -177,6 +179,9 @@ const ROLLED: f32 = 0.5;
 /// degrees), it steers towards the low side: on RSF 396's 90-degree left at 636 m the driveline runs along the foot
 /// of a steep bank, and at full lock the left wheels climbed it until the car fell on its side at 6 m/s.
 const TIP: f32 = 0.26;
+/// Keep the full-lock recovery for slow bank climbs (m/s). Lean is measured against gravity, so a
+/// banked road alone can trigger it. On RSF 615 this sent a car tracking the line at 30 m/s off it.
+const TIP_MAX_SPEED: f32 = 10.0;
 /// An upshift waits while the engine speed is over `SLIP` times the gear's lowest engine speed per m/s (learnt above
 /// `RATIO_SPEED` m/s under throttle without brake, `RATIO_SETTLE` steps after a shift, with every wheel's rim speed
 /// within `ROLLING` of the car's: the clutch is in and the wheels roll with the road). Without the rim test a slide
@@ -194,8 +199,6 @@ const CIRCLE_RAMP: f32 = 0.5;
 /// The drive's gearbox gives the engine speed of the drive's speed in gear
 /// ([`rbr_physics::step::read::gearbox`]); the drive state's engine speed is what the
 /// VCU reads ([`rbr_physics::step::read::drive_engine_speed`]).
-/// An answer's frame (`live/`); the HUD2 record follows it, with the gear as its word 1.
-const FRAME_BYTES: usize = HEADER_BYTES + CONTROL_BYTES + runner::CAR_BYTES + WHEELS * WHEEL_BYTES;
 /// `--aim`: the controller steers at the point instead of the driveline while it is closer than `AIM_RANGE` metres and
 /// ahead; the drive ends `AIM_AFTER` steps after the car first comes within `AIM_HIT` metres of it.
 const AIM_RANGE: f32 = 60.0;
@@ -392,7 +395,7 @@ pub(crate) fn distance(values: &[f32], u: f32) -> f32 {
 
 /// Signed horizontal angle from `from` to `to` (z-up), positive counter-clockwise.
 fn angle(from: [f32; 3], to: [f32; 3]) -> f32 {
-    (from[0] * to[1] - from[1] * to[0]).atan2(from[0] * to[0] + from[1] * to[1])
+    libm::atan2f(from[0] * to[1] - from[1] * to[0], from[0] * to[0] + from[1] * to[1])
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -402,7 +405,7 @@ fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 /// How far the car leans to its right: its up axis's component along its horizontal right.
 fn lean(pose: &CarPose) -> f32 {
     let (forward, up) = (pose.forward(), pose.rotate([0.0, 0.0, 1.0]));
-    let length = forward[0].hypot(forward[1]);
+    let length = libm::hypotf(forward[0], forward[1]);
     (up[0] * forward[1] - up[1] * forward[0]) / length
 }
 
@@ -576,7 +579,9 @@ pub struct Driver<'a> {
     /// The run is stuck for good: why.
     pub gave_up: Option<String>,
     /// Per gear: the lowest engine speed per m/s seen.
-    ratio: [f32; TOP_GEAR as usize + 1],
+    ratio: [f32; GEAR_WORDS],
+    /// The highest gear it shifts to: [`TOP_GEAR`], or the seventh in a car that has it.
+    top_gear: u32,
     /// The last control had throttle and no brake.
     pulling: bool,
     /// Physics steps per 1.02 step: the step counts here are 1.02's (7 ms), and NGP steps 1/720 s (5 per 7 ms).
@@ -661,55 +666,36 @@ pub struct Driver<'a> {
     pad: Option<pad::Pad>,
 }
 
-/// The pace-measurement modes of an autopilot drive (`--flat-out`, `--brake-from` and its `--brake-pedal`,
-/// `--brake-slip`, `--brake-abs`, `--brake-hold`, `--brake-declutch`, `--circle`, `--circle-ramp`, `--trace-speed`); the default drives as a race.
+/// The measurement modes and traces of an autopilot drive, a field per flag (`--help` describes them); the default
+/// drives as a race.
 #[derive(Clone, Debug, Default)]
 pub struct Measure {
     pub flat_out: bool,
-    /// `--drive-slip K` (with `--flat-out`): while the car accelerates, the throttle is modulated so the
-    /// most-slipping wheel's drive slip ratio holds near K (a driver's throttle foot, not NGP's clutch help).
     pub drive_slip: Option<f32>,
     /// The driver has the clutch pedal (`--clutch-help off`).
     pub clutch: bool,
     pub brake_from: Option<f32>,
-    /// `--brake-pedal P`, `--brake-slip K` (`Brake`) and `--brake-hold S` (s on the brake after the stop).
     pub brake_pedal: Option<f32>,
     pub brake_slip: Option<f32>,
-    /// `--brake-abs K` (`Brake::Abs`).
     pub brake_abs: Option<f32>,
     pub brake_hold: Option<f32>,
-    /// `--brake-declutch`.
     pub brake_declutch: bool,
-    /// `--brake-throttle`.
     pub brake_throttle: Option<f32>,
     pub circle: Option<Circle>,
     pub circle_ramp: Option<f32>,
-    /// `--circle-past T` (`PAST_WIDE`).
     pub circle_past: Option<f32>,
     pub trace_speed: Option<std::path::PathBuf>,
-    /// `--trace-wheels`: the trace adds the front wheels' tyre columns.
     pub trace_wheels: bool,
-    /// `--trace-hubs`: the trace adds each wheel's hub point, axle and strut travel.
     pub trace_hubs: bool,
-    /// `--trace-body`: the trace adds the body's roll and pitch and the struts' travel.
     pub trace_body: bool,
-    /// `--steer-breakdown FILE`: what NGP's steering torque is made of, a CSV row per step, without the controls
-    /// (`headless::steer`, research tooling).
     pub steer_breakdown: Option<std::path::PathBuf>,
-    /// `--tyre-probe FILE`: read-only dumps of each wheel's tyre frame (research tooling).
     pub tyre_probe: Option<std::path::PathBuf>,
-    /// `--tyre-probe-every N`: the probe's interval in steps.
     pub tyre_probe_every: Option<u32>,
-    /// `--tyre-image FILE [--tyre-image-step N]`: a memory image of the wheels' tyre footprints (research tooling).
     pub tyre_image: Option<std::path::PathBuf>,
     pub tyre_image_step: Option<u32>,
-    /// `--plan LAT,BRAKE`: the speed plan's lateral and braking acceleration (`Plan`).
     pub plan: Option<Plan>,
-    /// `--speed-zone FROM,TO,SPEED`, each given (`SpeedZone`).
     pub zones: Vec<SpeedZone>,
-    /// `--race LAT,BRAKE,SLIP`: race driving on a line across the road at the car's limits (`race`).
     pub race: Option<race::Race>,
-    /// `--manoeuvre KIND,KMH,AMP[,EXTRA]` (`pad`, on a pad stage).
     pub manoeuvre: Option<Manoeuvre>,
     /// Stop the drive once the distance along the driveline reaches this (m), if any (the closeness tests'
     /// first-5-km stage runs); the NGP drive otherwise runs to the finish or the step limit.
@@ -852,7 +838,7 @@ const ABS_LIFT: f32 = 0.2;
 /// The per-wheel ABS's law, a two-threshold pressure modulator as a simple ABS valve block runs it: each step, a
 /// wheel whose slip ratio is over `target + ABS_BAND` has its pressure dumped at `ABS_DUMP` (scale per s), one under
 /// `target - ABS_BAND` has it reapplied at `ABS_APPLY`, and in between it holds. Dumping faster than reapplying, as
-/// real ABS does, cycles each wheel about the target (measured cycle rates in `notes/tyre-model.md`, "A per-wheel ABS
+/// real ABS does, cycles each wheel about the target (measured cycle rates in `notes/physical-realism.md`, "A per-wheel ABS
 /// in the brake test"; a real ABS cycles at ~5-15 Hz). Each step reads the slip after the step before.
 const ABS_BAND: f32 = 0.02;
 const ABS_DUMP: f32 = 20.0;
@@ -934,7 +920,8 @@ impl<'a> Driver<'a> {
             wide: 0,
             progress: (0, f32::NEG_INFINITY),
             gave_up: None,
-            ratio: [f32::INFINITY; TOP_GEAR as usize + 1],
+            ratio: [f32::INFINITY; GEAR_WORDS],
+            top_gear: TOP_GEAR,
             pulling: false,
             per: 1,
             physical_car: false,
@@ -1048,10 +1035,10 @@ impl<'a> Driver<'a> {
             .filter_map(|o| {
                 let n = o.footprint.len() as f32;
                 let c = o.footprint.iter().fold([0.0; 2], |c, v| [c[0] + v[0] / n, c[1] + v[1] / n]);
-                let off = |p: [f32; 3]| (p[0] - c[0]).hypot(p[1] - c[1]);
+                let off = |p: [f32; 3]| libm::hypotf(p[0] - c[0], p[1] - c[1]);
                 let &(u, p) = samples.iter().min_by(|a, b| off(a.1).total_cmp(&off(b.1)))?;
                 let ahead = sub(point(self.track, u + 0.01), p);
-                let length = ahead[0].hypot(ahead[1]);
+                let length = libm::hypotf(ahead[0], ahead[1]);
                 let (t, at) = ([ahead[0] / length, ahead[1] / length], distance(&self.values, u));
                 let span = |f: &dyn Fn([f32; 2]) -> f32| {
                     let values = o.footprint.iter().map(|v| f([v[0] - p[0], v[1] - p[1]]));
@@ -1095,7 +1082,7 @@ impl<'a> Driver<'a> {
         let at = self.aim?.at;
         let to = sub([at[0], at[1], pose.position[2]], pose.position);
         let ahead = angle(pose.forward(), to).abs() < std::f32::consts::FRAC_PI_2;
-        (to[0].hypot(to[1]) < AIM_RANGE && ahead).then_some([at[0], at[1], pose.position[2]])
+        (libm::hypotf(to[0], to[1]) < AIM_RANGE && ahead).then_some([at[0], at[1], pose.position[2]])
     }
 
     /// The curve limit `s` metres ahead of `at`: the speed that holds `lateral` (m/s²) there, uncapped by braking.
@@ -1169,6 +1156,11 @@ impl<'a> Driver<'a> {
     /// launch, declutch and stall logic, whatever the step.
     pub fn with_physical_car(self) -> Self {
         Self { physical_car: true, ..self }
+    }
+
+    /// The driver of a car with `gears` forward gears: a seventh is shifted to where the car has one.
+    pub fn with_gears(self, gears: i32) -> Self {
+        Self { top_gear: TOP_GEAR.max(gears as u32 + 1).min(GEAR_WORDS as u32 - 1), ..self }
     }
 
     /// The driver holding full throttle without braking (`--flat-out`, pace measurement) or not.
@@ -1277,7 +1269,7 @@ impl<'a> Driver<'a> {
         let dx = pose.position[0] - circle.center[0];
         let dy = pose.position[1] - circle.center[1];
         let ahead = (LOOK_BASE + LOOK_TIME * speed) / circle.radius;
-        let (s, c) = (dy.atan2(dx) + ahead).sin_cos();
+        let (s, c) = libm::sincosf(libm::atan2f(dy, dx) + ahead);
         [circle.center[0] + circle.radius * c, circle.center[1] + circle.radius * s, pose.position[2]]
     }
 
@@ -1291,7 +1283,7 @@ impl<'a> Driver<'a> {
     /// speed wins or the engine is at the rev limit less `start::LIMIT_MARGIN` (`start::shift_up`);
     /// else past the rev point `up` without wheelspin.
     fn wants_up(&self, sense: &Sense, speed: f32, up: f32, start: bool, spinning: bool) -> bool {
-        if sense.gear < FIRST || sense.gear >= TOP_GEAR {
+        if sense.gear < FIRST || sense.gear >= self.top_gear {
             return false;
         }
         if !start {
@@ -1317,13 +1309,13 @@ impl<'a> Driver<'a> {
         if knots.len() < 2 {
             return None;
         }
-        let ratios = rbr_physics::step::read::gearbox(live.runner()).ratios.to_vec();
+        let ratios = rbr_physics::step::read::gearbox(live.runner()).gears.to_vec();
         let torque_peak = start::torque_peak(&knots);
         Some(start::Curve { knots, ratios, torque_peak })
     }
 
     fn gear_for(&self, speed: f32) -> u32 {
-        (FIRST..=TOP_GEAR)
+        (FIRST..=self.top_gear)
             .rev()
             .find(|&g| self.ratio[g as usize].is_finite() && self.ratio[g as usize] * speed > SHIFT_DOWN)
             .unwrap_or(FIRST)
@@ -1466,7 +1458,7 @@ impl<'a> Driver<'a> {
                     return p;
                 }
                 let ahead = sub(point(self.track, u + 0.01), p);
-                let length = ahead[0].hypot(ahead[1]);
+                let length = libm::hypotf(ahead[0], ahead[1]);
                 [p[0] - swerve * ahead[1] / length, p[1] + swerve * ahead[0] / length, p[2]]
             })
         };
@@ -1511,7 +1503,7 @@ impl<'a> Driver<'a> {
                 let off = sub(sense.pose.position, point(self.track, sense.parameter));
                 let err = match &self.race {
                     Some(line) => race::off_line(line, at, sense.pose.position),
-                    None => (off[0].hypot(off[1]) - swerve.abs()).abs(),
+                    None => (libm::hypotf(off[0], off[1]) - swerve.abs()).abs(),
                 };
                 // Race: the plan's speed `ANTICIPATE` s ahead; full lock is the race steering's.
                 let (ahead, lock, track_err) = match &self.race {
@@ -1558,7 +1550,12 @@ impl<'a> Driver<'a> {
                 }
                 let lean = lean(&sense.pose);
                 if lean.abs() > TIP {
-                    steer = lean.signum();
+                    if speed <= TIP_MAX_SPEED {
+                        steer = lean.signum();
+                    } else if !self.free() {
+                        // Leave grip for tracking the bank. Keep any slower target the plan already set.
+                        want = want.min(speed);
+                    }
                 }
                 let gap = want - speed;
                 // A very slow corner looms within `KINK_AHEAD` m: brake hard now, while straight, to arrive on
@@ -1599,10 +1596,11 @@ impl<'a> Driver<'a> {
                         *held = 1.0;
                     }
                 }
-                let g = sense.gear.min(TOP_GEAR) as usize;
+                let g = sense.gear.min(self.top_gear) as usize;
                 // NGP's clutch help opens the clutch below about 100 rad/s even under a light throttle (`notes/ngp.md`,
-                // "Controls under NGP"), so a run of NGP's steps learns only above the downshift speed.
-                let engaged = !self.is_ngp() || sense.engine > SHIFT_DOWN;
+                // "Controls under NGP"), and so does our car's, so both learn only above the downshift speed: the Sierra
+                // learnt 21 rad/s per m/s for first (its ratio 49) as it pulled away from a hairpin, and stayed in it.
+                let engaged = !(self.is_ngp() || self.physical_car) || sense.engine > SHIFT_DOWN;
                 let rolling = sense.wheels.iter().all(|&w| (w - speed).abs() < ROLLING * speed);
                 if self.pulling
                     && engaged
@@ -1643,14 +1641,17 @@ impl<'a> Driver<'a> {
                         && self.launch_peak > 0.0
                         && step >= self.launch_peak_at + self.steps((PEAK_TIME / STEP_SECONDS) as u32));
                 let launch = !ngp || speed > BOG_SPEED || peaked;
-                let up = if self.flat_out { UP_LIMIT * self.limit } else { SHIFT_UP.min(UP_LIMIT * self.limit) };
+                // A limit run of our car uses the engine's own range: `SHIFT_UP` left the Super 1600's 9000 rpm unused.
+                let own = self.physical_car && self.antilock.is_some();
+                let up = if self.flat_out || own { UP_LIMIT * self.limit } else { SHIFT_UP.min(UP_LIMIT * self.limit) };
+                let down = if own { SHIFT_DOWN * up / SHIFT_UP } else { SHIFT_DOWN };
                 // Flat out on an NGP car with the torque curve: the slip controller replaces the traction cap below,
                 // and the thrust crossover the rev-point shift (`start`).
                 let start = self.flat_out && ngp && self.start.is_some();
                 if start && !self.start_logged {
                     self.start_logged = true;
                     let curve = self.start.as_ref().expect("logged with the curve");
-                    let points = start::shift_points(&curve.knots, &curve.ratios, FIRST, TOP_GEAR, self.limit);
+                    let points = start::shift_points(&curve.knots, &curve.ratios, FIRST, self.top_gear, self.limit);
                     let points = points
                         .iter()
                         .map(|&(g, rpm)| format!("{}>{g} {rpm:.0} rpm", g - 1))
@@ -1684,7 +1685,7 @@ impl<'a> Driver<'a> {
                     } else if (sense.gear < FIRST && launch) || self.wants_up(sense, speed, up, start, spinning) {
                         flags = self.shift(step, SHIFT_GAP, 0x01);
                     } else if sense.gear > FIRST
-                        && (sense.engine < SHIFT_DOWN
+                        && (sense.engine < down
                             || (self.free() && self.pulling && sense.engine < LUG_ENGINE && speed < LUG_SPEED))
                     {
                         flags = self.shift(step, SHIFT_GAP, 0x02);
@@ -1787,8 +1788,9 @@ impl<'a> Driver<'a> {
         if let (Some((held, t)), Some(circle)) = (&mut self.past, self.circle) {
             // `--circle-past`: from the first time the car runs `PAST_WIDE` m wide, its throttle with no brake and no
             // gear change; the steering stays the pursuit's.
-            let wide = (sense.pose.position[0] - circle.center[0]).hypot(sense.pose.position[1] - circle.center[1])
-                - circle.radius;
+            let wide =
+                libm::hypotf(sense.pose.position[0] - circle.center[0], sense.pose.position[1] - circle.center[1])
+                    - circle.radius;
             if *t >= 0.0 {
                 *t += rbr_recording::STEP_SECONDS / self.per.max(1) as f32;
             } else if wide > PAST_WIDE && self.circle_t > PAST_SETTLE {

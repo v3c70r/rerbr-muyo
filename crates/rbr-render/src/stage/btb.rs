@@ -12,7 +12,7 @@
 use super::mesh::{Draw, DrawState, Highlight, Layer, Layers, Light, Lod, Mesh, NormalMap, Sheen, Surface, Vertex};
 use super::placed::{self, bounds_and_cell, Instance, AMBIENT};
 use super::{
-    Address, Cover, Error, GrassFx, GrassOccluder, LoadReport, Pose, Selection, Sky, Stage, StageTexture, TextureName,
+    Cover, Error, GrassFx, GrassOccluder, LoadReport, Pose, Selection, Sky, Stage, StageTexture, TextureName,
     TextureRef, TextureSet, Tint,
 };
 use crate::atmosphere::Atmosphere;
@@ -168,6 +168,19 @@ pub(super) fn load(maps: &Path, name: &str, selection: Selection) -> Result<Stag
             if material.effect.sky || mesh.indices.is_empty() {
                 return None;
             }
+            if let Some(scroll) = material.water {
+                return Some(Plan {
+                    draws: vec![(Layer::Blended, super::mesh::water_state())],
+                    lerp: false,
+                    up: false,
+                    uv_lerp: None,
+                    uv_bump: None,
+                    uv_specular: None,
+                    layer_uv: false,
+                    hides: None,
+                    water: Some(scroll),
+                });
+            }
             let lerp = material.effect.vert_lerp && material.second.is_some() && !mesh.blend.is_empty();
             // A multilayer material drawn per pixel (`ReRbrLayer*`) keeps the bake of the sum as its first texture, which
             // the grass and the ground detail read.
@@ -210,22 +223,15 @@ pub(super) fn load(maps: &Path, name: &str, selection: Selection) -> Result<Stag
                 .then_some(Surface { normal, highlight, sheen, light, layers });
             let state = |alpha_ref, blend| DrawState {
                 textures: [first, second],
-                address: [Address::Wrap; 2],
-                second_texture: second.is_some(),
                 alpha_ref,
-                mip_bias: false,
-                ground: false,
                 grass: match material.grass {
                     scene::Grass::Grows(profile) => Some(profile),
                     _ => None,
                 },
-                cull_back: false,
                 blend,
-                depth_test: true,
                 depth_write: !blend,
-                shade: None,
-                specular: None,
                 surface,
+                ..Default::default()
             };
             let draws = match alpha {
                 Alpha::Translucent => {
@@ -251,6 +257,7 @@ pub(super) fn load(maps: &Path, name: &str, selection: Selection) -> Result<Stag
                 uv_specular,
                 layer_uv,
                 hides,
+                water: None,
             })
         })
         .collect();
@@ -400,6 +407,8 @@ pub(super) fn load(maps: &Path, name: &str, selection: Selection) -> Result<Stag
         atmosphere.sun_tint = air.sun_tint.map(Vec3::from);
         atmosphere.sun_stops = air.sun_stops;
         atmosphere.north = air.north.map(Vec3::from);
+        atmosphere.clouds = air.clouds.as_deref().and_then(crate::atmosphere::Clouds::parse);
+        (atmosphere.stated_clock, atmosphere.stated_day) = (air.clock, air.day);
     }
     let (yaw, position) = (scene.spawn.yaw, Vec3::from(scene.spawn.position));
     let start = Some(Pose { position, forward: Vec3::new(yaw.sin(), 0.0, yaw.cos()) });
@@ -408,13 +417,7 @@ pub(super) fn load(maps: &Path, name: &str, selection: Selection) -> Result<Stag
         selection,
         meshes,
         placed,
-        interactive: Vec::new(),
         texture_names,
-        textures: BTreeMap::new(),
-        backlight: None,
-        start_digits: None,
-        snow_ground: false,
-        relief_grains: Default::default(),
         grass_fx,
         collision,
         start,
@@ -426,6 +429,7 @@ pub(super) fn load(maps: &Path, name: &str, selection: Selection) -> Result<Stag
             report.missing_textures = Vec::new();
             report
         },
+        ..Default::default()
     })
 }
 
@@ -444,6 +448,7 @@ pub(super) fn load_textures(stage: &mut Stage) -> Result<(), Error> {
         }
         stage.textures.insert(texture, StageTexture { request: file, image, glow: None });
     }
+    super::textures::fill_water(&stage.meshes, &mut stage.textures);
     stage.report.missing_textures = missing;
     rbr_btb::phases::mark("textures: Textures.zip read + decode");
     Ok(())
@@ -465,6 +470,8 @@ struct Plan {
     layer_uv: bool,
     /// The grass grows nowhere under the mesh ([`GrassOccluder`]): `Some(texture)` under its opaque texels alone.
     hides: Option<Option<TextureRef>>,
+    /// Water, and its scroll (`scene::Material::water`).
+    water: Option<[f32; 2]>,
 }
 
 /// Whether the placements of `object` are drawn as instances ([`placed`]), by `instancing`: when it asks
@@ -485,6 +492,13 @@ fn vertex(mesh: &scene::Mesh, plan: &Plan, i: usize, position: [f32; 3], normal:
     let uv = |set: Option<usize>, i: usize| {
         set.and_then(|s| mesh.uvs.get(s)).and_then(|uvs| uvs.get(i)).copied().unwrap_or([0.0; 2])
     };
+    if let Some(scroll) = plan.water {
+        // As a retail water vertex (`mesh::water_mesh`): the grey that leaves the light as it is, and the banks' alpha,
+        // whole at 0.4 (`flowing_normal`).
+        let open = uv(Some(2), i)[0].clamp(0.0, 1.0) * 0.4;
+        let color = [128, 128, 128, (open * 255.0).round() as u8];
+        return Vertex { position, color, uv0: uv(Some(0), i), uv2: scroll, normal, ..Default::default() };
+    }
     let weight = if plan.lerp { mesh.blend.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0) } else { 1.0 };
     let weights = |i: usize| {
         let [r, g] = uv(Some(2), i);
@@ -501,7 +515,6 @@ fn vertex(mesh: &scene::Mesh, plan: &Plan, i: usize, position: [f32; 3], normal:
         } else {
             plan.uv_bump.map_or([0.0; 2], |s| uv(Some(s), i))
         },
-        uv2: [0.0; 2],
         normal,
         specular: if plan.layer_uv {
             weights(i)
@@ -511,11 +524,7 @@ fn vertex(mesh: &scene::Mesh, plan: &Plan, i: usize, position: [f32; 3], normal:
                 [u, v, 1.0]
             })
         },
-        occlusion: 0.0,
-        sky_dir: 0,
-        bounce: [0; 2],
-        wet: 0.0,
-        edge: 0.0,
+        ..Default::default()
     }
 }
 
@@ -707,22 +716,7 @@ mod tests {
 
     #[test]
     fn objects_out_of_the_sun_cascades_get_meshes_of_their_own() {
-        let state = DrawState {
-            textures: [None; 2],
-            address: [Address::Wrap; 2],
-            second_texture: false,
-            alpha_ref: Some(CUTOUT_REF),
-            mip_bias: false,
-            ground: false,
-            grass: None,
-            cull_back: false,
-            blend: false,
-            depth_test: true,
-            depth_write: true,
-            shade: None,
-            specular: None,
-            surface: None,
-        };
+        let state = DrawState { alpha_ref: Some(CUTOUT_REF), ..Default::default() };
         let vertices = [bytemuck::Zeroable::zeroed(); 3];
         let lod = band(0.0, 500.0);
         let mut groups = Groups::default();
@@ -737,22 +731,7 @@ mod tests {
     }
 
     fn state() -> DrawState {
-        DrawState {
-            textures: [None; 2],
-            address: [Address::Wrap; 2],
-            second_texture: false,
-            alpha_ref: None,
-            mip_bias: false,
-            ground: false,
-            grass: None,
-            cull_back: false,
-            blend: false,
-            depth_test: true,
-            depth_write: true,
-            shade: None,
-            specular: None,
-            surface: None,
-        }
+        DrawState::default()
     }
 
     fn plan(up: bool, lerp: bool) -> Plan {
@@ -765,6 +744,7 @@ mod tests {
             layer_uv: false,
             uv_specular: Some(1),
             hides: None,
+            water: None,
         }
     }
 

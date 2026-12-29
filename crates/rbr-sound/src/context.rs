@@ -1,7 +1,7 @@
-//! What the sound hears besides a step's SND1 record (ours): the car and the stage as the host sees them at a
-//! frame, in one value. The host builds it once a frame (`rbr_render::sound::context`) and hands it to
+//! What the sound hears of the stage about the car (ours), as the host sees it at a frame, in one value; what it hears
+//! of the car itself is in the step's record (`rbr_recording::sound::Sound`). The host builds it once a frame (`rbr_render::sound::context`) and hands it to
 //! [`Player::set_context`](crate::Player::set_context); the models only read it. The default plays as 1.02 does:
-//! no water, glass or verge model, no controls, no damage status, nobody at the road.
+//! no water, glass or verge model, nobody at the road.
 //!
 //! Positions are the physics frame's (z up), as [`crate::Scene`]'s.
 
@@ -18,29 +18,14 @@ pub struct Context {
     pub glass: Option<effects::Glass>,
     /// The car at the verge ([`verge::Verge`]); `None` plays nothing of it.
     pub verge: Option<verge::Verge>,
-    pub controls: Controls,
-    /// The car's damage; `None` while the host has no status.
-    pub damage: Option<Damage>,
     /// How wooded the roadside at the car is, 0 to 1 (`cues::weather`).
     pub woods: f32,
+    /// No bird sings: it is night, or the land lies under snow.
+    pub birdless: bool,
     /// The people standing along the stage (`cues::crowd`); shared, as they stay where they are.
     pub people: Arc<[Group]>,
-}
-
-/// The driver's controls the SND1 record leaves out, each 0 to 1.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Controls {
-    pub brake: f32,
-    pub handbrake: f32,
-}
-
-/// The car's damage as the HUD's status reads it.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Damage {
-    /// The bodywork, 0 sound to 1 lost.
-    pub body: f32,
-    /// Each wheel's wheel and tyre (LF, RF, LB, RB), 0 sound to 4 lost.
-    pub tyres: [u8; 4],
+    /// The people cheering at the car they put back on the road, while they do.
+    pub cheering: Option<Group>,
 }
 
 /// Who a group is.

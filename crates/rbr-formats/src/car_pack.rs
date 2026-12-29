@@ -223,9 +223,8 @@ pub fn stand_in(retail: &[CarEntry], slot: usize, why: String) -> Result<Model, 
 /// skins hold 6 to 18 of its 18 textures, some its shader settings).
 pub fn selected_skin(root: &Path, folder: &str) -> Option<(String, PathBuf)> {
     let config = cars::resolve(root, &format!("Cars\\{folder}\\.rsfconfig"))?;
-    let text = std::fs::read(config).ok()?;
-    let sections = crate::ini::parse(&String::from_utf8_lossy(&text)).ok()?;
-    let skin = crate::car_parts::section(&sections, "skin")?.get("folder")?.trim().to_owned();
+    let sections = crate::ini::read(&config).ok()?;
+    let skin = crate::ini::section(&sections, "skin")?.get("folder")?.trim().to_owned();
     let dir = cars::resolve(root, &format!("Cars\\{folder}\\skins\\{skin}"))?;
     dir.is_dir().then_some((skin, dir))
 }
@@ -246,14 +245,14 @@ pub fn encrypted(bytes: &[u8]) -> bool {
 }
 
 /// A car the launcher resolved: `--car-pack DIR --car-model PATH [--car-bank PATH] [--car-key KEY]` or
-/// `--car-spec FILE --car-model PATH [--car-bank PATH] [--car-key KEY]` (a v2 car spec in place of the pack;
+/// `--car-spec FILE --car-model PATH [--car-bank PATH] [--car-key KEY]` (a car spec in place of the pack;
 /// `notes/car-model.md` step 3), parsed and checked once here and shared by the viewer, `rbr-standalone` and
 /// `rbr-sound` (each binary forwards its unknown flags here and calls [`Flags::check`]).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Flags {
     /// Its physics pack (`rsfdata/cars/<pack>/` or `<pack>.zip`).
     pub pack: Option<PathBuf>,
-    /// Its car spec (a v2 JSON), in place of a pack: the init's files are built from it in memory, nothing is
+    /// Its car spec (a `car.json`), in place of a pack: the init's files are built from it in memory, nothing is
     /// written. XOR with `pack`.
     pub spec: Option<PathBuf>,
     /// Its model's `.sgc` path (absolute): the folder holding its `Cars\\` folder is the root it resolves under.

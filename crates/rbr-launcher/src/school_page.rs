@@ -10,9 +10,10 @@
 //! The times come from the lesson map's `.dls`: the `Driveline` animation set's replay-stream header (words 4 and
 //! 5, floats, the perfect and pass times; both 0 is untimed), the same record `rbr_formats::markers` reads the
 //! stage markers from. The results come from the profile's school array (`Profile::school`, the original's
-//! `E69Profile +0x424`): 0 not passed, 1..3 passed with the grade, 4 perfect.
+//! `E69Profile +0x424`), the chosen physics' own: 0 not passed, 1..3 passed with the grade, 4 perfect.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use egui::{Color32, RichText};
@@ -40,8 +41,9 @@ pub struct SchoolPage {
     results: Option<CachedResults>,
 }
 
-/// The profile's school results, re-read when the profile or its file changes.
+/// The profile's school results, re-read when the physics' folder, the profile or its file changes.
 struct CachedResults {
+    folder: PathBuf,
     profile: String,
     mtime: Option<SystemTime>,
     grades: [u32; 17],
@@ -62,17 +64,17 @@ impl SchoolPage {
         *self.times.entry(map).or_insert_with(|| lesson_times(data, lesson))
     }
 
-    /// The profile's school grades, re-read when the profile or its file changes.
+    /// The profile's school grades in `saves`, re-read when the folder, the profile or its file changes.
     fn results(&mut self, saves: &SaveDir, profile: &str) -> [u32; 17] {
         let mtime =
             std::fs::metadata(saves.path.join(Kind::Profile.file_name(profile))).and_then(|m| m.modified()).ok();
         if let Some(cached) = &self.results {
-            if cached.profile == profile && cached.mtime == mtime {
+            if cached.folder == saves.path && cached.profile == profile && cached.mtime == mtime {
                 return cached.grades;
             }
         }
         let grades = school_grades(saves, profile);
-        self.results = Some(CachedResults { profile: profile.to_owned(), mtime, grades });
+        self.results = Some(CachedResults { folder: saves.path.clone(), profile: profile.to_owned(), mtime, grades });
         grades
     }
 }
@@ -247,19 +249,9 @@ pub fn lesson_times(data: &Data, lesson: Lesson) -> Option<(f32, f32)> {
     let path = data.resolve(&format!("Maps/track-{}_M.dls", lesson.map()))?;
     let bytes = std::fs::read(&path).ok()?;
     let file = rbr_formats::dls::parse(&bytes).ok()?;
-    let header = driveline_replay(&file)?;
+    let header = rbr_formats::markers::driveline_entry(&file).ok()?.replay.header;
     let (perfect, pass) = (f32::from_bits(header[4]), f32::from_bits(header[5]));
     (perfect != 0.0 || pass != 0.0).then_some((perfect, pass))
-}
-
-/// The `Driveline` animation set's replay-stream header. Like `rbr_formats::markers`' entry lookup: `fields[0]` is
-/// the set name's offset into the string table, compared case-insensitively, the first match taken.
-fn driveline_replay(file: &rbr_formats::dls::DlsFile<'_>) -> Option<[u32; 7]> {
-    file.animation_entries.iter().find_map(|entry| {
-        let name = file.string_bytes.get(entry.fields[0] as usize..)?;
-        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        name[..end].eq_ignore_ascii_case(b"Driveline").then_some(entry.replay.header)
-    })
 }
 
 /// The profile's school grades (`Profile::school`, index = lesson), all 0 without a profile.
@@ -277,7 +269,8 @@ impl Form {
     /// with Drive lesson.
     pub fn school_page(&mut self, ui: &mut egui::Ui) {
         let data = self.data.clone();
-        let saves = SaveDir::new(&self.records());
+        // Each physics keeps its own results, as its records.
+        let saves = self.physics_saves();
         let profile = self.championship.profile.clone();
         let blocker = self.school_blocker();
         let car = self.car().map_or_else(|| "none".to_owned(), car_label);

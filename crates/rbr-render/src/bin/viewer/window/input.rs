@@ -1,20 +1,23 @@
 //! The keys, gamepad presses and the pause menu.
 
-use super::App;
+use super::{App, PADDLES_WAIT, RESTART_HOLD};
 use crate::args::Args;
 use rbr_gameplay::pause_menu::{Item, Page};
 use rbr_input::bindings::Action;
 use rbr_input::controls::{self, Controls};
 use rbr_input::nav::Nav;
-use rbr_input::shifter::Shifter;
+use rbr_input::shifter::{Shifter, Takes};
 use rbr_render::hud::camera_page::{CameraPage, Fov};
 use rbr_render::hud::ffb_page::FfbPage;
 use rbr_render::hud::hud_page::HudPage;
+use rbr_render::hud::menu::Device;
 use rbr_render::hud::pause::{Outcome, PauseMenu};
-use rbr_render::live::Live;
-use rbr_render::playback::{ChaseLook, Drive};
+use rbr_render::hud::sound_page::SoundPage;
+use rbr_render::playback::ChaseLook;
+use rbr_sound::Lever;
 use std::collections::HashSet;
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::KeyCode;
 
@@ -64,6 +67,7 @@ impl App {
         if let (Action::Wipers, Some(glass)) = (action, &mut self.scene.glass) {
             glass.switch = glass.switch.next();
             eprintln!("viewer: wipers {}", glass.switch.name());
+            self.notice = Some((format!("Wipers: {}", glass.switch.name()), Instant::now()));
         }
         if let (Action::Headlights, Some(playback)) = (action, &mut self.scene.playback) {
             playback.headlights = playback.headlights.next();
@@ -81,12 +85,19 @@ impl App {
         };
         match action {
             // The poll gives the shifts and the direct gear actions (`rbr_input::devices`).
-            Action::GearUp | Action::GearDown => {}
-            a if a.gear().is_some() => {}
+            a if matches!(a, Action::GearUp | Action::GearDown) || a.gear().is_some() => {
+                if let Some(text) = self.takes.refusal(a) {
+                    self.notice = Some((text.to_owned(), Instant::now()));
+                }
+            }
             Action::CallForHelp => self.controls.flags |= controls::CALL_FOR_HELP,
-            // The game restarts from its pause page 1 only: a championship stage has no restart.
+            // The game restarts from its pause page 1 only: a championship stage has no restart. A drive restarts once
+            // it was held ([`App::hold_restart`]).
             Action::Restart if Page::of(rbr_gameplay::flow::FlowMode(process.menu.mode)) == Page::Race => {
-                self.restart_live()
+                match self.replay {
+                    true => self.restart_live(),
+                    false => self.restarting = Some(Instant::now()),
+                }
             }
             _ => {}
         }
@@ -102,15 +113,47 @@ impl App {
         if self.skip_demo() {
             return true;
         }
-        let up = self.scene.live.as_ref().is_some_and(|live| {
-            let waits =
-                rbr_gameplay::flow::FlowMode(live.menu.mode).start_waits() && !live.menu.driving && !live.menu.over;
-            live.hud_model.view().message_box.is_some() || waits
-        });
+        let up = self.message_up();
         if up {
             self.controls.flags |= controls::ACCEPT_MESSAGE;
         }
         up
+    }
+
+    /// Whether the race waits for a confirm ([`App::accept_message`]).
+    fn message_up(&self) -> bool {
+        self.scene.live.as_ref().is_some_and(|live| {
+            let waits =
+                rbr_gameplay::flow::FlowMode(live.menu.mode).start_waits() && !live.menu.driving && !live.menu.over;
+            live.hud_model.view().message_box.is_some() || waits
+        })
+    }
+
+    /// Pauses the drive when a controller is gone. A replay, the results, a menu and a confirm the race waits for need
+    /// no pause.
+    pub fn pause_for_lost(&mut self) {
+        if !self.replay && self.menu.is_none() && self.results.is_none() && !self.message_up() {
+            self.open_menu();
+            self.paddles_from = Instant::now() + PADDLES_WAIT;
+        }
+    }
+
+    /// Restarts the drive once the restart was held for [`RESTART_HOLD`]; one let go before says how. How far it is, 0
+    /// to 1.
+    pub fn hold_restart(&mut self) -> Option<f32> {
+        let since = self.restarting?.elapsed();
+        let key = self.bindings.get(Action::Restart).key.is_some_and(|key| self.held.contains(&key));
+        let held = key || self.pads[Action::Restart as usize] > rbr_input::bindings::PRESS;
+        if self.menu.is_some() || self.results.is_some() {
+            self.restarting = None;
+        } else if since >= RESTART_HOLD {
+            self.restarting = None;
+            self.restart_live();
+        } else if !held {
+            self.restarting = None;
+            self.notice = Some(("Hold it to restart the stage".into(), Instant::now()));
+        }
+        self.restarting.map(|_| since.as_secs_f32() / RESTART_HOLD.as_secs_f32())
     }
 
     /// Starts the stage over in the live process (the stage's start).
@@ -119,11 +162,16 @@ impl App {
         self.demo = None;
         // The drive so far ends: its samples go into the car's reference.
         self.scene.ffb.finish();
+        let next = self.keep_finished_run();
         let (Some(process), Some(playback)) = (&mut self.scene.live, &mut self.scene.playback) else {
             return;
         };
-        match restart(process) {
+        // A replay's restart serves its first frame again too.
+        match process.restart(next.as_ref().map_or(0, |&(start, _)| start)) {
             Ok(drive) => {
+                if let Some((_, replay)) = next {
+                    self.save_replay = Some(replay);
+                }
                 playback.reset(drive);
                 self.running.renderer.reset_history();
                 if let Some(sound) = &mut self.sound {
@@ -136,10 +184,42 @@ impl App {
                 self.ended = None;
                 self.controls = Controls::default();
                 if let Some(shifter) = &mut self.shifter {
-                    *shifter = Shifter::new(shifter.gearbox, shifter.clutch_threshold, shifter.auto_neutral);
+                    *shifter = Shifter::new(shifter.gearbox, shifter.auto_neutral);
                 }
             }
             Err(e) => eprintln!("viewer: {e}"),
+        }
+    }
+
+    /// Before a restart, keeps a finished run as closing the window does: the best ghost, and its result beside its
+    /// replay. The new run gets a replay of its own, returned with its start (unix seconds); none when the run had not
+    /// finished, whose replay starts over.
+    fn keep_finished_run(&mut self) -> Option<(u32, PathBuf)> {
+        let splits = self.scene.live.as_ref()?.splits.as_ref()?;
+        if self.replay || !splits.finished || splits.retired {
+            return None;
+        }
+        if let (Some(ghost), Some(playback)) = (&mut self.scene.ghost, &self.scene.playback) {
+            ghost.keep_best(playback);
+        }
+        self.save_result();
+        let start = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
+        match rbr_recording::replay::start_next(self.save_replay.as_ref()?, start) {
+            Ok(replay) => Some((start, replay)),
+            Err(e) => {
+                eprintln!("viewer: the next run's replay: {e}; it goes into this one's");
+                None
+            }
+        }
+    }
+
+    /// Keeps the stage's result beside the drive's replay.
+    pub fn save_result(&self) {
+        let splits = self.scene.live.as_ref().and_then(|live| live.splits.as_ref());
+        if let (Some(path), Some(splits)) = (&self.save_replay, splits) {
+            if let Err(e) = rbr_recording::replay::save_result(path, splits) {
+                eprintln!("viewer: replay result: {e}");
+            }
         }
     }
 
@@ -196,8 +276,8 @@ impl App {
 
     /// Stops or restarts the drive's sound where it is, holds the wheel's force at 0 and darkens its rev lights (the
     /// pause menu, a paused replay, the stage result).
-    pub fn pause_outputs(&self, paused: bool) {
-        if let Some(sound) = &self.sound {
+    pub fn pause_outputs(&mut self, paused: bool) {
+        if let Some(sound) = &mut self.sound {
             sound.set_paused(paused);
         }
         if let Some(wheel) = &self.wheel {
@@ -221,26 +301,42 @@ impl App {
         self.menu = Some(
             PauseMenu::open(
                 process.menu,
+                process.splits.as_ref().is_some_and(|splits| splits.finished),
                 CameraPage::new(self.view, self.scene.cameras.nudges(), self.scene.cameras.cockpit(), fov),
                 ffb,
             )
-            .with_hud(HudPage::new(self.scene.hud.parts, self.scene.hud.layout)),
+            .with_hud(HudPage::new(self.scene.hud.parts, self.scene.hud.layout))
+            .with_sound(self.sound.as_ref().map(|sound| SoundPage::new(sound.volumes(), sound.listening())))
+            .with_drive(
+                &self.title,
+                process.hud.race.as_ref(),
+                process.hud_view().progress.map(|(along, _)| along),
+            ),
         );
         process.pause();
         self.pause_outputs(true);
         self.paused_at = Some(Instant::now());
     }
 
-    /// One move in the open menu, and what the chosen item does or the Camera page changed.
+    /// One move in the open menu, and what it did.
     pub fn menu_nav(&mut self, nav: Nav) {
-        let item = match self.menu.as_mut().and_then(|menu| menu.nav(nav)) {
-            None => return,
-            Some(Outcome::Camera) => return self.camera_changed(),
-            Some(Outcome::ForceFeedback) => return self.ffb_changed(),
-            Some(Outcome::Hud) => return self.hud_changed(),
+        let outcome = self.menu.as_mut().and_then(|menu| menu.nav(nav));
+        self.apply(outcome, true);
+    }
+
+    /// Does what a move in the menu asks: shows what a page changed and, to `keep` it (not while the pointer drags a
+    /// slider), writes it to the file; or closes the menu and does what the chosen item does.
+    fn apply(&mut self, outcome: Option<Outcome>, keep: bool) {
+        let item = match outcome {
+            Some(Outcome::Camera) => return self.camera_changed(keep),
+            Some(Outcome::Sound) => return self.sound_changed(keep),
+            Some(Outcome::ForceFeedback) if keep => return self.ffb_changed(),
+            Some(Outcome::Hud) if keep => return self.hud_changed(),
+            Some(Outcome::ForceFeedback | Outcome::Hud) | None => return,
             Some(Outcome::Chosen(item)) => item,
         };
         self.menu = None;
+        self.grab = None;
         if let Some(process) = &mut self.scene.live {
             process.resume();
         }
@@ -256,7 +352,7 @@ impl App {
         match item {
             Item::Resume => {}
             Item::CallForHelp => self.controls.flags |= controls::CALL_FOR_HELP,
-            Item::Retire => self.controls.flags |= controls::RETIRE,
+            Item::Retire | Item::Finish => self.controls.flags |= controls::RETIRE,
             Item::Restart => self.restart_live(),
             Item::Exit | Item::Continue => self.exit = true,
         }
@@ -308,7 +404,7 @@ impl App {
         let Some(surface) = process.hud.ffb_surface.map(|s| s.min(2) as usize) else { return };
         let paused = self.menu.is_some() || self.results.is_some();
         let racing = process.hud.race.is_some_and(|race| race.running);
-        let kept = !self.replay && !paused && racing && process.hud.speed > rbr_input::ffb::load::MIN_SPEED;
+        let kept = !self.replay && !paused && racing && process.hud.car.speed > rbr_input::ffb::load::MIN_SPEED;
         let session = &mut self.scene.ffb;
         if let Some(force) = process.hud.force.filter(|_| kept) {
             session.frame(surface, force, dt, true);
@@ -321,30 +417,38 @@ impl App {
         }
     }
 
-    /// On the HUD page the pointer takes the part under it (`pressed`), or lets go of the one it held, which keeps
-    /// its place; whether it holds one.
-    pub fn hud_hold(&mut self, pressed: bool) -> bool {
-        if !pressed {
-            if self.grab.take().is_some() {
-                self.hud_changed();
-            }
+    /// The pointer goes down (`pressed`) or up over the open menu: it acts on the row there or takes its slider, and beside
+    /// the HUD page it takes the part of the HUD under it; let go, what it held keeps its place. Whether it was on
+    /// something.
+    pub fn menu_press(&mut self, pressed: bool) -> bool {
+        let pointer = self.pointer_on();
+        let Some(menu) = &mut self.menu else { return false };
+        let Some((_, screen, pointer)) = pointer.filter(|_| pressed) else {
+            let kept = menu.release().or(self.grab.take().map(|_| Outcome::Hud));
+            self.apply(kept, true);
             return false;
-        }
-        let (pointer, hud) = (self.results_pointer(), self.running.overlay.hud());
-        self.grab = match (self.menu.as_mut().and_then(PauseMenu::hud_mut), pointer) {
-            (Some(page), Some((screen, pointer))) => page.grab(hud, screen, pointer),
-            _ => None,
         };
-        self.grab.is_some()
+        self.device = Device::Keys;
+        let (on, outcome) = menu.press(screen, pointer);
+        if !on {
+            let hud = self.running.overlay.hud();
+            self.grab = menu.hud_mut().and_then(|page| page.grab(hud, screen, pointer));
+        }
+        // A press on a slider is kept when it is let go.
+        let held = menu.holds();
+        self.apply(outcome, !held);
+        on || self.grab.is_some()
     }
 
-    /// The held part follows the pointer.
-    pub fn hud_drag(&mut self) {
-        let (grab, pointer) = (self.grab, self.results_pointer());
-        let page = self.menu.as_mut().and_then(PauseMenu::hud_mut);
-        if let (Some(grab), Some(page), Some((screen, pointer))) = (grab, page, pointer) {
-            page.drag(&grab, screen, pointer);
+    /// The pointer moved over the open menu: it selects the row there, or what it holds follows it.
+    pub fn menu_hover(&mut self) {
+        let (Some((hud, screen, pointer)), Some(menu)) = (self.pointer_on(), &mut self.menu) else { return };
+        if let (Some(grab), Some(page)) = (&self.grab, menu.hud_mut()) {
+            page.drag(grab, hud, pointer);
+            return;
         }
+        let outcome = menu.hover(screen, pointer);
+        self.apply(outcome, false);
     }
 
     /// Shows the parts, places and size the HUD page set, and writes them to the file as the launcher's keys, which
@@ -366,45 +470,72 @@ impl App {
         }
     }
 
+    /// Plays at the volumes and for the speakers or headphones the Sound page set and, to `keep` them, writes them to the
+    /// file as the launcher's keys, which it passes the next drive.
+    fn sound_changed(&mut self, keep: bool) {
+        let page = self.menu.as_ref().and_then(PauseMenu::sound);
+        let (Some((volumes, listening)), Some(sound)) =
+            (page.map(|page| (page.volumes, page.listening)), &mut self.sound)
+        else {
+            return;
+        };
+        if volumes != sound.volumes() {
+            sound.set_volumes(volumes);
+        }
+        if listening != sound.listening() {
+            sound.listen(listening);
+        }
+        if keep && (volumes, listening) != self.saved_sound {
+            self.saved_sound = (volumes, listening);
+            let levers = Lever::ALL.map(|lever| (lever.key(), volumes[lever].to_string()));
+            let keys: Vec<_> = levers.into_iter().chain([("spatial_sound", listening.name().to_owned())]).collect();
+            self.scene.cameras.save_settings(&keys);
+        }
+    }
+
     /// The fields of view drawn now: the fixed views' and the chase's.
     fn drawn_fov(&self) -> Fov {
         let chase = self.scene.playback.as_ref().map_or(Fov::default().chase, |playback| playback.chase_fov);
         Fov { views: self.fov, chase }
     }
 
-    /// Shows the view, the car's nudges, the head and the fields of view the Camera page set, and writes them to the
-    /// file.
-    fn camera_changed(&mut self) {
+    /// Shows the view, the car's nudges, the head and the fields of view the Camera page set and, to `keep` them, writes
+    /// them to the file.
+    fn camera_changed(&mut self, keep: bool) {
         let Some(page) = self.menu.as_ref().and_then(PauseMenu::camera) else {
             return;
         };
-        let (now, fov) = (self.drawn_fov(), page.fov);
-        if fov.views != now.views {
-            self.fov = fov.views;
-            self.scene.cameras.save_fov("fov", fov.views);
-        }
-        if let Some(playback) = self.scene.playback.as_mut().filter(|_| fov.chase != now.chase) {
-            playback.chase_fov = fov.chase;
-            self.scene.cameras.save_fov("chase_fov", fov.chase);
-        }
+        self.fov = page.fov.views;
         self.view = page.view;
         self.scene.cameras.set(page.view, page.nudges, page.cockpit);
-        self.scene.cameras.save();
-        if let (Some(mounts), Some(playback)) = (&mut self.scene.mounts, &mut self.scene.playback) {
-            self.scene.cameras.apply(mounts, playback);
+        if let Some(playback) = &mut self.scene.playback {
+            playback.chase_fov = page.fov.chase;
+            if let Some(mounts) = &mut self.scene.mounts {
+                self.scene.cameras.apply(mounts, playback);
+            }
+        }
+        if keep {
+            let was = std::mem::replace(&mut self.saved_fov, page.fov);
+            for (key, now, was) in [("fov", page.fov.views, was.views), ("chase_fov", page.fov.chase, was.chase)] {
+                if now != was {
+                    self.scene.cameras.save_fov(key, now);
+                }
+            }
+            self.scene.cameras.save();
         }
     }
 }
 
-/// The advanced H-shifter of a live drive, when the bindings turn it on and the car's gearbox (`--car-gearbox`) is
-/// not sequential (a synchro box without one).
-pub fn shifter(args: &Args, live: bool) -> Option<Shifter> {
-    let settings = args.bindings.shifter;
-    let gearbox = args.car_gearbox.unwrap_or_default();
-    (live && settings.advanced && !gearbox.sequential).then(|| {
-        eprintln!("viewer: advanced H-shifter, {}", gearbox.arg());
-        Shifter::new(gearbox, settings.clutch_threshold, args.bindings.neutral_on_release())
-    })
+/// The gear actions a live drive takes, by the player's shifting and the car's gearbox (`--car-gearbox`, a synchro box
+/// without it), and the shifter of the realistic H-pattern.
+pub fn shifter(args: &Args, live: bool) -> (Takes, Option<Shifter>) {
+    let (bindings, gearbox) = (&args.bindings, args.car_gearbox.unwrap_or_default());
+    if !live {
+        return (Takes::All, None);
+    }
+    let takes = bindings.shifting.takes(gearbox, bindings.gears_bound() != 0);
+    eprintln!("viewer: {} shifting, {}", bindings.shifting.name(), gearbox.arg());
+    (takes, (takes == Takes::Lever).then(|| Shifter::new(gearbox, bindings.neutral_on_release())))
 }
 
 /// Sends `gear` with the next step (`CDrive::M6840`).
@@ -421,11 +552,4 @@ pub fn movement(held: &HashSet<KeyCode>) -> rbr_render::camera::Movement {
         right: axis(KeyCode::KeyD, KeyCode::KeyA),
         up: axis(KeyCode::Space, KeyCode::KeyC),
     }
-}
-
-/// The live process started over, with its first frame (a replay's too: `Live::restart` serves its first frame
-/// again).
-fn restart(process: &mut Live) -> Result<Drive, String> {
-    let first = process.restart()?;
-    Drive::parse_with(&first, process.clock)
 }

@@ -1,65 +1,7 @@
-//! Starting a live run: from the boot image ([`Live::boot`]),
-//! the load settle, and restarting it.
-//! Live mode (`rbr-standalone --live --boot --stage NAME`): the viewer's stepping
-//! process, speaking `harness/live.py`'s protocol (`rbr-render`'s `live`). Per 32-byte control payload on stdin it
-//! writes one FRM1 frame, a 32-byte HUD2 record (`rbr_recording::hud`: live.py's HUD1 and the race clock) and a DMG1
-//! record (`rbr_recording::damage`: the damage zones and the last damage event) on stdout, then the tagged records
-//! (`rbr_recording::live`): the step's tyre-particle payloads (PTC1, `rbr_recording::particles`), the detached parts
-//! (DET1, `rbr_recording::detach`), the attached doors' hinge angles (DOR1, `rbr_recording::detach::DOR1`), the
-//! sound inputs (SND1, `rbr_recording::sound`), the step's pace-note callouts (PCN1, `rbr_recording::pacenote`), the splits (SPL1, `rbr_recording::splits`), the HUD's dash values (DSH1,
-//! `rbr_recording::dash`), the camera's mode and start orbit (CAM1, `rbr_recording::camera`), the race flow's events
-//! (FLW1, `rbr_recording::flow`) and the steering force (FFB1, `rbr_recording::ffb`), the step clock (CLK1,
-//! `rbr_recording::clock`), under NGP its sound words (NSD1, `rbr_recording::sound::NgpSound`, after FFB1), the gear
-//! ratios and drive speed (GBX1, `rbr_recording::gearbox`), the shift points (SHF1, `rbr_recording::shift`), the tyres' hub offsets (HUB1, `rbr_recording::hub`) and temperatures (TYR1, `rbr_recording::tyre`), the pause
-//! menu's (MNU1, `rbr_recording::menu`), what NGP's FMOD block takes from the car (FMB1,
-//! `rbr_recording::sound::FmodBlock`), the damage handler's carried words for the HUD's car status (CDM1,
-//! `rbr_recording::damage::CDM1`), the car's control the last step took (CTL1, `rbr_recording::live::CTL1`), and
-//! last the SCN1 scenery poses: the frame's pre and post count from the image's step, and the car and wheels after
-//! the payload's step.
-//!
-//! Each payload is one `Game::frame`: the gameplay loop emits the payload and the Rust physics runs
-//! `StepForward(1)` on the image's memory for each of the frame's substeps, as the headless run does
-//! (`crate::physics::Runner`). A payload is one step of wall time (one substep) unless [`Live::pace`] gives it a frame time: the
-//! viewer's `--live` sends one per 7 ms (1.02's step), which under NGP's 1/720 s step is a frame of 5 or 6 substeps
-//! (the frame clock carries the rest), so every clock the game ticks by the frame's time (the countdown, the camera's
-//! orbit, the race clock, the finish timer) runs at real speed under both. Such a frame's records are the frame's: the
-//! car after its last step, its events, and each wheel's last tyre payload. The game's clock and time card do not
-//! feed the physics.
-//!
-//! `--live --boot --stage NAME --car N` starts from the boot's image instead (`boot::build`, the
-//! stage start): before the first payload the game runs the load settle as the headless boot run does. With the
-//! camera's go timer (`rbr_gameplay::camera_go`, `--live --boot`), the payloads are then the frames of the countdown
-//! (state 10: the camera's start orbit, no physics step; answered with the car as it stands, pre equal to post and no
-//! substeps) until the camera gives the go and the driving starts. Each payload stands for its frame time, as in the
-//! drive, so the go comes after `pi / 1.2` s of frames (375 of 7 ms). In a championship (modes 3 to 5) the orbit gives
-//! no go: the player's confirm, an input payload's `ACCEPT_MESSAGE` (a recorded payload confirms at once), arms the 2 s
-//! countdown (`FrameInput::confirm`). Without the timer (the autopilot
-//! and the recorded-boot checks) the go comes before the first payload, as the headless boot gives it at the
-//! recording's step; a lesson's brief still waits for the first payload's confirm. Each payload of the drive is one frame of one step, from the settle's last step.
-//!
-//! A payload with the call-for-help flag (quantized 0x20, the viewer's call for help) gives the game that request
-//! (`FrameInput::help_call`) instead of the flag, so the race clock's gate applies; the assist and its penalty are
-//! logged to stderr.
-//!
-//! A retire's message box (`MSG_RETIRE_BYSTAND`, `MSG_RETIRE_OFFSTAGE`) pauses the game (state 2): the payloads are
-//! answered without a step, FLW1 says the box is up, until an input payload with `ACCEPT_MESSAGE` accepts it and the
-//! race ends. A recorded payload (the autopilot, the recorded checks) accepts it at once: ours, a recorded drive has no
-//! player to read the box.
-//!
-//! The viewer's pause menu (`rbr_gameplay::pause_menu`) pauses by sending nothing. Each answer ends with a pause-menu
-//! record (MNU1, `rbr_recording::menu`, before SCN1): the mode, whether the game is driving with no box up, whether the
-//! call for help is offered and whether the race is over. An input payload with `RETIRE` (the menu's confirmed
-//! retire) ends the race retired on its frame, with no step.
-//!
-//! The race flow runs as in the headless run: past the finish line the car is still driven until the finish timer
-//! (20 s) or the end-of-stage marker ends the race. From then on (the application state 9, the end page) no payload is
-//! stepped: each is answered with the last frame, whose split record (SPL1) says the race is over and how it ended.
-//!
-//! A call the runner cannot run stops the run. The stop goes to stderr once, and from then on every payload is
-//! answered with the last good frame and HUD, so the car freezes and the viewer stays up. A payload that is not
-//! quantized is a protocol error and ends the run.
+//! Starting a live run: the boot ([`Live::boot`], [`Live::boot_physical`]), the load settle, and restarting it; and what
+//! follows a championship stage ([`RallyNext`]).
 
-use super::picture::{damper_frame, dash, race_hud, split_record, Picture};
+use super::picture::{course, race_hud, split_record, Picture};
 use super::{Live, Pending};
 use crate::boot;
 use crate::physics::physical::Standing;
@@ -74,11 +16,12 @@ use rbr_gameplay::markers::MarkerSettings;
 use rbr_gameplay::stage::{Stage, State};
 use rbr_gameplay::tick::SETTLE_SUBSTEPS;
 use rbr_physics::step::runner::Playback;
+use rbr_recording::car::TyreMax;
 use rbr_recording::clock::StepClock;
-use rbr_recording::sound::TyreMax;
 use rbr_recording::CONTROL_BYTES;
 use std::panic::{self, AssertUnwindSafe};
 
+/// What follows a championship stage (`--rally-next`): the end page of a finish in a car that can't drive is 0x18
 /// unless the stage is the rally's last (the season's stage index 5), and its text names the service or the next stage
 /// (`CFailedSeasonFinishedWithBadCarUI::vf0c`, 0x5b6900).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -138,10 +81,20 @@ impl<'a> Live<'a> {
         camera_go: bool,
         physical: bool,
     ) -> Result<Self, String> {
-        let (playback, image) = if physical {
-            boot_world(data, stage, name, race)?
+        let (playback, image, handle) = if physical {
+            let (handle, image) = boot_world(data, stage, name, race)?;
+            let mut playback = Playback::from_image(image.mem.clone(), image.physics, image.slot);
+            playback.runner.set_water(image.water.clone());
+            playback.runner.set_world(rbr_physics::step::runner::World {
+                entities: handle.entities.clone(),
+                defs: rbr_physics::store::defs::Defs { world: handle.defs.clone(), ..Default::default() },
+                start: handle.start.expect("boot_world holds the start"),
+                drive_line: handle.drive_line,
+            });
+            (playback, image, Some(handle))
         } else {
-            boot_playback(data, stage, name, race, false)?
+            let (playback, image) = boot_playback(data, stage, name, race, false)?;
+            (playback, image, None)
         };
         let built: Vec<String> = image.built.iter().map(|(what, n)| format!("{what} {n}")).collect();
         eprintln!("rbr-standalone: boot built {}", built.join(", "));
@@ -152,6 +105,11 @@ impl<'a> Live<'a> {
             dt,
             settings,
         );
+        let free_roam = stage.btb && race.laps.is_none() && rbr_btb::stage::free_roam(name);
+        let camera_go = camera_go && !free_roam;
+        if free_roam {
+            game = game.with_free_roam();
+        }
         if camera_go {
             game = game.with_camera_go();
         }
@@ -179,7 +137,7 @@ impl<'a> Live<'a> {
             settle(&mut physics, &mut game, rules, go, now)?
         };
         let mut live =
-            Self::with(playback, game, stage, StepClock { step: dt, settle: settled }, settled, image.detach);
+            Self::with(playback, game, stage, StepClock { step: dt, settle: settled }, settled, image.detach, handle);
         live.wetness = race.weather.wetness;
         live.characters = crate::colliders::colliders(data, name, race.map, crate::colliders::SEED);
         live.now = now;
@@ -200,34 +158,23 @@ impl<'a> Live<'a> {
     fn first_picture(playback: &Playback, game: &Game, stage: &StageData, detach: &[(u32, u32)]) -> Picture {
         let splits = split_record(game, stage, None);
         // Before any frame ran no reset has: the memory words stand as the step left them.
-        let dampers = damper_frame(&playback.runner, &[]);
+        let dampers = rbr_physics::step::read::damper_frame(&playback.runner, &[]);
         let mut last = Picture::of(
             &playback.runner,
             race_hud(game.race_clock(), 0.0),
-            &splits,
+            splits,
             stage.interactive_handle_end,
-            &[],
+            Vec::new(),
             detach,
             dampers,
-            playback.runner.models.engine_telemetry(),
         );
         let track = stage.track_values.clone();
-        // The countdown's frames repeat this one: its dash is the car's as it stands (not an empty record, whose
-        // zero battery and engine would light the warnings).
-        last.dash = dash(
-            &rbr_physics::step::read::dash_state(&playback.runner),
-            &stage.track,
-            &track,
-            game.markers().keys(),
-            (None, None),
-            &[],
-            0,
-            None,
-        )
-        .to_bytes();
+        // The countdown's frames repeat this one.
+        last.course = course(&last.car.body, &stage.track, &track, game.markers().keys(), &[], 0, None);
         last
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with(
         playback: Playback,
         game: Game,
@@ -235,6 +182,7 @@ impl<'a> Live<'a> {
         clock: StepClock,
         start: u32,
         detach: Vec<(u32, u32)>,
+        world_handle: Option<rbr_world::WorldHandle>,
     ) -> Self {
         let mut playback = playback;
         playback.runner.keep_tyre_particles = true;
@@ -253,6 +201,7 @@ impl<'a> Live<'a> {
         let track = stage.track_values.clone();
         Self {
             playback,
+            world_handle,
             game,
             stage,
             now: 0.0,
@@ -281,7 +230,9 @@ impl<'a> Live<'a> {
             school_state: None,
             saves: None,
             rally_next: RallyNext::default(),
+            rally_files: Default::default(),
             telemetry: None,
+            simhub: None,
             ffb_tyres: None,
             ffb_weight: 1.0,
             ffb_surface: None,
@@ -302,9 +253,6 @@ impl<'a> Live<'a> {
             self.playback.runner.restore(&self.initial);
         }
         self.game = self.initial_game.clone();
-        // The models' state is their own, not in the memory: back to the stage start's, the car's calibration kept.
-        self.playback.runner.models.restart_engine();
-        self.playback.runner.models.restart_tyre();
         self.school.clone_from(&self.initial_school);
         self.laps.clone_from(&self.initial_laps);
         self.lap_events.clear();
@@ -318,13 +266,16 @@ impl<'a> Live<'a> {
             saves.rearm();
         }
         self.time_of_day = self.initial_time_of_day;
+        if let Some(simhub) = self.simhub.as_mut() {
+            simhub.restart();
+        }
         self.playback.runner.take_tyre_particles();
         self.playback.runner.take_tyre_terms();
         self.playback.runner.take_particle_events();
         self.playback.runner.take_engine_fires();
         self.playback.runner.take_speech();
         self.playback.runner.take_damper_signals();
-        // The road texture's travelled distance and filter: back to the start, so a restart feels as its replay does.
+        // The road texture's filter: back to the start, so a restart feels as its replay does.
         if let Some(texture) = self.ffb_surface.as_ref() {
             texture.reset();
         }
@@ -340,12 +291,10 @@ impl<'a> Live<'a> {
         if self.playback.runner.world().is_none() {
             self.last = Self::first_picture(&self.playback, &self.game, self.stage, &self.detach);
         }
-        if self.physical.is_some() {
+        if let (Some(car), Some(handle)) = (self.physical.as_mut(), &self.world_handle) {
             // Our car back at the start, settled again (its own state is not in the restored memory).
-            let mut world = rbr_physics::step::read::StageWorld::new(&self.playback.runner);
-            if let Some(car) = self.physical.as_mut() {
-                car.place(Some((&mut world, self.clock.step)));
-            }
+            let mut world = rbr_world::StageWorld::new(handle);
+            car.place(Some((&mut world, self.clock.step)));
             self.last = self.first_physical_picture();
         }
         if let Some(telemetry) = self.telemetry.as_mut() {
@@ -384,10 +333,5 @@ fn settle(
 fn new_game(start: Stage, stage: &StageData, dt: f32, settings: MarkerSettings) -> Game {
     let values = stage.track_values.clone();
     let grid = Grid::from_settings(&Ini::default()).without_wheel_fade();
-    let game = Game::new(start, grid, &stage.markers, values, dt, 0.0, settings).with_finish_zone(stage.finish_zone);
-    if stage.btb {
-        game.with_forced_jump_start()
-    } else {
-        game
-    }
+    Game::new(start, grid, &stage.markers, values, dt, 0.0, settings).with_finish_zone(stage.finish_zone)
 }

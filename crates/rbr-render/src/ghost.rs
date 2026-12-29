@@ -94,16 +94,7 @@ fn ramp_u(alpha: f32) -> f32 {
 
 /// A 16x4 DXT3 texture, white, whose alpha rises from 0 to 1 across its 16 columns.
 fn ramp_dds() -> Vec<u8> {
-    let mut bytes = vec![0u8; 128];
-    bytes[..4].copy_from_slice(b"DDS ");
-    let put = |bytes: &mut Vec<u8>, at: usize, v: u32| bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
-    put(&mut bytes, 4, 124);
-    put(&mut bytes, 12, 4);
-    put(&mut bytes, 16, RAMP_TEXELS);
-    put(&mut bytes, 28, 1);
-    put(&mut bytes, 76, 32);
-    put(&mut bytes, 80, 4);
-    bytes[84..88].copy_from_slice(b"DXT3");
+    let mut bytes = rbr_image::dds_header(*b"DXT3", RAMP_TEXELS, 4, 4 * RAMP_TEXELS as usize, 1, false);
     for block in 0..RAMP_TEXELS / 4 {
         // Explicit 4-bit alpha, row by row, the first texel in the low nibble; then a white colour block.
         let row = (0..4).fold(0u16, |row, i| row | ((block * 4 + i) as u16) << (4 * i));
@@ -134,7 +125,7 @@ pub fn write(path: &Path, map: u32, car: u16, weather: Weather, stream: Stream) 
     } else {
         Ghost { map, car, reserved: [0xff; 12], stream, after: Vec::new() }.write()
     };
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    rbr_formats::saves::write_atomic(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The race time of a drive frame: its step counter less the load's settle steps, in the drive's steps (`clock`:
@@ -306,7 +297,7 @@ impl Session {
             gap: None,
         };
         if !options.live {
-            let session = Session { best: None, ..session };
+            let mut session = Session { best: None, ..session };
             session.finish(drive);
             return Ok(Session { save: None, ..session });
         }
@@ -337,7 +328,7 @@ impl Session {
         self.gap
     }
 
-    /// Takes the live split record and the race clock's outside-assistance `penalties` so far (HUD2) of the frame whose
+    /// Takes the live split record and the race clock's outside-assistance `penalties` so far (RAC1) of the frame whose
     /// step is `step`: the step the finish line is passed on, and each penalty's step. A restart (the record not
     /// finished again, the penalties back to 0) forgets them.
     pub fn observe(&mut self, splits: Option<&Splits>, penalties: f32, step: u32) {
@@ -359,9 +350,8 @@ impl Session {
         }
     }
 
-    /// Writes the ghost of `drive` to the `--save-ghost` file, if there is one, and to the `--best-ghost` file when
-    /// the drive finished and beats the stored one.
-    pub fn finish(&self, drive: &Playback) {
+    /// Writes the ghost of `drive` to the `--save-ghost` file, if there is one, and [`Session::keep_best`].
+    pub fn finish(&mut self, drive: &Playback) {
         let (map, car) = self.key;
         if let Some(path) = &self.save {
             let stream = record(drive.samples(), drive.step_clock(), None, model_root(drive), &self.penalties);
@@ -371,7 +361,14 @@ impl Session {
                 Err(e) => eprintln!("ghost: {e}"),
             }
         }
-        let Some((path, stored)) = &self.best else {
+        self.keep_best(drive);
+    }
+
+    /// Writes the ghost of `drive` to the `--best-ghost` file when the drive finished and beats the stored one, which
+    /// a later run (after a restart) then has to beat. The ghost car raced stays the one loaded.
+    pub fn keep_best(&mut self, drive: &Playback) {
+        let (map, car) = self.key;
+        let Some((path, stored)) = &mut self.best else {
             return;
         };
         let (samples, clock, root) = (drive.samples(), drive.step_clock(), model_root(drive));
@@ -390,7 +387,11 @@ impl Session {
             path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|e| format!("{}: {e}", path.display()));
         match made.and_then(|()| write(path, map, car, self.weather, stream)) {
             Ok(()) => {
-                eprintln!("ghost: {time:.2} s is the new best ghost (its clock ends at {end:.2} s), {}", path.display())
+                eprintln!(
+                    "ghost: {time:.2} s is the new best ghost (its clock ends at {end:.2} s), {}",
+                    path.display()
+                );
+                *stored = Some(Best { map, time: end });
             }
             Err(e) => eprintln!("ghost: {e}"),
         }
@@ -534,18 +535,10 @@ impl GhostCar {
         let state = DrawState {
             textures: [Some(ramp), None],
             address: [Address::Clamp; 2],
-            second_texture: false,
-            alpha_ref: None,
-            mip_bias: false,
-            ground: false,
-            grass: None,
             cull_back: true,
             blend: true,
-            depth_test: true,
             depth_write: false,
-            shade: None,
-            specular: None,
-            surface: None,
+            ..Default::default()
         };
         let first = stage.meshes.len();
         for mesh in &mut ghost.meshes {

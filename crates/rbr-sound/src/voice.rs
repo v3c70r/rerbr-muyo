@@ -15,13 +15,13 @@ pub enum Loop {
     Turbo,
     /// `AMBIENTFX wind` (`CAmbientSounds::Vf48` 0x4ab310).
     Wind,
-    /// `Audio\Ambient\siren.wav` (`E31_5bf0` 0x4d5bf0).
+    /// `Audio\Ambient\siren.wav` (`E31_5bf0` 0x4d5bf0): a fan's air horn, whatever its name.
     Siren,
     /// `Audio\Ambient\heli_g.wav` (`E31_5a30` 0x4d5a30).
     Helicopter,
     /// `Audio\Cars\Effects\cooler.wav` (`CCarSound::Md2b0` 0x4ad2b0).
     Cooler,
-    /// The H-shifter's grind (ours, `Player::set_grind`): silent until a sample is given.
+    /// The H-shifter's grind, built from the dog ring strikes.
     Grind,
     /// Ours: the wiper motor while the blades move (`effects::Glass`, `data::GlassBank::motor`).
     WiperMotor,
@@ -38,16 +38,12 @@ pub enum Loop {
 pub enum Shot {
     /// `CAR::TRANSMISSION GearChange1-3`, one at random.
     GearChange,
-    /// `CAR::OTHER Valve`.
-    BlowOff,
+    /// `CAR::OTHER Valve`; ours has several, by index.
+    BlowOff(usize),
     /// `CAR::OTHER Offroad1-7`, by index.
     Offroad(usize),
     /// `IMPACT::RANGED Snd0-19`, by index.
     Ranged(usize),
-    /// `SFX::INGAME GO` (`Audio\Game\Go.wav`).
-    Go,
-    /// `IMPACT::SPEECH` ("ugh"), by index.
-    Scream(usize),
     /// `AMBIENTFX bird1-7`, by index.
     Bird(usize),
     /// `IMPACT::VARIOUS` sample 0, `birdhit` (`CCollisionSnd::Vf68` 0x4b2c50).
@@ -89,6 +85,16 @@ pub enum WheelLoop {
     Wetness,
 }
 
+/// Ours: what a crash is laid together from (`crate::impact`): a light hit's knock or a hard one's blow, the bodywork
+/// crumpling after a blow, and the broken pieces landing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Crash {
+    Knock,
+    Blow,
+    Crumple,
+    Debris,
+}
+
 /// How a one-shot treats the last one of its kind still playing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Repeat {
@@ -111,7 +117,8 @@ pub enum Material {
 /// What the speech voice says (rbr-recomp `notes/sound.md` 10.3): each is one sample, played back to back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Speech {
-    /// `NUMBER::NUMBERS` sample `n - 1` (the countdown's numbers).
+    /// The countdown's numbers (`NUMBER::NUMBERS` sample `n - 1`), and the go at 0. Ours: the go is the same voice's
+    /// word, where 1.02 plays another person's (`SFX::INGAME GO`).
     Number(u32),
     /// A damage call (`audio\speech\broken\eng\<name>.ogg`), by its code 1-8.
     Damage(u32),
@@ -137,16 +144,23 @@ pub enum Command {
     Shot { shot: Shot, gain: f32 },
     /// Plays a one-shot once on side `pan` (-1 left to 1 right), its distance gain already in `gain`.
     ShotAt { shot: Shot, gain: f32, pan: f32 },
+    /// A layer of a crash (`data::CarBank::crash`), its sample by index, on side `pan` of the listener.
+    Crash { layer: Crash, index: usize, gain: f32, pitch: f32, pan: f32 },
     /// A one-shot at pitch `pitch` (1 = the recorded rate), at the car.
     Effect { shot: Shot, gain: f32, pitch: f32, repeat: Repeat },
-    /// A gravel hit, squeak, bottoming or driveshaft clunk at pitch `pitch`, `distance` m from the listener (at its wheel).
-    Hit { shot: Shot, gain: f32, pitch: f32, distance: f32 },
+    /// A gravel hit, squeak, bottoming or driveshaft clunk at pitch `pitch`, `distance` m from the listener (at its
+    /// wheel, `wheel`).
+    Hit { shot: Shot, gain: f32, pitch: f32, distance: f32, wheel: u8 },
+    /// Plays a one-shot once, as [`Command::Shot`], made at wheel `wheel`.
+    WheelShot { shot: Shot, gain: f32, wheel: u8 },
     /// A hit as [`Command::Hit`] on side `pan` (-1 left to 1 right) in place of the car's (ours, `crate::verge`).
     HitAt { shot: Shot, gain: f32, pitch: f32, distance: f32, pan: f32 },
     /// A wheel's rumble or wetness loop.
     WheelLoop { wheel: u8, voice: WheelLoop, gain: f32, pitch: f32 },
     /// One of a wheel's two surface voices: its material's normal or skid loop.
     Tyre { wheel: u8, slot: u8, material: Material, skid: bool, gain: f32, pitch: f32 },
+    /// What the rally cabin's sound takes from the step (`crate::cabin`), sent while it is on.
+    Cabin(crate::cabin::Step),
     /// Queues a sample on the speech voice.
     Speech(Speech),
     /// Stops the speech voice and clears its queue (`E25VBack::S10` and `E32_SpClearAll`, as `OnSignal`'s stop does).
@@ -163,6 +177,8 @@ pub enum Command {
     /// take their `SOUNDDEF` distance gain from it, and the engine's outside low-pass its cutoff. `car_doppler` is the
     /// pitch factor their motion gives them (1 from inside the car; ours).
     Listener { car_distance: f32, car_pan: f32, car_doppler: f32 },
+    /// Ours: where the car's sounds come from, for the mixer's stage (`crate::places`); the plain mix leaves it.
+    Places(crate::places::Places),
     /// A loop's side (-1 left to 1 right).
     Pan { voice: Loop, pan: f32 },
     /// The rain stream's gain (0 stops it) and the precipitation amount (50 light, 100 heavy).
@@ -186,6 +202,8 @@ pub enum Command {
     /// (0 silences it); a one-shot plays once. `pan` is the side of an extra out on the stage, its distance gain
     /// already in `gain`; one at the car or in the cabin takes the car's.
     Extra { extra: crate::extras::Extra, gain: f32, pitch: f32, pan: f32 },
+    /// Ours: the player's volumes from now on.
+    Volumes(crate::volumes::Volumes),
     /// The gain and pitch slot `slot`'s playing one-shots take now (FMOD follows a playing instrument's automations).
     FmodTrack { slot: u16, gain: f32, pitch: f32, outside: bool },
 }

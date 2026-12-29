@@ -8,7 +8,9 @@
 //! A frame is [`Live::run`] of an input payload with the periods it stands for. `--frames-out` logs them, and
 //! `--frames` ([`serve_frames`]) runs frames from a log or a tool instead of the clock, the same way.
 
-use std::io::{ErrorKind, Read, Write};
+use std::fs::OpenOptions;
+use std::io::{BufWriter, ErrorKind, Read, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,8 +20,10 @@ use rbr_recording::input::{Input, Payload};
 use rbr_recording::realtime::{
     Logged, Message, Step, FORCE, INPUT, LOGGED_BYTES, LOG_MAGIC, MESSAGE_BYTES, PAUSE, RESTART, RESUME,
 };
+use rbr_recording::replay::next_path;
 use rbr_recording::{CONTROL_BYTES, STEP_SECONDS};
 
+use super::simhub::PAUSED_EVERY;
 use super::Live;
 use crate::autopilot::Pilot;
 
@@ -40,8 +44,8 @@ struct Feed {
     /// Between a RESUME and a PAUSE, and the RESUMEs so far.
     running: bool,
     resumes: u64,
-    /// The viewer asked for a restart (`RESTART`), taken by the clock loop.
-    restart: bool,
+    /// The viewer asked for a restart (`RESTART`'s number), taken by the clock loop.
+    restart: Option<u32>,
     /// The force model the viewer asked for last (`FORCE`'s bits), taken by the clock loop.
     force: Option<u32>,
     /// The input ended (`Ok`) or broke.
@@ -71,7 +75,7 @@ fn write(out: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
 
 /// The frame's digest after it ran: the log and the `--frames` and `--replay` comparisons check it. NGP's car's are
 /// the frame's car and wheel blocks; our physical car's the same blocks from its own pose, with its engine speed and
-/// gear (NGP's car sits parked then, whose blocks never change).
+/// gear.
 pub(super) fn digest(live: &Live) -> u64 {
     match live.physical() {
         Some(car) => car.digest(),
@@ -95,7 +99,7 @@ fn read_feed(mut input: impl Read, shared: Shared) {
             (INPUT, _) => Err("a real-time input that is not an input payload".to_owned()),
             (PAUSE, _) => Ok(None).inspect(|_| feed.running = false),
             (RESUME, _) => Ok(None).inspect(|_| (feed.running, feed.resumes) = (true, feed.resumes + 1)),
-            (RESTART, _) => Ok(None).inspect(|_| feed.restart = true),
+            (RESTART, _) => Ok(None).inspect(|_| feed.restart = Some(m.seq)),
             (FORCE, _) => Ok(None).inspect(|_| feed.force = Some(m.seq)),
             _ => unreachable!("Message::read takes the five tags only"),
         });
@@ -121,13 +125,15 @@ fn read_feed(mut input: impl Read, shared: Shared) {
 
 /// Serves the real-time protocol: the first input is answered with the first frame, and from the first RESUME the
 /// clock runs the frames until the input ends. `pilot` drives instead of the viewer's input; `log` gets every frame
-/// ([`Logged`]). Returns the drive and the frames that woke more than a step's time late.
+/// ([`Logged`]), `replay` its file when it is a replay's ([`log_restart`]). Returns the drive and the frames that woke
+/// more than a step's time late.
 pub fn serve_realtime<'a>(
     mut live: Live<'a>,
     input: impl Read + Send + 'static,
     mut output: impl Write,
     mut pilot: Option<Pilot<'a>>,
     mut log: Option<Box<dyn Write>>,
+    mut replay: Option<PathBuf>,
 ) -> Result<(Live<'a>, u64), String> {
     let shared = spawn_reader(input);
     let (lock, wake) = &*shared;
@@ -148,6 +154,7 @@ pub fn serve_realtime<'a>(
             payload = own;
         }
         let answer = live.answer(&payload)?;
+        still_stepping(live)?;
         let answering = Answering::new(live);
         logged(log, live, payload, 1, live.next_step() - live.start)?;
         write(output, &answer).map_err(|e| e.to_string())?;
@@ -161,7 +168,15 @@ pub fn serve_realtime<'a>(
     let period = Duration::from_secs_f64(step);
     let mut stats = Stats::default();
     loop {
-        let feed = wake.wait_while(lock.lock().unwrap(), |f| !f.running && f.end.is_none()).unwrap();
+        let feed = loop {
+            let (feed, wait) =
+                wake.wait_timeout_while(lock.lock().unwrap(), PAUSED_EVERY, |f| !f.running && f.end.is_none()).unwrap();
+            if !wait.timed_out() {
+                break feed;
+            }
+            drop(feed);
+            live.send_simhub(0.0, true);
+        };
         if feed.end.is_some() {
             break;
         }
@@ -193,11 +208,12 @@ pub fn serve_realtime<'a>(
             if let Some(bits) = lock.lock().unwrap().force.take() {
                 live.set_ffb_model(bits);
             }
-            if std::mem::replace(&mut lock.lock().unwrap().restart, false) {
+            let restart = lock.lock().unwrap().restart.take();
+            if let Some(next) = restart {
                 // The stage starts over in process, answered with its first frame like the first RESUME's.
                 live.restart();
                 if let Some(log) = log.as_mut() {
-                    log.write_all(&Logged::RESTART.to_bytes()).map_err(|e| e.to_string())?;
+                    log_restart(log, &mut replay, next)?;
                 }
                 (origin, ticks) = (Instant::now(), 0);
                 let payload = Input { frames: 0, ..input }.to_bytes();
@@ -210,7 +226,8 @@ pub fn serve_realtime<'a>(
             if let Some(own) = pilot.as_mut().and_then(|p| p.payload(&live, Some(&last))) {
                 payload = own;
             }
-            let (_, substeps) = live.run(&payload, periods, false)?;
+            let (_, substeps) = live.run(&payload, periods)?;
+            still_stepping(&live)?;
             logged(&mut log, &live, payload, periods, substeps)?;
             stats.frames += 1;
             stats.steps += u64::from(substeps);
@@ -230,11 +247,40 @@ pub fn serve_realtime<'a>(
     end.unwrap_or(Ok(())).map(|()| (live, stats.long))
 }
 
+/// A restart in the `log`: a frame of no periods, or, with the number of the `replay` that the viewer started for the
+/// run after a finished one ([`next_path`]), the finished run's log ended and that replay's begun. One that does not
+/// open leaves the finished run as it is and the new run without a replay.
+fn log_restart(log: &mut Box<dyn Write>, replay: &mut Option<PathBuf>, next: u32) -> Result<(), String> {
+    let path = replay.as_deref().filter(|_| next != 0).map(|replay| next_path(replay, next));
+    let Some(path) = path else {
+        return log.write_all(&Logged::RESTART.to_bytes()).map_err(|e| e.to_string());
+    };
+    log.flush().map_err(|e| e.to_string())?;
+    match OpenOptions::new().append(true).open(&path) {
+        Ok(file) => *log = Box::new(BufWriter::new(file)),
+        Err(e) => {
+            eprintln!("rbr-standalone: {}: {e}; this run keeps no replay", path.display());
+            *log = Box::new(std::io::sink());
+        }
+    }
+    *replay = Some(path);
+    log.write_all(&LOG_MAGIC).map_err(|e| e.to_string())
+}
+
+/// An error once a step stopped the drive: its reason is in the log just before. The process ends with it, so the viewer
+/// closes and the launcher shows the log, rather than a car that stands still for no reason the player can see.
+fn still_stepping(live: &Live) -> Result<(), String> {
+    match live.stopped() {
+        true => Err("the drive stopped on a physics error".to_owned()),
+        false => Ok(()),
+    }
+}
+
 /// The fraction of a 7 ms answer period that counts as whole: the steps' f64 sum misses 7 ms by an ulp.
 const ANSWER_SLACK: f64 = 1e-6;
 
 /// The answers of a clocked run: one per 7 ms of game time, standing for the frames since the last.
-struct Answering {
+pub(super) struct Answering {
     /// Game time not answered yet, s.
     unanswered: f64,
     /// The step the next answer starts at.
@@ -243,20 +289,19 @@ struct Answering {
 
 impl Answering {
     /// From the frame `live` answered last.
-    fn new(live: &Live) -> Answering {
+    pub(super) fn new(live: &Live) -> Answering {
         Answering { unanswered: 0.0, from: live.next_step() }
     }
 
     /// After a frame of `periods` steps' time that took `input`: the answer, once the time makes up 7 ms (the input
     /// echoed with the answer's periods, more than one after a stall).
-    fn after(&mut self, live: &mut Live, periods: u32, input: Input) -> Option<Vec<u8>> {
+    pub(super) fn after(&mut self, live: &mut Live, periods: u32, input: Input) -> Option<Vec<u8>> {
         self.unanswered += f64::from(periods) * f64::from(live.clock.step);
         let answers = (self.unanswered / f64::from(STEP_SECONDS) + ANSWER_SLACK) as u32;
         if answers == 0 {
             return None;
         }
         self.unanswered = (self.unanswered - f64::from(answers) * f64::from(STEP_SECONDS)).max(0.0);
-        live.picture();
         let echo = Input { flags: 0, frames: if answers == 1 { 0 } else { answers.min(255) as u8 }, ..input };
         let answer = live.answer_bytes(&echo.to_bytes(), self.from, live.next_step() - self.from);
         self.from = live.next_step();
@@ -285,13 +330,14 @@ fn logged(
 }
 
 /// `--frames`: the frames of `input` (a [`LOG_MAGIC`] stream) instead of the clock, each run as the clock runs it
-/// ([`Live::run`], with its picture) and answered on `output`; a frame from `--frames-out` is compared with the drive's
+/// ([`Live::run`]) and answered on `output`; a frame from `--frames-out` is compared with the drive's
 /// substeps and digest. Returns the run and the comparison's line; an error at the first frame that differs.
 pub fn serve_frames<'a>(
     mut live: Live<'a>,
     mut input: impl Read,
     mut output: impl Write,
     mut pilot: Option<Pilot<'a>>,
+    mut log: Option<Box<dyn Write>>,
 ) -> Result<(Live<'a>, String), String> {
     let mut last: Option<Vec<u8>> = None;
     let mut magic = [0; 4];
@@ -301,6 +347,9 @@ pub fn serve_frames<'a>(
     }
     if magic != LOG_MAGIC {
         return Err("--frames: not a frame stream (RTF1)".to_owned());
+    }
+    if let Some(log) = log.as_mut() {
+        log.write_all(&LOG_MAGIC).map_err(|e| e.to_string())?;
     }
     let (mut frames, mut checked, mut steps) = (0, 0, 0);
     // The frame that starts the stage: the first, and the first after a restart.
@@ -314,6 +363,9 @@ pub fn serve_frames<'a>(
         let mut frame = Logged::from_bytes(&bytes);
         if frame.is_restart() {
             live.restart();
+            if let Some(log) = log.as_mut() {
+                log.write_all(&Logged::RESTART.to_bytes()).map_err(|e| e.to_string())?;
+            }
             first = true;
             continue;
         }
@@ -321,7 +373,7 @@ pub fn serve_frames<'a>(
         if let Some(own) = pilot.as_mut().and_then(|p| p.payload(&live, last.as_deref())) {
             frame.payload = own;
         }
-        let (pre, substeps) = live.run(&frame.payload, frame.periods, true)?;
+        let (pre, substeps) = live.run(&frame.payload, frame.periods)?;
         // The first frame is the image's own call, whose steps count from the image's.
         let substeps = if std::mem::take(&mut first) { live.next_step() - live.start } else { substeps };
         if frame.checked() {
@@ -335,10 +387,14 @@ pub fn serve_frames<'a>(
             }
             checked += 1;
         }
+        logged(&mut log, &live, frame.payload, frame.periods, substeps)?;
         let answer = live.answer_bytes(&frame.payload, pre, live.next_step() - pre);
         output.write_all(&answer).and_then(|()| output.flush()).map_err(|e| e.to_string())?;
         last = Some(answer);
         (frames, steps) = (frames + 1, steps + substeps);
+    }
+    if let Some(log) = log.as_mut() {
+        log.flush().map_err(|e| e.to_string())?;
     }
     Ok((live, format!("{frames} frames ({steps} steps), {checked} compared, all equal")))
 }
@@ -365,7 +421,6 @@ pub fn serve_replay<'a>(
     mut output: impl Write,
     pace: Pace,
     mut trace: Option<&mut crate::replay_trace::ReplayTrace>,
-    tyre: Option<(u32, &str)>,
 ) -> Result<(Live<'a>, String), String> {
     let (first, rest) = frames.split_first().ok_or("the replay has no frames")?;
     let shared = spawn_reader(input);
@@ -397,8 +452,6 @@ pub fn serve_replay<'a>(
     let mut answering = start(&mut live, &mut output)?;
     let period = Duration::from_secs_f64(f64::from(live.clock.step));
     let (mut next, mut steps) = (0, 0u64);
-    // `--replay-tyre`: once the tyre model changes, the drive's inputs run on uncompared.
-    let mut free = false;
     'run: loop {
         let feed = wake.wait_while(lock.lock().unwrap(), |f| !f.running && f.end.is_none()).unwrap();
         if feed.end.is_some() {
@@ -411,7 +464,7 @@ pub fn serve_replay<'a>(
             if let Some(bits) = lock.lock().unwrap().force.take() {
                 live.set_ffb_model(bits);
             }
-            if std::mem::take(&mut lock.lock().unwrap().restart) {
+            if lock.lock().unwrap().restart.take().is_some() {
                 live.restart();
                 answering = start(&mut live, &mut output)?;
                 (next, steps, origin, ticks) = (0, 0, Instant::now(), 0);
@@ -423,7 +476,7 @@ pub fn serve_replay<'a>(
                 // The end: the last answer stays until a restart, a pause or the input's end.
                 let feed = wake
                     .wait_while(lock.lock().unwrap(), |f| {
-                        f.end.is_none() && f.running && !f.restart && f.resumes == resumes
+                        f.end.is_none() && f.running && f.restart.is_none() && f.resumes == resumes
                     })
                     .unwrap();
                 if feed.end.is_some() || !feed.running || feed.resumes != resumes {
@@ -442,7 +495,7 @@ pub fn serve_replay<'a>(
                 if feed.end.is_some() || !feed.running || feed.resumes != resumes {
                     continue 'run;
                 }
-                if std::mem::take(&mut feed.restart) {
+                if feed.restart.take().is_some() {
                     drop(feed);
                     live.restart();
                     answering = start(&mut live, &mut output)?;
@@ -450,15 +503,8 @@ pub fn serve_replay<'a>(
                     continue;
                 }
             }
-            let (_, substeps) = live.run(&frame.payload, frame.periods, false)?;
-            if !free {
-                compare(&live, next + 1, frame, substeps)?;
-            }
-            if let Some((at, model)) = tyre.filter(|&(at, _)| !free && live.next_step() >= at) {
-                live.switch_tyre_model(model)?;
-                free = true;
-                eprintln!("rbr-standalone: --replay-tyre: {model} from step {} (asked {at})", live.next_step());
-            }
+            let (_, substeps) = live.run(&frame.payload, frame.periods)?;
+            compare(&live, next + 1, frame, substeps)?;
             (next, steps) = (next + 1, steps + u64::from(substeps));
             if substeps > 0 {
                 write(&mut output, &step_record(&live, 0).to_bytes()).map_err(|e| e.to_string())?;
@@ -475,11 +521,7 @@ pub fn serve_replay<'a>(
             }
         }
     }
-    let equal = match tyre {
-        Some((at, model)) if free => format!("equal to step {at}, then tyre model {model}"),
-        _ => "all equal".to_owned(),
-    };
-    Ok((live, format!("{} of {} frames ({steps} steps) run, {equal}", next + 1, frames.len())))
+    Ok((live, format!("{} of {} frames ({steps} steps) run, all equal", next + 1, frames.len())))
 }
 
 /// The clock's figures, printed at the end.
@@ -532,6 +574,33 @@ mod tests {
         assert!(feed.first);
         assert!(feed.running);
         assert_eq!(feed.resumes, 1);
-        assert!(feed.restart);
+        assert_eq!(feed.restart, Some(7));
+    }
+
+    #[test]
+    fn a_restart_after_a_finish_goes_on_in_the_next_replay() {
+        use rbr_recording::replay::{header, start_next, Replay};
+        let dir = std::env::temp_dir().join(format!("rbr-realtime-next-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("1-track_54_E.rrp");
+        std::fs::write(&first, header(&[])).unwrap();
+        let open = |path: &PathBuf| Box::new(BufWriter::new(OpenOptions::new().append(true).open(path).unwrap()));
+        let frame = |n| Logged { payload: [n; CONTROL_BYTES], periods: 1, substeps: 1, digest: 9 };
+        let (mut log, mut replay): (Box<dyn Write>, _) = (open(&first), Some(first.clone()));
+        log.write_all(&LOG_MAGIC).unwrap();
+        log.write_all(&frame(1).to_bytes()).unwrap();
+        // A restart before the finish starts the same replay over.
+        log_restart(&mut log, &mut replay, 0).unwrap();
+        log.write_all(&frame(2).to_bytes()).unwrap();
+        let next = start_next(&first, 5).unwrap();
+        log_restart(&mut log, &mut replay, 5).unwrap();
+        log.write_all(&frame(3).to_bytes()).unwrap();
+        // The third run's replay was never started: the second's stays as it ended.
+        log_restart(&mut log, &mut replay, 9).unwrap();
+        log.write_all(&frame(4).to_bytes()).unwrap();
+        drop(log);
+        let frames = |path: &PathBuf| Replay::read(&std::fs::read(path).unwrap()).unwrap().frames;
+        assert_eq!((frames(&first), frames(&next)), (vec![frame(2)], vec![frame(3)]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

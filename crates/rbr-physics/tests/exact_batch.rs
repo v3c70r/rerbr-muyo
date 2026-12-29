@@ -9,7 +9,7 @@ use rbr_physics::mem::Mem;
 use rbr_physics::physics_core::layout::prof_calls::{EnterHost, ProfHost};
 use rbr_physics::physics_core::layout::AccumHost;
 use rbr_physics::physics_core::layout::PhysicsDef;
-use rbr_physics::physics_core::layout::{accumulate_forces, mat_scale_rows, prof_enter, vec_add, CoreView};
+use rbr_physics::physics_core::layout::{accumulate_forces, prof_enter, CoreView};
 use rbr_physics::store::defs::{Defs, Held};
 
 const BASE: u32 = 0x10000;
@@ -158,35 +158,6 @@ fn prof_enter_queues_the_sample_at_the_tail() {
     assert_eq!(mem.u32(0x165f110), 2);
 }
 
-#[test]
-fn vec_add_and_scale_rows_work_on_each_row() {
-    let _pc24 = Precision::Pc24.scope();
-    let mut mem = memory();
-    let (this, rows, mat) = (BASE, BASE + 0x100, BASE + 0x200);
-    for (k, v) in [1.0f32, 2.0, 3.0, 4.0].into_iter().enumerate() {
-        mem.set_f32(this + 4 * k as u32, v);
-    }
-    for (k, v) in [10.0f32, 20.0, 30.0, 40.0, 0.5, 0.5, 0.5, 0.5].into_iter().enumerate() {
-        mem.set_f32(rows + 4 * k as u32, v);
-    }
-    vec_add(&mut mem, this, rows, 2);
-    let added: Vec<f32> = (0..8).map(|k| mem.f32(rows + 4 * k)).collect();
-    assert_eq!(added, [11.0, 22.0, 33.0, 44.0, 1.5, 2.5, 3.5, 4.5]);
-
-    // The matrix diag(1, 2, 3) with a tenth float of 9: the row (1, 2, 3, 4) becomes (1, 4, 9, 27).
-    for (k, v) in [1.0f32, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0, 9.0].into_iter().enumerate() {
-        mem.set_f32(mat + 4 * k as u32, v);
-    }
-    for (k, v) in [1.0f32, 2.0, 3.0, 4.0].into_iter().enumerate() {
-        mem.set_f32(rows + 4 * k as u32, v);
-    }
-    mat_scale_rows(&mut mem, mat, rows, 0);
-    assert_eq!(mem.f32(rows + 4), 2.0);
-    mat_scale_rows(&mut mem, mat, rows, 1);
-    let scaled: Vec<f32> = (0..4).map(|k| mem.f32(rows + 4 * k)).collect();
-    assert_eq!(scaled, [1.0, 4.0, 9.0, 27.0]);
-}
-
 /// The calls of `accumulate_forces`, in order, the force it accumulates and the row it walks (the walk of the test's
 /// mock answers a preset row).
 #[derive(Default)]
@@ -248,7 +219,7 @@ fn accum_250_walks_the_gravity_and_scales_it_into_the_force() {
     let blocks = held_defs(&mem, def, mem.u32(body + 0x34));
     let mut calls = Accum::default();
     assert_eq!(
-        accumulate_forces(&mut CoreView::new(&mut mem, None).with_defs(Some(&blocks)), &mut calls, body, temp),
+        accumulate_forces(&mut CoreView::new(&mut mem, None).with_defs(Some(&blocks.world)), &mut calls, body, temp),
         Some(())
     );
     assert_eq!(calls.0, ["base", "point", "walk", "accumulate"]);
@@ -260,14 +231,14 @@ fn accum_250_walks_the_gravity_and_scales_it_into_the_force() {
     let mut mem = setup(0.5, 0x4000);
     let blocks = held_defs(&mem, def, mem.u32(body + 0x34));
     let mut calls = Accum::default();
-    accumulate_forces(&mut CoreView::new(&mut mem, None).with_defs(Some(&blocks)), &mut calls, body, temp);
+    accumulate_forces(&mut CoreView::new(&mut mem, None).with_defs(Some(&blocks.world)), &mut calls, body, temp);
     assert_eq!(calls.0[..2], ["hook", "base"]);
 
     // A zero inverse mass stops after the base.
     let mut mem = setup(0.0, 0);
     let blocks = held_defs(&mem, def, mem.u32(body + 0x34));
     let mut calls = Accum::default();
-    accumulate_forces(&mut CoreView::new(&mut mem, None).with_defs(Some(&blocks)), &mut calls, body, temp);
+    accumulate_forces(&mut CoreView::new(&mut mem, None).with_defs(Some(&blocks.world)), &mut calls, body, temp);
     assert_eq!(calls.0, ["base"]);
 }
 
@@ -284,7 +255,14 @@ fn held_defs(mem: &Mem, keeper: u32, solid: u32) -> Defs {
         ..PhysicsDef::default()
     };
     let solids = vec![Held { at: solid, def: rbr_physics::rigid_body::layout::Def::lift(mem, solid) }];
-    Defs { physics: Some(Held { at: keeper, def }), solids, ..Defs::default() }
+    Defs {
+        world: rbr_world::store::defs::WorldDefs {
+            physics: Some(Held { at: keeper, def }),
+            solids,
+            ..Default::default()
+        },
+        ..Defs::default()
+    }
 }
 
 /// A tree node at `at`: its box, the flag word (the face count) and the link.

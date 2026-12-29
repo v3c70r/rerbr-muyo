@@ -82,21 +82,22 @@ pub const NAMED: [(&str, u32); 19] = [
 
 /// `flag` bits of the 1.02 modifiers the converters set ([`MODIFIERS`]).
 pub const FLAG_TIGHTENS: u32 = 0x4;
+pub const FLAG_DONT_CUT: u32 = 0x20;
+pub const FLAG_CUT: u32 = 0x40;
+pub const FLAG_TIGHTENS_BAD: u32 = 0x80;
 pub const FLAG_LONG: u32 = 0x400;
 
-/// The 1.02 modifier bits of `flag` and the call each says (`CPaceNoteHandler`'s flag map in the plugin: 0x10, 0x800
-/// and 0x1000 name none). The first set bit in this order is said.
-pub const MODIFIERS: [(u32, &str); 11] = [
+/// The 1.02 modifier bits of `flag` and the call each says (`CPaceNoteHandler`'s flag map in the plugin, without its
+/// 0x10, 0x800 and 0x1000, which name none), in the order they are said: the plugin's, but `LONG` first (ours: "left four
+/// long, tightens").
+pub const MODIFIERS: [(u32, &str); 8] = [
+    (FLAG_LONG, "LONG"),
     (0x1, "NARROWS"),
     (0x2, "WIDEOUT"),
     (FLAG_TIGHTENS, "TIGHTENS"),
-    (0x10, ""),
-    (0x20, "DONTCUT"),
-    (0x40, "CUT"),
-    (0x80, "TIGHTENSBAD"),
-    (FLAG_LONG, "LONG"),
-    (0x800, ""),
-    (0x1000, ""),
+    (FLAG_DONT_CUT, "DONTCUT"),
+    (FLAG_CUT, "CUT"),
+    (FLAG_TIGHTENS_BAD, "TIGHTENSBAD"),
     (0x2000, "MAYBE"),
 ];
 
@@ -138,9 +139,15 @@ impl Note {
         self.flags & STICKY != 0
     }
 
-    /// The 1.02 modifier the note's flags say, if any ([`MODIFIERS`]).
-    pub fn modifier(&self) -> Option<&'static str> {
-        MODIFIERS.iter().find(|(bit, _)| self.flags & bit != 0).map(|&(_, name)| name).filter(|n| !n.is_empty())
+    /// The 1.02 modifiers the note's flags say, in [`MODIFIERS`]' order. Ours: every one is said, where the plugin says
+    /// the first set bit only (and nothing when that bit names no call). Of two that contradict each other the more
+    /// cautious one, as the HUD's marks: `DONTCUT` over `CUT`, `TIGHTENSBAD` over `TIGHTENS`.
+    pub fn modifiers(&self) -> impl Iterator<Item = &'static str> {
+        let has = |bit: u32| self.flags & bit != 0;
+        let dropped =
+            (if has(FLAG_DONT_CUT) { FLAG_CUT } else { 0 }) | (if has(FLAG_TIGHTENS_BAD) { FLAG_TIGHTENS } else { 0 });
+        let said = self.flags & !dropped;
+        MODIFIERS.iter().filter(move |(bit, _)| said & bit != 0).map(|&(_, name)| name)
     }
 }
 
@@ -157,8 +164,7 @@ pub type Raw = (u32, u32, f64);
 /// The first `count` `[P<k>]` notes of a parsed note file, in file order (surplus `[P<k>]` sections past `count`, as in
 /// some BTB stages' folders, are not notes). Section names match ignoring case.
 pub fn raw(sections: &[ini::Section]) -> Result<Vec<Raw>, String> {
-    let find = |name: &str| sections.iter().find(|s| s.name.eq_ignore_ascii_case(name));
-    let count = find("PACENOTES")
+    let count = ini::section(sections, "PACENOTES")
         .and_then(|s| s.get("count"))
         .ok_or("no [PACENOTES] count")?
         .parse::<usize>()
@@ -168,7 +174,7 @@ pub fn raw(sections: &[ini::Section]) -> Result<Vec<Raw>, String> {
     let mut notes = Vec::new();
     for k in 0..count {
         let name = format!("P{k}");
-        let section = find(&name).ok_or_else(|| format!("no [{name}]"))?;
+        let section = ini::section(sections, &name).ok_or_else(|| format!("no [{name}]"))?;
         let word = |key: &str| -> Result<u32, String> {
             let v = section.get(key).ok_or_else(|| format!("[{name}] has no {key}"))?;
             v.parse::<i64>().map(|n| n as u32).map_err(|e| format!("[{name}] {key}: {e}"))
@@ -185,7 +191,7 @@ pub fn raw(sections: &[ini::Section]) -> Result<Vec<Raw>, String> {
 
 /// Parses a note file. Notes come back sorted by distance (the game sorts its list).
 pub fn parse(text: &str) -> Result<Vec<Note>, String> {
-    let mut notes: Vec<Note> = raw(&ini::parse(text).map_err(|e| e.to_string())?)?
+    let mut notes: Vec<Note> = raw(&ini::sections(text))?
         .into_iter()
         .map(|(kind, flags, distance)| Note { kind, flags, distance: distance as f32 })
         .collect();
@@ -224,11 +230,8 @@ pub fn named_file(notes: &[Note], call: u32) -> Option<String> {
 /// or absolute), else NGPCarMenu's default. `None` when it is not there or the feature is disabled.
 pub fn my_pacenotes_dir(root: &Path) -> Option<PathBuf> {
     let configured = stage_files::in_dir(root, "Plugins\\NGPCarMenu.ini")
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| {
-            let sections = ini::parse(&String::from_utf8_lossy(&bytes)).ok()?;
-            sections.iter().find_map(|s| s.get("MyPacenotesPath")).map(str::to_owned)
-        });
+        .and_then(|path| ini::read(&path).ok())
+        .and_then(|sections| sections.iter().find_map(|s| s.get("MyPacenotesPath")).map(str::to_owned));
     let path = configured.unwrap_or_else(|| "Plugins\\NGPCarMenu\\MyPacenotes".to_owned());
     if path.eq_ignore_ascii_case("disabled") {
         return None;
@@ -265,7 +268,7 @@ pub fn my_pacenotes(dir: &Path, names: &[&str]) -> Option<PathBuf> {
 }
 
 /// A name for matching: lowercase ASCII letters and digits, accented Latin letters as their base letter.
-fn fold(name: &str) -> String {
+pub fn fold(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars().flat_map(char::to_lowercase) {
         let base = match c {
@@ -313,10 +316,10 @@ mod tests {
         // BTB folders (`Kuri Bush 1`) hold more `[P<i>]` sections than `count`: the surplus are not notes.
         let text = "[PACENOTES]\ncount=2\n[P0]\ntype=22\ndistance=9.5\nflag=0\n[p1]\ntype=21\ndistance=1\nflag=4\n\
                     [P2]\ntype=13\ndistance=2\nflag=0\n";
-        let notes = raw(&ini::parse(text).unwrap()).unwrap();
+        let notes = raw(&ini::sections(text)).unwrap();
         assert_eq!(notes, [(22, 0, 9.5), (21, 4, 1.0)]);
         assert_eq!(parse(text).unwrap().iter().map(|n| n.kind).collect::<Vec<_>>(), [21, 22]);
-        assert_eq!(raw(&ini::parse(&write(&notes)).unwrap()).unwrap(), notes);
+        assert_eq!(raw(&ini::sections(&write(&notes))).unwrap(), notes);
     }
 
     #[test]
@@ -330,11 +333,16 @@ mod tests {
     fn takes_and_modifiers() {
         let take = Note { kind: 3, flags: HAS_TAKE | 2 << 16 | 0x400, distance: 0.0 };
         assert_eq!(take.take(), Some(2));
-        assert_eq!(take.modifier(), Some("LONG"));
+        assert_eq!(take.modifiers().collect::<Vec<_>>(), ["LONG"]);
         let index = Note { kind: 0x0003_0fef, flags: HAS_TAKE, distance: 0.0 };
         assert_eq!(index.take(), Some(3));
-        // 0x10 comes first and says nothing.
-        assert_eq!(Note { kind: 3, flags: 0x30, distance: 0.0 }.modifier(), None);
+        let modifiers = |flags| Note { kind: 3, flags, distance: 0.0 }.modifiers().collect::<Vec<_>>();
+        assert_eq!(modifiers(0x21), ["NARROWS", "DONTCUT"]);
+        // 0x10 says nothing, and silences no other.
+        assert_eq!(modifiers(0x30), ["DONTCUT"]);
+        assert_eq!(modifiers(0x64), ["TIGHTENS", "DONTCUT"]);
+        assert_eq!(modifiers(0x484), ["LONG", "TIGHTENSBAD"]);
+        assert!(modifiers(0).is_empty());
         assert_eq!(Note { kind: 3, flags: 0, distance: 0.0 }.take(), None);
     }
 

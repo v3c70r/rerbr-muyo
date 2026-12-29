@@ -80,6 +80,12 @@ pub enum Conv {
     Efficiency,
     /// A percentage to a fraction: `x / 100`.
     Percent,
+    /// A torque-biasing diff's lock in NGP to the share of the axle's torque it holds between its outputs: `x / 2`.
+    /// NGP takes the lock torque from what the last step's transfer left of the limit, so it settles at half of it
+    /// (`notes/ngp.md`, "Differential locks").
+    Lock,
+    /// [`Conv::Lock`] of a percentage: `x / 200`.
+    LockPercent,
     /// A quarter of the value (one cylinder's volume of the whole): forward `x4`, back `/4` (exact in binary).
     Quarter,
     /// Steering-wheel turns (centre to full lock, one side) to that angle in radians: `x * 2π`.
@@ -102,6 +108,8 @@ impl Conv {
             Conv::Position => vec![-v[1], v[0], v[2]],
             Conv::Efficiency => vec![1.0 - v[0] / 100.0],
             Conv::Percent => vec![v[0] / 100.0],
+            Conv::Lock => vec![v[0] / 2.0],
+            Conv::LockPercent => vec![v[0] / 200.0],
             Conv::Quarter => vec![v[0] * 4.0],
             Conv::Turns => vec![v[0] * std::f64::consts::TAU],
             Conv::DragDensity => vec![v[0] / NGP_DRAG_REFERENCE_DENSITY],
@@ -116,9 +124,26 @@ impl Conv {
             Conv::Position => vec![v[1], -v[0], v[2]],
             Conv::Efficiency => vec![(1.0 - v[0]) * 100.0],
             Conv::Percent => vec![v[0] * 100.0],
+            Conv::Lock => vec![v[0] * 2.0],
+            Conv::LockPercent => vec![v[0] * 200.0],
             Conv::Quarter => vec![v[0] / 4.0],
             Conv::Turns => vec![v[0] / std::f64::consts::TAU],
             Conv::DragDensity => vec![v[0] * NGP_DRAG_REFERENCE_DENSITY],
+        }
+    }
+}
+
+/// The end of a hole's id whose number is a torque-biasing diff's lock as NGP reads it ([`Conv::Lock`]). A hole without
+/// it writes the core's number as it stands: the cars `fill` makes, whose core is their source's.
+pub const NGP_LOCK: &str = ".ngp_lock";
+
+impl Conv {
+    /// The conversion of a hole with [`NGP_LOCK`], from the one of its slot or range.
+    pub fn of_ngp_lock(self) -> Conv {
+        if self == Conv::Percent {
+            Conv::LockPercent
+        } else {
+            Conv::Lock
         }
     }
 }
@@ -199,7 +224,7 @@ fn force(car: &mut Car) -> &mut Downforce {
 impl Bind {
     /// Whether a differing hit patches (a variant's or a setup's) rather than staying verbatim in the
     /// namespace: the binds that always carried per-surface values (springs, dampers, brakes, bars, the
-    /// setup's geometry choices, the diffs' locks), and the body values a surface file restates (mass,
+    /// setup's geometry choices, the diffs' locks, the fitted tyres), and the body values a surface file restates (mass,
     /// centre of gravity, inertia, each corner's unsprung mass): the boot loads the surface file after
     /// the common file, so what runs on a surface is the surface file's value where it states one
     /// (`notes/car-model.md`). Every other bind claims only the base value's hits, as the format did
@@ -211,6 +236,11 @@ impl Bind {
             Mass | Inertia
                 | Cg
                 | CornerMass(_)
+                | TyreCarcass(_)
+                | TreadDepth(_)
+                | TreadWidth(_)
+                | HubOffset(_)
+                | TyreVertical(_)
                 | BrakeRadius(_)
                 | BrakePiston(_)
                 | BrakePressure(_)
@@ -467,6 +497,22 @@ const BODY: &[&str] = &["CAR_ROOT"];
 const SETUP_CAR: &[&str] = &["CarSetup", "Car"];
 const SETUP_DRIVE: &[&str] = &["CarSetup", "Drive"];
 
+impl Bind {
+    /// The diff (centre, front, rear) whose lock this is.
+    pub fn lock_of(self) -> Option<usize> {
+        match self {
+            Bind::LockPower(g) | Bind::LockCoast(g) => Some(g),
+            _ => None,
+        }
+    }
+}
+
+/// The diff whose lock range the options key `stem` states.
+pub fn lock_range_of(stem: &str) -> Option<usize> {
+    let name = stem.strip_suffix("DiffMapLockPct")?;
+    ["Center", "Front", "Rear"].iter().position(|n| *n == name)
+}
+
 /// A mapped diff's lock maps: the pedal maps are 11 knots evenly over 0..1, the speed map's knots are
 /// at its velocity keys.
 #[derive(Clone, Copy)]
@@ -556,8 +602,7 @@ pub fn slots() -> Vec<Slot> {
     }
     // The fitted wheel's size, per axle: the carcass radius and tread depth whose sum is the tyre's outer
     // radius (derived at import, `derive::fill_parts`), and the tread width, from each wheel's Tyre block
-    // in the surface files. Claimed at the tarmac values (these binds are not layered): a surface whose
-    // wheel block differs keeps its text in the namespace, so the round trip stays lossless.
+    // in the surface files. The base is tarmac. Each other fit belongs to its surface variant.
     for a in 0..2 {
         let lower = ["front", "rear"][a];
         let sites = |key: &str| -> Vec<Site> {
@@ -573,7 +618,7 @@ pub fn slots() -> Vec<Slot> {
         add(format!("tyres.{lower}.tread_width"), TreadWidth(a), Conv::Id, sites("TreadWidth_NGP"));
         add(format!("tyres.{lower}.hub_offset"), HubOffset(a), Conv::Id, sites("HubOffset_NGP"));
         // The tyre's vertical stiffness, N/m (the wheel state's spring NGP's car init takes over the preset's,
-        // `rbr_tyre::pack`); no RSF pack states it.
+        // the retired `rbr_tyre::pack`); no RSF pack states it.
         add(
             format!("tyres.{lower}.vertical_stiffness"),
             TyreVertical(a),

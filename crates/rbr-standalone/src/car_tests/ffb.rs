@@ -1,8 +1,8 @@
 //! `--car-tests --ct-tests ffb` (measurement tooling, `notes/physical-car.md` "Force feedback, three physics"): the
-//! wheel force of each pack car under NGP, the experimental profile and our physical car on the same pad schedules.
+//! wheel force of each pack car under NGP and our physical car on the same pad schedules.
 //! One CSV per car, physics and schedule in `OUT/ffb/`, one row per step: the control, the torque before NGP's curve
 //! (NGP's own filtered torque, or ours from `Car::steering`), the same torque rebuilt from the front tyres as the
-//! viewer's "from the tyres" model reads it (`rbr_ffb::tyre_ffb::Levers`, NGP's cars only), the force through NGP's
+//! viewer's "from the tyres" model reads it (`crate::ngp_ffb::Levers`, NGP's cars only), the force through NGP's
 //! curve at the car's sensitivity, and the state they answer (speed, lateral g, yaw rate, front slip angles and
 //! loads). Nothing here steps or writes the physics differently from the other closeness tests.
 //!
@@ -20,7 +20,6 @@ use super::{bench_stage_world, boot_ngp, place_physical, prepare_tyres, Entry, N
 use crate::args::Args;
 use crate::physics::ngp_car::NgpCar;
 use crate::physics::physical::{build_physical_car, Rest};
-use crate::profile::Profile;
 use crate::stage::StageData;
 
 /// The pad schedules: the manoeuvre text of `--manoeuvre` (kind, km/h, amplitude, extra) and the file's name. The
@@ -51,7 +50,6 @@ pub(super) fn run(
     data: &Data,
     stage: &StageData,
     entries: &[Entry],
-    tables: Option<&'static rbr_formats::ngp::Tables>,
     out_dir: &Path,
 ) -> Result<(), String> {
     let dir = out_dir.join("ffb");
@@ -69,9 +67,9 @@ pub(super) fn run(
     for entry in entries {
         let key = entry.name.replace([' ', '/'], "_");
         let mut plane: Option<(PadPlane, rerbr_car_contract::CarPose, f32)> = None;
-        for (label, profile) in [("ngp", Profile::NGP), ("experimental", Profile::EXPERIMENTAL)] {
+        for label in ["ngp"] {
             eprintln!("ffb: {} {label}", entry.name);
-            let (mut ngp, snapshot) = boot_ngp(args, data, stage, entry, clutch_help, profile)?;
+            let (mut ngp, snapshot) = boot_ngp(args, data, stage, entry, clutch_help)?;
             let mut no_world = NoWorld;
             ngp.reset(&snapshot);
             let start = ngp.pose();
@@ -85,7 +83,10 @@ pub(super) fn run(
                 let tag = tag.ok_or("the pad's surface: no wheel on the ground")?;
                 let z = hit.as_ref().map_or(0.0, |h| h.point[2]);
                 let soil = hit.map_or(0.0, |h| h.soil_depth);
-                let s = rbr_physics::step::read::StageWorld::new(ngp.runner()).surface(tag);
+                let s = {
+                    let handle = ngp.runner().world_handle();
+                    rbr_world::StageWorld::new(&handle).surface(tag)
+                };
                 plane = Some((PadPlane { z, surface: s, tag, soil }, start, z));
             }
             ngp.keep_steer_torques();
@@ -93,7 +94,7 @@ pub(super) fn run(
             for (name, text) in SCHEDULES.into_iter().filter(|(name, _)| want(name)) {
                 ngp.reset(&snapshot);
                 ngp.keep_steer_torques();
-                let levers = rbr_ffb::tyre_ffb::Levers::default();
+                let levers = crate::ngp_ffb::Levers::default();
                 let csv = drive(&mut ngp, &mut no_world, dt, man(text)?, &mut ngp_after(dt, &levers));
                 write(&dir, &format!("{key}-{label}-{surface}-{name}.csv"), &csv)?;
             }
@@ -102,14 +103,13 @@ pub(super) fn run(
             }
             ngp.reset(&snapshot);
             ngp.keep_steer_torques();
-            let levers = rbr_ffb::tyre_ffb::Levers::default();
+            let levers = crate::ngp_ffb::Levers::default();
             let csv = rest(&mut ngp, &mut no_world, dt, &mut ngp_after(dt, &levers));
             write(&dir, &format!("{key}-{label}-{surface}-rest.csv"), &csv)?;
         }
         let Some((plane, start, ground_z)) = plane else { continue };
         eprintln!("ffb: {} physical ({tyre}, step {physical_dt})", entry.name);
-        let prepared =
-            prepare_tyres(&entry.spec, tables, &entry.files, &entry.name, &tyre, &format!("{surface}.lsp"), kind)?;
+        let prepared = prepare_tyres(&entry.spec, &tyre, &format!("{surface}.lsp"), kind)?;
         let sens = Rest::of(&entry.spec, surface, [100; 3]).sensitivity;
         let fresh = || -> Result<(rerbr_car_physics::Car, PadPlane), String> {
             let mut car = build_physical_car(&entry.spec, &prepared, &engine, surface, None)?;
@@ -169,7 +169,11 @@ fn row<C: CarPhysics>(out: &mut String, car: &C, before: &mut Option<[f32; 3]>, 
     *before = Some(pose.velocity);
     let f = pose.forward();
     let [vx, vy, _] = pose.velocity;
-    let beta = if vx.hypot(vy) < 0.5 { 0.0 } else { (f[0] * vy - f[1] * vx).atan2(f[0] * vx + f[1] * vy).to_degrees() };
+    let beta = if libm::hypotf(vx, vy) < 0.5 {
+        0.0
+    } else {
+        libm::atan2f(f[0] * vy - f[1] * vx, f[0] * vx + f[1] * vy).to_degrees()
+    };
     let wheels = car.wheels();
     let opt = |x: Option<f32>| x.map_or(String::new(), |x| format!("{x:.4}"));
     let _ = writeln!(
@@ -245,13 +249,13 @@ fn drive<C: CarPhysics>(
         let pose = car.pose();
         let f = pose.forward();
         let [vx, vy, _] = pose.velocity;
-        let beta = if pose.speed() > 3.0 && vx.hypot(vy) > 0.5 {
-            (f[0] * vy - f[1] * vx).atan2(f[0] * vx + f[1] * vy).abs()
+        let beta = if pose.speed() > 3.0 && libm::hypotf(vx, vy) > 0.5 {
+            libm::atan2f(f[0] * vy - f[1] * vx, f[0] * vx + f[1] * vy).abs()
         } else {
             0.0
         };
         spun = if beta > 60.0f32.to_radians() { spun + f64::from(dt) } else { 0.0 };
-        let off = (pose.position[0] - start[0]).hypot(pose.position[1] - start[1]);
+        let off = libm::hypotf(pose.position[0] - start[0], pose.position[1] - start[1]);
         if spun > 1.0 || off > 1200.0 {
             break;
         }
@@ -265,8 +269,11 @@ fn rest<C: CarPhysics>(car: &mut C, world: &mut dyn WorldQuery, dt: f32, after: 
     let mut before = None;
     for k in 0..(f64::from(REST_RUN) / f64::from(dt)) as usize {
         let t = k as f32 * dt;
-        let wave =
-            if t < REST_STILL { 0.0 } else { REST_AMP * (std::f32::consts::TAU * REST_HZ * (t - REST_STILL)).sin() };
+        let wave = if t < REST_STILL {
+            0.0
+        } else {
+            REST_AMP * libm::sinf(std::f32::consts::TAU * REST_HZ * (t - REST_STILL))
+        };
         let control = CarControl { brake: 1.0, steering: -wave, ..Default::default() };
         car.step(dt, &control, world);
         after(car, &mut out, &control, t, f64::from(t), &mut before);
@@ -276,7 +283,7 @@ fn rest<C: CarPhysics>(car: &mut C, world: &mut dyn WorldQuery, dt: f32, after: 
 
 fn ngp_after<'a>(
     dt: f32,
-    levers: &'a rbr_ffb::tyre_ffb::Levers,
+    levers: &'a crate::ngp_ffb::Levers,
 ) -> impl FnMut(&NgpCar, &mut String, &CarControl, f32, f64, &mut Option<[f32; 3]>) + 'a {
     move |car, out, control, since, t, before| {
         let runner = car.runner();
@@ -286,7 +293,7 @@ fn ngp_after<'a>(
         let scratches = rbr_physics::step::read::replay_scratches(runner);
         let alpha = std::array::from_fn(|k| {
             let [lat, long, _] = scratches[k].contact_velocity;
-            lat.atan2(long.abs()).abs()
+            libm::atan2f(lat, long.abs()).abs()
         });
         let sens = rbr_physics::step::read::ffb_inputs(runner).max_torque;
         let r = Row {
@@ -295,7 +302,7 @@ fn ngp_after<'a>(
             control,
             torque,
             tyres: Some(tyres),
-            pneu: Some(rbr_ffb::tyre_ffb::torque(runner, 0.0)),
+            pneu: Some(crate::ngp_ffb::torque(runner, 0.0)),
             force: rbr_physics::step::read::ffb_force(runner, torque),
             force_tyres: Some(rbr_physics::step::read::ffb_force(runner, tyres)),
             sens,
@@ -314,7 +321,7 @@ fn physical_after<'a>(
     move |car, out, control, since, t, before| {
         let torque = car.steering().steering_torque;
         let wheels = car.wheels();
-        let alpha = std::array::from_fn(|k| wheels[k].lateral_slip.atan().abs());
+        let alpha = std::array::from_fn(|k| libm::atanf(wheels[k].lateral_slip).abs());
         let r = Row {
             t,
             since,

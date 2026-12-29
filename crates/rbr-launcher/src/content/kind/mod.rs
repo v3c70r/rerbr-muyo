@@ -10,13 +10,13 @@ use crate::archive::within;
 use crate::job::{Progress, Report};
 
 pub mod ac;
-pub mod ac_car;
 pub mod btb;
 pub mod car;
 pub mod classic;
 pub mod codriver;
 pub mod disc;
 pub mod ngp;
+pub mod pack;
 pub mod skin;
 pub mod unknown;
 
@@ -52,8 +52,8 @@ pub struct Known {
     pub numbers: Vec<u32>,
     /// The cars a skin can dress.
     pub cars: Vec<skin::Target>,
-    /// The folders of NGP physics packs an Assetto Corsa car's physics is learnt from (RallySimFans', the added cars').
-    pub packs: Vec<std::path::PathBuf>,
+    /// The cars a sound can be for.
+    pub sounds: Vec<crate::car_sounds::Target>,
 }
 
 /// What a kind needs to add: the player's folder, what is listed, the progress report and the cancel flag.
@@ -96,9 +96,20 @@ pub trait Kind: Sync {
     }
 }
 
+/// File endings that are never copied from a stage or a pack.
+const PROGRAMS: [&str; 9] = ["exe", "dll", "msi", "bat", "cmd", "com", "scr", "sh", "so"];
+
+/// Whether `name` ends as one of [`PROGRAMS`].
+pub fn program(name: &str) -> bool {
+    ends_in(name, &PROGRAMS)
+}
+
+fn ends_in(name: &str, endings: &[&str]) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, e)| endings.iter().any(|s| e.eq_ignore_ascii_case(s)))
+}
+
 /// The entries below `dir` whose file ending is not in `skipped` (ignoring case).
 fn wanted<'a>(src: &'a dyn Source, dir: &[String], skipped: &[&str]) -> Vec<&'a Entry> {
-    let skip =
-        |name: &String| name.rsplit_once('.').is_some_and(|(_, e)| skipped.iter().any(|s| e.eq_ignore_ascii_case(s)));
+    let skip = |name: &String| ends_in(name, skipped);
     src.entries().iter().filter(|e| within(&e.path, dir) && !e.path.last().is_some_and(skip)).collect()
 }

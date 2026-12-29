@@ -4,6 +4,9 @@
 //! the game through a statically linked minizip `unzip.c`. See
 //! `notes/formats.md` "Archives".
 //!
+//! What every reader is made of, here and in the other crates: `le` (little-endian reads that cannot panic), `ini`
+//! and `rbz` (an archive's entry).
+//!
 //! Car data: `Cars/Cars.ini` (`cars`), the car `.ini` format (`ini`) and its part sections and
 //! materials (`car_parts`). See `notes/formats.md` "Cars". Car models (`Cars/<CAR>/<car>.sgc`): `sgc`, see
 //! `notes/formats.md` "Car models"; CHELALIC archives and repair data are also covered.
@@ -55,6 +58,10 @@
 //! `saves` reads and writes the game's own save files: the encrypted profile (`pf<name>.rbr`) with the championship
 //! season inside it, and the records table (`pfresult.rst`); see `notes/formats.md` "Saves and times".
 
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: damage::Capped = damage::Capped;
+
 pub mod ai_ini;
 pub mod arp;
 pub mod audio;
@@ -65,8 +72,8 @@ pub mod car_parts;
 pub mod car_specs;
 pub mod cars;
 pub mod col;
-#[cfg(test)]
-mod damage;
+#[cfg(any(test, feature = "fixture"))]
+pub mod damage;
 pub mod dat;
 pub mod data;
 pub mod dds;
@@ -82,7 +89,7 @@ pub mod ini;
 pub mod installshield;
 pub mod iso9660;
 pub mod lbs;
-mod le;
+pub mod le;
 pub mod lsp;
 pub mod lsp_keys;
 pub mod lsp_keys_ngp;

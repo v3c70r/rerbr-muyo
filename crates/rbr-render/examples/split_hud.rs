@@ -1,5 +1,5 @@
 //! Captures the split panel (`rbr_render::hud::splits`) over the stage: `split_hud <out-dir>` writes `split.png` (split 1
-//! passed 3 s of stage time ago) and `finish.png` (the finish panel). The numbers are the tanner-corolla boot's
+//! passed 3 s of stage time ago) and `finish.png` (the stage's result). The numbers are the tanner-corolla boot's
 //! (`rbr-standalone --boot --recording drive-tanner-corolla.bin --stage track-54_E --steps 40000`): splits 87.02 s and
 //! 169.24 s against 57.00 s and 119.00 s, the finish at 257.68 s with 10 s of penalties, against 185.00 s. The records
 //! are typed in here, not read from a live process; the stage behind them is drawn with an identity camera.
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use glam::Mat4;
 use rbr_formats::data::Data;
-use rbr_recording::hud::RaceHud;
+use rbr_recording::race::RaceHud;
 use rbr_recording::splits::{Mark, Split, Splits, Standing, Verdict};
 use rbr_render::hud::{stock, Overlay, Readout};
 use rbr_render::renderer::{self, Renderer};
@@ -21,11 +21,12 @@ const SIZE: (u32, u32) = (1280, 720);
 const FINISH: f32 = 257.68;
 const PENALTIES: f32 = 10.0;
 
-/// The record after split 1, or after the finish when `finished`.
+/// The record after split 1, or at the stage's end when `finished`.
 fn record(elapsed: f32, finished: bool) -> Splits {
     let second = finished.then_some(169.24);
     Splits {
         finished,
+        over: finished,
         elapsed,
         race_time: FINISH,
         penalties: PENALTIES,

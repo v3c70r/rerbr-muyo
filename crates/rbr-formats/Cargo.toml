@@ -1,5 +1,6 @@
 [package]
 name = "rbr-formats"
+autotests = false
 version = "0.1.0"
 edition = "2021"
 description = "Readers for Richard Burns Rally (2004) data file formats"
@@ -14,10 +15,6 @@ name = "stage-info"
 path = "src/bin/stage_info.rs"
 
 [[bin]]
-name = "rsf-settings"
-path = "src/bin/rsf_settings.rs"
-
-[[bin]]
 name = "ngp-compat"
 path = "src/bin/ngp_compat.rs"
 
@@ -26,8 +23,8 @@ name = "rbr_formats"
 path = "src/lib.rs"
 
 [features]
-# Builders of small disc images and cabinets for tests (`iso9660::fixture`, `installshield::fixture`): this crate's
-# tests and the launcher's.
+# For tests, here and in the crates above: builders of small disc images and cabinets (`iso9660::fixture`,
+# `installshield::fixture`) and the damaged-input loop (`damage`).
 fixture = []
 
 [dependencies]
@@ -35,3 +32,6 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
 sha2 = "0.10"
 zip = { version = "9.0.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[[test]]
+name = "all"

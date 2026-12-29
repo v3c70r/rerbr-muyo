@@ -5,13 +5,17 @@ mod solve;
 use super::clutch::bite_fraction;
 use super::heat::{self, Cooling, EngineHeat};
 use super::shift::{Shift, ShiftInputs};
-use super::{DrivePath, Driveline};
+use super::Driveline;
+use crate::air::Air;
 use crate::defaults;
 use rerbr_car_contract::CarControl;
+use solve::Crank;
 
 /// The driveline's dynamic state.
 pub struct DriveState {
     pub gear: i32,
+    /// The crank's speed, rad/s; negative while the wheels turn a dead engine backwards through the clutch (a car rolling
+    /// against its gear). The car's read gives that as a stopped engine, 0.
     pub engine_speed: f32,
     /// Engagement applied this step (pedal and shift combined), for the read.
     pub clutch_engagement: f32,
@@ -20,8 +24,9 @@ pub struct DriveState {
     /// The clutch's transmitted crank torque this step, N·m (positive engine-to-wheels), for the read.
     pub clutch_torque: f32,
     /// The engine fires. It stops when the clutch drags it under [`defaults::STALL_SPEED_FRACTION`] of idle, and
-    /// starts again only on the player's ignition (the starter: [`DriveState::step`]); no restart without it. A
-    /// dead engine passes no drive and no idle hold, only its own braking (`DriveState::step`).
+    /// starts again when it is turned over: by the player's ignition (the starter: [`DriveState::step`]) or by the
+    /// wheels, over [`defaults::PUSH_START_FRACTION`] of idle. A dead engine passes no drive and no idle hold, only
+    /// its own braking (`DriveState::step`).
     pub running: bool,
     /// The starter turned a dead engine over this step, for the read.
     pub cranking: bool,
@@ -29,12 +34,18 @@ pub struct DriveState {
     ignition_held: f32,
     /// The work the brakes dissipated in the last step, J per wheel.
     brake_work: [f32; 4],
+    /// The torque the brakes took from the wheels in the last step, N m per wheel.
+    brake_torque: [f32; 4],
+    /// The speeds of the axle differentials' ends after the last step, rad/s ([`DriveState::ends`]).
+    ends: [f32; 4],
     /// A shift in progress.
     shift: Option<Shift>,
     /// The engine model the run chose, stepped once per step with this step's inputs.
     engine: Box<dyn rbr_engine::Model>,
     /// The coolant and oil's heat, and what the cooling parts' damage and an overheat do ([`heat`]).
     heat: EngineHeat,
+    /// The air the engine breathes and its cooling gives its heat to ([`DriveState::set_air`]).
+    air: Air,
 }
 
 impl std::fmt::Debug for DriveState {
@@ -56,15 +67,18 @@ struct Pedals {
     hand: f32,
 }
 
-/// What `DriveState::step` is given, with the pedals and each driven wheel's share of the shaft torque derived from
+/// What `DriveState::step` is given, with the pedals, the drive's split and the differentials' ends derived from
 /// it: the facts every stage reads and none changes.
 struct Step<'a> {
     d: &'a Driveline,
     dt: f32,
     control: &'a CarControl,
     pedals: Pedals,
-    path: DrivePath,
+    /// The share of the drive that goes to the rear axle.
+    rear: f64,
     spins: &'a [f32; 4],
+    /// The speeds of the axle differentials' ends ([`DriveState::ends`]).
+    ends: [f32; 4],
     wheel_inertias: &'a [f32; 4],
     forward_forces: &'a [f32; 4],
     rolling_moments: &'a [f32; 4],
@@ -97,10 +111,18 @@ impl DriveState {
             cranking: false,
             ignition_held: 0.0,
             brake_work: [0.0; 4],
+            brake_torque: [0.0; 4],
+            ends: [0.0; 4],
             shift: None,
             engine,
             heat: EngineHeat::new(heat::Params::for_power(peak_power)),
+            air: Air::default(),
         }
+    }
+
+    /// The air from now on.
+    pub fn set_air(&mut self, air: Air) {
+        self.air = air;
     }
 
     /// The engine's heat state.
@@ -137,6 +159,18 @@ impl DriveState {
         self.brake_work
     }
 
+    /// The mean torque each brake took from its wheel in the last step, N m, positive from a wheel rolling forward (as
+    /// [`DriveState::brake_work`]'s order).
+    pub(crate) fn brake_torque(&self) -> [f32; 4] {
+        self.brake_torque
+    }
+
+    /// The speeds of the axle differentials' ends, rad/s: the wheels' `spins`, and where a driven wheel's shaft is gone
+    /// its stub's, which has turned by itself since it broke.
+    pub(crate) fn ends(&self, d: &Driveline, spins: &[f32; 4]) -> [f32; 4] {
+        std::array::from_fn(|i| if d.stub(i) { self.ends[i] } else { spins[i] })
+    }
+
     pub fn place(&mut self, idle_rad_s: f32) {
         self.gear = 0;
         self.engine_speed = idle_rad_s;
@@ -144,6 +178,8 @@ impl DriveState {
         self.throttle = 0.0;
         self.clutch_torque = 0.0;
         self.brake_work = [0.0; 4];
+        self.brake_torque = [0.0; 4];
+        self.ends = [0.0; 4];
         self.running = true;
         self.cranking = false;
         self.ignition_held = 0.0;
@@ -182,8 +218,9 @@ impl DriveState {
                 brake: control.brake.clamp(0.0, 1.0),
                 hand: control.handbrake.clamp(0.0, 1.0),
             },
-            path: d.path(),
+            rear: d.rear_share(),
             spins,
+            ends: self.ends(d, spins),
             wheel_inertias,
             forward_forces,
             rolling_moments,
@@ -202,19 +239,24 @@ impl DriveState {
             (self.running, self.cranking) = (false, false);
         }
         let cranking = cranking && !dead;
-        let engine_pred = self.step_engine(&cx, &shift, cranking);
-        let mut result = cx.solve(gearing.ratio, engine_pred, shift.factor);
+        let crank = self.step_engine(&cx, &shift, cranking);
+        let mut result = cx.solve(gearing.ratio, crank, shift.factor);
         // A dropped gear removes the clutch impulse and any lock it induced.
         // Re-solve from the same free motion without advancing the engine twice.
         if gearing.in_gear && result.torque.abs() > d.fx.gearbox_limit {
             (self.gear, self.shift) = (0, None);
-            result = cx.solve(0.0, engine_pred, 0.0);
+            result = cx.solve(0.0, crank, 0.0);
         }
         self.engine_speed = result.engine;
         self.clutch_torque = result.torque;
         self.brake_work = result.brake_work;
+        self.brake_torque = result.brake_torque;
+        self.ends = result.ends;
         if !gearing.free && self.gear != 0 && self.engine_speed < d.idle_rad_s * defaults::STALL_SPEED_FRACTION {
             self.running = false;
+        } else if !dead && self.engine_speed > d.idle_rad_s * defaults::PUSH_START_FRACTION {
+            // Only the wheels turn a dead engine this fast (the starter's catch is slower): a push start.
+            self.running = true;
         }
         result.spins
     }
@@ -231,7 +273,7 @@ impl DriveState {
     fn run_shift(&mut self, cx: &Step) -> ShiftInputs {
         let pedal_throttle = cx.pedals.throttle;
         let Some(shift) = self.shift.take() else { return ShiftInputs::none(pedal_throttle) };
-        let blip = shift.blip(cx.d, cx.d.shaft_speed(cx.spins), self.engine_speed);
+        let blip = shift.blip(cx.d, cx.d.shaft_speed(&cx.ends), self.engine_speed);
         let step = shift.advance(cx.dt, pedal_throttle, blip);
         self.shift = step.next;
         if let Some(gear) = step.gear {
@@ -278,10 +320,10 @@ impl DriveState {
     }
 
     /// The engine: the chosen model's net crank torque, without the clutch's reaction yet (the clutch
-    /// impulse takes it), and the crank speed it predicts. The model's inputs are this step's plain facts: the throttle and
-    /// shift state the phases decided, a standard atmosphere, no damage or extra friction,
-    /// and stalled only at a standstill (the plain flag).
-    fn step_engine(&mut self, cx: &Step, shift: &ShiftInputs, cranking: bool) -> f32 {
+    /// impulse takes it), and the crank it leaves the clutch. The model's inputs are this step's plain facts: the
+    /// throttle and shift state the phases decided, the air at the car, no damage or extra
+    /// friction, and stalled only at a standstill (the plain flag).
+    fn step_engine(&mut self, cx: &Step, shift: &ShiftInputs, cranking: bool) -> Crank {
         let (d, dt) = (cx.d, cx.dt);
         let running = self.running;
         let engine_torque = self.engine.torque(&rbr_engine::Inputs {
@@ -293,37 +335,49 @@ impl DriveState {
             shift_cut: shift.cut,
             // The overheated engine's derate, the starved crank's friction and the oil's temperature ([`heat`]).
             damage: self.heat.derate(),
-            pressure: defaults::AIR_PRESSURE,
-            temperature: defaults::AIR_TEMPERATURE,
+            pressure: self.air.pressure,
+            temperature: self.air.temperature,
             friction: self.heat.starved_friction(d.peak_torque),
             stalled: !running,
             engine_temperature: self.heat.oil(),
         });
         self.step_heat(cx, engine_torque);
-        // A dead engine has no idle hold and no drive: its own braking is all it passes (the model's idle valve
-        // would otherwise lift it again, with the throttle shut, on any clutch state).
-        let engine_torque = if running { engine_torque } else { engine_torque.min(0.0) };
+        if running {
+            let speed = (self.engine_speed + engine_torque / d.engine_inertia * dt).max(0.0);
+            return Crank { speed, drag: 0.0 };
+        }
+        // A dead engine has no idle hold and no drive: its own friction and pumping are all it passes, against whichever
+        // way it turns. Standing it holds up to the model's breakaway torque, which is gone once it turns over.
+        let turning = (-engine_torque * self.engine_speed.signum()).max(0.0);
         // The starter's torque, while it turns the dead engine over to cranking speed (an engine that does not fire
-        // below it, as `realistic` does not under 150 rpm, would stay at rest without it).
-        let engine_torque =
-            if cranking { engine_torque + defaults::STARTER_TORQUE_FRACTION * d.peak_torque } else { engine_torque };
-        (self.engine_speed + engine_torque / d.engine_inertia * dt).max(0.0)
+        // below it, as `realistic` does not under 150 rpm, would stay at rest without it); it is what is left over the
+        // breakaway torque.
+        if cranking {
+            let starter = defaults::STARTER_TORQUE_FRACTION * d.peak_torque;
+            return Crank { speed: self.engine_speed + starter / d.engine_inertia * dt, drag: turning };
+        }
+        let standing = (1.0 - self.engine_speed.abs() / defaults::BREAKAWAY_SPEED).max(0.0);
+        let drag = turning + (self.engine.breakaway() - turning).max(0.0) * standing;
+        Crank { speed: self.engine_speed, drag }
     }
 
-    /// The heat of this step's engine: the fuel's energy flow the model gives (a model with no fuel accounting, as the
-    /// curve engine, which reports no air pressure either, is its brake power at [`heat::BRAKE_EFFICIENCY`]), the net
-    /// crank power, the car's speed.
+    /// The heat of this step's engine: the energy flow of the fuel that fires in the cylinders (what a cut leaves unburnt
+    /// takes its energy out with the exhaust; a model with no fuel accounting, as the curve engine, which reports no air
+    /// pressure either, is its brake power at [`heat::BRAKE_EFFICIENCY`]), the net crank power, the car's speed.
     fn step_heat(&mut self, cx: &Step, engine_torque: f32) {
         let power = engine_torque * self.engine_speed;
         let model = self.engine.telemetry();
-        let fuel_power =
-            if model.air_pressure > 0.0 { model.fuel_power } else { power.max(0.0) / heat::BRAKE_EFFICIENCY };
+        let fuel_power = if model.air_pressure > 0.0 {
+            model.fuel_power * (1.0 - model.cut)
+        } else {
+            power.max(0.0) / heat::BRAKE_EFFICIENCY
+        };
         self.heat.step(&heat::Inputs {
             dt: cx.dt,
             fuel_power: if self.running { fuel_power } else { 0.0 },
             power,
             speed: cx.body_speed.abs(),
-            air: defaults::AIR_TEMPERATURE,
+            air: self.air.temperature,
             speed_ratio: self.engine_speed / cx.d.rev_limit_rad_s,
         });
     }
@@ -389,6 +443,49 @@ mod tests {
         s
     }
 
+    /// The engine alone in neutral on a steady pedal, on the `realistic` model.
+    fn free_engine(d: &Driveline) -> DriveState {
+        let mut s = DriveState::new(rbr_engine::model("realistic", &d.engine_params).unwrap().unwrap(), d.peak_power());
+        s.engine_speed = d.idle_rad_s;
+        s
+    }
+
+    #[test]
+    fn an_engine_held_on_its_limiter_is_heated_by_the_fuel_it_burns() {
+        // Flat out in neutral the limiter leaves most of the fuel unburnt: a minute of it standing still keeps the
+        // coolant under its boiling point and the engine at full torque.
+        let d = test_driveline();
+        let mut s = free_engine(&d);
+        let mut spins = [0.0f32; 4];
+        for _ in 0..(60.0 * 720.0) as usize {
+            step_drive(&mut s, &d, 1.0 / 720.0, &CarControl { throttle: 1.0, ..CarControl::default() }, &mut spins);
+        }
+        assert!(s.engine_speed > 0.9 * d.rev_limit_rad_s, "not on the limiter: {} rad/s", s.engine_speed);
+        assert!(s.heat.coolant() < 378.0 && s.heat.derate() > 0.99, "coolant {} K", s.heat.coolant());
+    }
+
+    #[test]
+    fn a_car_makes_the_torque_curve_its_spec_states() {
+        // Flat out on a flywheel so heavy that it stays about at a knot of the curve: what it gains in a quarter second
+        // is the net torque.
+        let mut d = test_driveline();
+        d.engine_inertia = 100.0;
+        for (omega, share) in d.engine_params.torque_knots[2..4].iter().copied() {
+            let mut s = free_engine(&d);
+            let mut run = |seconds: f32| {
+                s.engine_speed = omega;
+                for _ in 0..(seconds * 720.0) as usize {
+                    let c = CarControl { throttle: 1.0, ..CarControl::default() };
+                    step_drive(&mut s, &d, 1.0 / 720.0, &c, &mut [0.0; 4]);
+                }
+                (s.engine_speed - omega) * d.engine_inertia / seconds
+            };
+            run(1.0);
+            let (torque, stated) = (run(0.25), share * d.peak_torque);
+            assert!((torque / stated - 1.0).abs() < 0.005, "{torque} N m at {omega} rad/s, the spec states {stated}");
+        }
+    }
+
     fn step_drive(s: &mut DriveState, d: &Driveline, dt: f32, c: &CarControl, spins: &mut [f32; 4]) -> f32 {
         let body = spins.iter().map(|w| w * 0.31).sum::<f32>() / 4.0;
         *spins = s.step(d, dt, c, spins, &[1.0; 4], &[0.0; 4], &[0.0; 4], &[0.31; 4], &[0.0; 4], 0.0, body);
@@ -417,6 +514,50 @@ mod tests {
                 "lost {lost} J, the engine alone absorbs {}",
                 braking * omega * dt
             );
+        }
+    }
+
+    /// First gear on a dead engine for a second, each wheel pushed by `force` N at the road (positive holds the car
+    /// back, so turns the wheels backwards): the wheels' and the crank's speeds after it.
+    fn parked(force: f32, dt: f32) -> ([f32; 4], f32) {
+        let d = test_driveline();
+        let mut s = test_state(&d, 1, 0.0);
+        s.running = false;
+        let mut spins = [0.0f32; 4];
+        for _ in 0..(1.0 / dt) as usize {
+            let c = CarControl::default();
+            spins = s.step(&d, dt, &c, &spins, &[1.0; 4], &[force; 4], &[0.0; 4], &[0.31; 4], &[0.0; 4], 0.0, 0.0);
+        }
+        (spins, s.engine_speed)
+    }
+
+    #[test]
+    fn a_dead_engine_in_gear_holds_the_car_up_to_its_breakaway_torque_either_way() {
+        // The curve engine holds 0.25 x 400 = 100 N m at the crank; in first (12.8 to 1) through gears that lose a tenth
+        // on the way to it, 100 x 12.8 / 0.9 = 1422 N m over the wheels: 1147 N on each of the four at 0.31 m.
+        for dt in [1.0 / 720.0, 0.007] {
+            for sign in [-1.0f32, 1.0] {
+                let (spins, engine) = parked(1100.0 * sign, dt);
+                assert!(spins.iter().all(|w| w.abs() < 1e-6) && engine.abs() < 1e-5, "{sign} at {dt}: {spins:?}");
+                let (spins, engine) = parked(1200.0 * sign, dt);
+                assert!(spins.iter().all(|w| w * sign < -1.0), "{sign} at {dt}: still held at {spins:?}");
+                assert!((engine / (12.8 * spins[0]) - 1.0).abs() < 1e-3, "the crank left the wheels: {engine}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gears_lose_torque_on_the_side_the_power_comes_from() {
+        // Free wheels at 5 rad/s in first against a crank at 300 rad/s, the clutch slipping: rolling forward the wheels
+        // get 0.9 of the clutch's torque times the ratio, rolling back (they turn the gears against it) 1/0.9 of it.
+        let d = test_driveline();
+        let (ratio, dt) = (d.ratio(1), 1.0 / 720.0);
+        for (spin, share) in [(5.0f32, 0.9f32), (-5.0, 1.0 / 0.9)] {
+            let mut s = test_state(&d, 1, 300.0);
+            let mut spins = [spin; 4];
+            step_drive(&mut s, &d, dt, &CarControl { throttle: 1.0, ..CarControl::default() }, &mut spins);
+            let got = spins.iter().map(|w| (w - spin) / dt).sum::<f32>();
+            assert!((got / (s.clutch_torque * ratio) - share).abs() < 1e-3, "at {spin}: {got} N m");
         }
     }
 
@@ -453,6 +594,8 @@ mod tests {
 
     #[test]
     fn the_clutch_locks_under_load_and_holds_at_both_steps() {
+        // Rad/s of slip at the crank under which the clutch counts as locked.
+        const LOCKED: f32 = 3.0;
         // Stability check: the lock must arrive and hold (slip inside the band, no chatter) at the
         // 1/720 s game step and at the 7 ms test step, engine driving free wheels from a slip.
         for dt in [1.0 / 720.0, 0.007] {
@@ -464,7 +607,7 @@ mod tests {
             for step in 0..(3.0 / dt) as usize {
                 step_drive(&mut s, &d, dt, &c, &mut spins);
                 let input = spins.iter().sum::<f32>() / 4.0 * d.ratio(1);
-                if (s.engine_speed - input).abs() <= defaults::CLUTCH_STICK_BAND_RAD_S {
+                if (s.engine_speed - input).abs() <= LOCKED {
                     locked_at.get_or_insert(step);
                 } else if locked_at.is_some() {
                     panic!("dt {dt}: lock lost at step {step}, slip {}", s.engine_speed - input);
@@ -688,31 +831,18 @@ mod tests {
     }
 
     #[test]
-    fn a_car_with_no_torque_path_leaves_the_engine_free() {
-        // All the torque split to the rear axle and both rear shafts gone: the live front wheels
-        // carry no share, so no wheel takes drive and the clutch passes nothing (the engine loses
-        // only its own braking this step, a fraction of a rad/s, not a capacity's worth).
+    fn an_engine_in_gear_with_no_shafts_left_turns_only_their_stubs() {
+        // All the torque split to the rear axle and both rear shafts gone: no wheel changes, and the engine loses only
+        // its own braking this step and what brings the stubs to its speed, a fraction of a rad/s.
         let mut d = test_driveline();
         d.rear_split = 1.0;
         d.fx.shaft_gone = [false, false, true, true];
         let mut s = test_state(&d, 1, 300.0);
-        let spins = [20.0, 20.0, 99.0, 99.0];
-        let out = s.step(
-            &d,
-            1.0 / 720.0,
-            &CarControl::default(),
-            &spins,
-            &[1.0; 4],
-            &[0.0; 4],
-            &[0.0; 4],
-            &[0.31; 4],
-            &[0.0; 4],
-            0.0,
-            6.2,
-        );
-        assert_eq!(s.clutch_torque, 0.0);
-        assert_eq!(out, spins);
-        assert!(s.engine_speed > 299.0, "engine {} dragged by a drive that reaches no wheel", s.engine_speed);
+        let mut spins = [20.0, 20.0, 99.0, 99.0];
+        let engine = step_drive(&mut s, &d, 1.0 / 720.0, &CarControl::default(), &mut spins);
+        assert_eq!(spins, [20.0, 20.0, 99.0, 99.0]);
+        assert!(engine > 299.0, "engine {engine} dragged by a drive that reaches no wheel");
+        assert!(s.ends[2..].iter().all(|w| (w * d.ratio(1) - engine).abs() < 1e-3), "{:?} at {engine}", s.ends);
     }
 
     // No tyre slip model in these experiments. Each wheel has unit inertia and
@@ -788,11 +918,13 @@ mod tests {
                 for cut in 0..4 {
                     d.fx.shaft_gone = std::array::from_fn(|i| i == cut);
                     let (s, w) = trial(&d, dt, 3, 310.0, [60.0; 4], [0.0; 4], [0.0; 4]);
+                    // The stub starts at rest.
                     let gain = 0.5
                         * (d.engine_inertia * (s.engine_speed.powi(2) - 310.0_f32.powi(2))
+                            + defaults::STUB_INERTIA * s.ends[cut].powi(2)
                             + w.iter().map(|v| v * v - 3600.0).sum::<f32>());
                     assert_eq!(w[cut], 60.0);
-                    assert!(s.clutch_torque < 0.0 && gain < 0.0, "dt {dt} split {split} cut {cut}: {gain} J");
+                    assert!(gain < 0.0, "dt {dt} split {split} cut {cut}: {gain} J");
                 }
             }
         }

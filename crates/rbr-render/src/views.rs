@@ -215,18 +215,18 @@ pub enum Shown {
     StartOrbit(f32),
     /// The rescue helicopter's camera (mode 8).
     Helicam,
-    /// The car-flip scene's track-side camera (mode 13, `FUN_00487980`).
-    FlipCam,
+    /// The camera a recovery is seen through ([`crate::recovery::camera`]).
+    Recovery,
 }
 
 impl Shown {
     /// The start orbit while the live camera record says it runs, else the helicam while `helicopter` is active,
-    /// else the flip camera while `flip` is, else the player's `view`.
-    pub fn of(view: CarView, camera: Option<Camera>, helicopter: bool, flip: bool) -> Shown {
+    /// else a recovery's while `recovery` is, else the player's `view`.
+    pub fn of(view: CarView, camera: Option<Camera>, helicopter: bool, recovery: bool) -> Shown {
         match start_orbit(camera) {
             Some(angle) => Shown::StartOrbit(angle),
             None if helicopter => Shown::Helicam,
-            None if flip => Shown::FlipCam,
+            None if recovery => Shown::Recovery,
             None => Shown::Player(view),
         }
     }
@@ -243,7 +243,7 @@ impl Shown {
     pub fn car_view(self) -> CarView {
         match self {
             Shown::Player(view) => view,
-            Shown::StartOrbit(_) | Shown::Helicam | Shown::FlipCam => CarView::Chase,
+            Shown::StartOrbit(_) | Shown::Helicam | Shown::Recovery => CarView::Chase,
         }
     }
 
@@ -255,11 +255,11 @@ impl Shown {
         }
     }
 
-    /// The camera shown: `scripted` (the characters' mode-8 or mode-13 lens) while it runs, else `view`'s through
+    /// The camera shown: `scripted` (the helicam's or a recovery's lens) while it runs, else `view`'s through
     /// `playback`, with the chase turned by `look` outside the start orbit.
     pub fn lens(self, playback: &Playback, mounts: &Mounts, scripted: Option<Lens>, look: ChaseLook, fov: f32) -> Lens {
         match (self, scripted) {
-            (Shown::Helicam | Shown::FlipCam, Some(lens)) => lens,
+            (Shown::Helicam | Shown::Recovery, Some(lens)) => lens,
             (Shown::StartOrbit(_), _) => playback.lens(mounts, CarView::Chase, ChaseLook::default(), fov),
             _ => playback.lens(mounts, self.car_view(), look, fov),
         }
@@ -271,14 +271,14 @@ impl Shown {
             Shown::Player(view) => view.name(),
             Shown::StartOrbit(_) => "start orbit",
             Shown::Helicam => "helicam",
-            Shown::FlipCam => "flip camera",
+            Shown::Recovery => "recovery",
         }
     }
 
-    /// Whether C changes the player's view: not while the helicam or the flip camera runs (`CH_CAM` 0x487840 returns
-    /// while the helicopter is active or in mode 13).
+    /// Whether C changes the player's view: not while the helicam or a recovery's camera runs (`CH_CAM` 0x487840
+    /// returns while the helicopter is active or in the car-flip camera's mode 13).
     pub fn may_cycle(self) -> bool {
-        !matches!(self, Shown::Helicam | Shown::FlipCam)
+        !matches!(self, Shown::Helicam | Shown::Recovery)
     }
 }
 
@@ -708,8 +708,8 @@ mod tests {
         assert_eq!(Shown::of(CarView::Cockpit, orbit, true, false).car_view(), CarView::Chase);
         let heli = Shown::of(CarView::Cockpit, None, true, true);
         assert!(heli == Shown::Helicam && !heli.may_cycle() && heli.swing().is_none());
-        let flip = Shown::of(CarView::Cockpit, None, false, true);
-        assert!(flip == Shown::FlipCam && !flip.may_cycle() && flip.car_view() == CarView::Chase);
+        let recovery = Shown::of(CarView::Cockpit, None, false, true);
+        assert!(recovery == Shown::Recovery && !recovery.may_cycle() && recovery.car_view() == CarView::Chase);
         assert_eq!(Shown::of(CarView::Bumper, None, false, false), Shown::Player(CarView::Bumper));
     }
 
@@ -734,15 +734,14 @@ mod tests {
     #[test]
     fn mounts_read_the_camera_sections() {
         // COROLLA's sections.
-        let sections = ini::parse(
+        let sections = ini::sections(
             "[Cam_bonnet]\r\nFOV = 1.308997\r\nNear = 0.083100\r\nPos = 0.000000 0.831452 -2.846988\r\n\
              Target = 0.000000 0.681264 -5.624203\r\nUp = 0.000000 1.000000 0.000000\r\n\
              [Cam_internal]\r\nFOV = 1.308997\r\nNear = 0.193100\r\nPos = 0.329818 1.022179 -1.225576\r\n\
              Target = 0.329818 0.895248 -3.788919\r\nUp = 0.000000 1.000000 0.000000\r\n\
              [Cam_bonnet2]\r\nFOV = 1.308997\r\nNear = 0.150000\r\nPos = 0.000000 1.009285 -1.234858\r\n\
              Target = 0.000000 1.009285 -5.020657\r\nUp = 0.000000 1.000000 0.000000\r\n",
-        )
-        .unwrap();
+        );
         let lo = Vec3::new(-0.9, -0.3, -3.4);
         let hi = Vec3::new(0.9, 1.1, 0.9);
         let mounts = Mounts::from_sections(&sections, lo, hi, &[], &[], None).unwrap();
@@ -774,17 +773,16 @@ mod tests {
         );
         assert!(Mounts::from_sections(&sections[..1], lo, hi, &[], &[], None).is_err());
         // Without a usable Cam_bonnet, the bonnet eye is on the centre line ahead of the internal camera.
-        let emptied = ini::parse("[Cam_bonnet]\r\nPos =\r\n").unwrap().into_iter().chain(sections[1..].to_vec());
+        let emptied = ini::sections("[Cam_bonnet]\r\nPos =\r\n").into_iter().chain(sections[1..].to_vec());
         let mounts = Mounts::from_sections(&emptied.collect::<Vec<_>>(), lo, hi, &[], &[], None).unwrap();
         let fallback = Vec3::new(0.0, 1.022179 - BONNET_BELOW_INTERNAL, -1.225576 - BONNET_AHEAD_OF_INTERNAL);
         assert!((mounts.bonnet.eye - fallback).length() < 1e-5);
         assert!((mounts.bonnet.target - mounts.bonnet.eye - BONNET_LOOK).length() < 1e-5);
         // A copy of the internal camera with the model's own kept as the backup: the backup.
-        let copied = ini::parse(
+        let copied = ini::sections(
             "[Cam_bonnet]\r\nNear = 0.1931\r\nPos = 0.329818 1.022179 -1.225576\r\nTarget = 0.329818 0.895248 -3.788919\r\n\
              Backup_Near = 0.0831\r\nBackup_Pos = 0 0.82 -3.0\r\nBackup_Target = 0 0.7 -5.8\r\n",
         )
-        .unwrap()
         .into_iter()
         .chain(sections[1..].to_vec());
         let mounts = Mounts::from_sections(&copied.collect::<Vec<_>>(), lo, hi, &[], &[], None).unwrap();
@@ -793,36 +791,9 @@ mod tests {
 
     /// A two-triangle mesh through four corners.
     fn quad(corners: [Vec3; 4]) -> Mesh {
-        use crate::stage::{Address, Draw, DrawState, Layer, Lod, Vertex};
-        use bytemuck::Zeroable;
-        Mesh {
-            layer: Layer::Solid,
-            bounds: None,
-            cell: None,
-            vertices: corners.map(|p| Vertex { position: p.into(), ..Vertex::zeroed() }).to_vec(),
-            indices: vec![0, 1, 2, 0, 2, 3],
-            draws: vec![Draw {
-                indices: 0..6,
-                state: DrawState {
-                    textures: [None, None],
-                    address: [Address::Wrap; 2],
-                    second_texture: false,
-                    alpha_ref: None,
-                    mip_bias: false,
-                    ground: false,
-                    grass: None,
-                    cull_back: false,
-                    blend: false,
-                    depth_test: true,
-                    depth_write: true,
-                    shade: None,
-                    specular: None,
-                    surface: None,
-                },
-                lod: Lod::Always,
-            }],
-            sun_cascades: true,
-        }
+        use crate::stage::{testing, DrawState, Vertex};
+
+        testing::quad(corners.map(|p| Vertex { position: p.into(), ..Default::default() }), DrawState::default())
     }
 
     #[test]

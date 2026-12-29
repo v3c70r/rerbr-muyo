@@ -1,5 +1,6 @@
 [package]
 name = "rbr-render"
+autotests = false
 version = "0.1.0"
 edition = "2021"
 description = "wgpu renderer and driving window for Richard Burns Rally stages"
@@ -28,8 +29,11 @@ rbr-math = { path = "../rbr-math" }
 rbr-recording = { path = "../rbr-recording" }
 rbr-school = { path = "../rbr-school" }
 rbr-formats = { path = "../rbr-formats" }
+rerbr-water = { path = "../rerbr-water" }
 rbr-car-spec = { path = "../rbr-car-spec" }
 rbr-btb = { path = "../rbr-btb" }
+rbr-stage-edits = { path = "../rbr-stage-edits" }
+rbr-btb-writer = { path = "../rbr-btb-writer" }
 rbr-image = { path = "../rbr-image" }
 rbr-input = { path = "../rbr-input" }
 rbr-sound = { path = "../rbr-sound" }
@@ -38,11 +42,13 @@ egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }  # 0.33 had t
 egui-wgpu = { version = "0.37", default-features = false }
 futures-executor = "0.3"
 glam = "0.33"
+half = "2.7"
 # The rescue helicopter's model (`rescue::model`), a glb in the binary.
 gltf = { version = "1.4", default-features = false, features = ["names", "utils"] }
 # Loads the Muyo backend shared library (`rerbr_muyo.dll`) at run time.
 libloading = "0.8"
 png = "0.18"
+serde_json = "1"
 sha2 = "0.10"
 wgpu = "30"
 winit = "0.30"
@@ -74,3 +80,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 naga = { version = "30.0.1", features = ["wgsl-in", "spv-out"] }
 # The pace-icon contact sheet (`examples/pace_sheet.rs`) rasterizes headless egui output to a PNG.
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[[test]]
+name = "all"

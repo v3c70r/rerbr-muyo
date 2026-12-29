@@ -31,11 +31,11 @@ pub(super) struct Sample {
     pub t: f32,
     pub kmh: f32,
     pub rpm: f32,
-    pub gear: u32,
+    pub gear: i32,
     pub throttle: f32,
     pub clutch: f32,
     pub engagement: f32,
-    /// The dash's boost (Pa) and the sound record's boost over the air (SND1 engine word 3).
+    /// The gauge's boost (Pa) and the boost over the air.
     pub boost: f32,
     pub boost_ratio: f32,
 }
@@ -63,58 +63,27 @@ pub(super) fn drive(
     plan: Plan,
     seconds: f32,
 ) -> Option<Trace> {
-    let (Some(_), Some(root), Some(ngp)) = (
-        Data::from_env().filter(|d| d.patch().is_some()),
-        std::env::var_os("RBR_RSF").map(PathBuf::from),
-        std::env::var_os("RBR_NGP_PHYSICS").map(PathBuf::from),
-    ) else {
-        eprintln!("RBR_DATA, RBR_PATCH, RBR_RSF or RBR_NGP_PHYSICS unset; skipped");
-        return None;
-    };
-    if !root.join("rsfdata/cars").join(car).is_dir() {
-        eprintln!("{car} not installed; skipped");
-        return None;
-    }
     let physics = if physical { " --physics physical" } else { "" };
-    let argv = format!("--live --boot --rsf-stage {stage} --rsf-car {car}{physics} --ngp-physics {}", ngp.display());
-    let env = |name| std::env::var_os(name).map(PathBuf::from);
-    let mut args = crate::args::parse(argv.split(' ').map(str::to_owned), env("RBR_DATA"), Some(root)).unwrap();
-    on_big_stack(move || {
-        let data = Data::new(args.data.clone(), env("RBR_PATCH"));
-        let rsf = args.rsf.clone().unwrap();
-        let (_, weather) = crate::race::race_weather(&args, rsf.id).unwrap();
-        args.stage = rsf.stage(weather.letter_char());
-        let stage = stage_data(&data, &args.stage, car_pack::SLOT).unwrap();
-        let (data, mut race) = crate::race::race(&args, data, &stage, car_pack::SLOT).unwrap();
-        (race.options.aids.clutch_help, race.options.aids.auto_gears) = aids;
-        let mut live = Live::boot(&data, &args.stage, &race, &stage, MarkerSettings::default(), false).unwrap();
+    on_rsf(car, &format!("--live --boot --rsf-stage {stage}{physics}"), |mut ready| {
+        let set = &mut ready.race.options.aids;
+        (set.clutch_help, set.auto_gears) = aids;
+        let mut live = ready.live(false);
         if physical {
-            let chosen = crate::physics::physical::race_car(&race, None).unwrap();
-            let built =
-                crate::physics::physical::build(&race, &chosen, crate::profile::Profile::PHYSICAL.engine).unwrap();
-            live.set_physical_car(
-                built,
-                &chosen.spec,
-                None,
-                crate::physics::physical::aids(&race),
-                crate::physics::physical::Rest::of(&chosen.spec, race.surface, race.ffb_sensitivity),
-            );
+            let (spec, car) = ready.car().unwrap();
+            live.set_physical_car(car, &spec, &ready.race);
         }
-        let points = match live.physical() {
-            Some(car) => car.shift_points(),
-            None => rbr_physics::step::read::shift_points(live.runner()),
-        };
+        let points = live.car().driveline.shift_points;
         let dt = live.step_clock().step;
         let mut samples = Vec::new();
         let mut shifts = Vec::new();
         let (mut go, mut countdown, mut last_shift, mut elapsed) = (None::<usize>, 0usize, -1.0f32, 0u32);
         let mut launch = rerbr_car_physics::support::Launch::new();
-        let mut hud = Hud::default();
+        let mut car = CarState::default();
         for k in 0..200_000usize {
             let pending = live.game().race_clock().start_pending(live.game().assist_settings());
             let t = elapsed as f32 * dt;
             let mut input = Input::default();
-            let rpm = hud.engine_speed * RPM;
+            let (gear, rpm) = (car.driveline.gear as usize, car.engine.speed * RPM);
             match go {
                 None => {
                     if plan == Plan::FirstBeforeGo && countdown == 720 {
@@ -135,7 +104,7 @@ pub(super) fn drive(
                             .iter()
                             .map(|w| (w.rim_speed.abs() - v).max(0.0) / w.rim_speed.abs().max(2.0))
                             .fold(0.0f32, f32::max);
-                        let (throttle, clutch) = if hud.gear < 2 {
+                        let (throttle, clutch) = if gear < 2 {
                             (0.0, 1.0)
                         } else {
                             launch.control(drive.engine_speed, drive.rev_limit, slip, dt)
@@ -149,13 +118,12 @@ pub(super) fn drive(
             if let Some(g) = go {
                 let first = matches!(plan, Plan::FirstAtGo | Plan::FirstOnly | Plan::ClutchLaunch) && k == g + 1;
                 // The shift lights, never above where a limiter holds the engine (the realistic one never reaches the limit itself).
-                let up = points.up.get(hud.gear as usize).copied().filter(|u| *u > 0.0).unwrap_or(0.95 * points.limit);
+                let up = points.up.get(gear).copied().filter(|u| *u > 0.0).unwrap_or(0.95 * points.limit);
                 let up = up.min(0.97 * points.limit);
-                let top =
-                    hud.gear as usize + 1 >= points.up.len() || points.up[hud.gear as usize + 1] == 0.0 && hud.gear > 2;
+                let top = gear + 1 >= points.up.len() || points.up[gear + 1] == 0.0 && gear > 2;
                 let launched = plan != Plan::ClutchLaunch || launch.is_done();
                 let shift = !matches!(plan, Plan::FreeRev | Plan::Auto | Plan::FirstOnly)
-                    && hud.gear >= 2
+                    && gear >= 2
                     && !top
                     && rpm >= up
                     && t - last_shift > 0.4
@@ -169,9 +137,9 @@ pub(super) fn drive(
                     }
                 }
             }
-            let answer = live.answer(&input.to_bytes()).unwrap();
-            let substeps = u32::from_le_bytes(answer[12..16].try_into().unwrap());
-            hud = Hud::read(&mut &answer[FRAME_BYTES..]).unwrap();
+            let answer = read(&live.answer(&input.to_bytes()).unwrap());
+            let substeps = answer.substeps;
+            car = answer.records.get().unwrap().expect("a car");
             if substeps == 0 {
                 continue;
             }
@@ -188,15 +156,14 @@ pub(super) fn drive(
             let engagement = live.physical().map_or(f32::NAN, |c| rerbr_car_contract::CarPhysics::drive(&c.car).clutch);
             let s = Sample {
                 t: elapsed as f32 * dt,
-                kmh: hud.speed * 3.6,
-                rpm: hud.engine_speed * RPM,
-                gear: hud.gear,
+                kmh: car.speed * 3.6,
+                rpm: car.engine.speed * RPM,
+                gear: car.driveline.gear,
                 throttle: word(0),
                 clutch: word(3),
                 engagement,
-                boost: rbr_recording::dash::Dash::from_bytes(&live.last.dash).map_or(0.0, |d| d.boost),
-                boost_ratio: rbr_recording::sound::Sound::from_bytes(&live.last.sound)
-                    .map_or(0.0, |s| f32::from_bits(s.engine[3])),
+                boost: car.engine.boost_pressure,
+                boost_ratio: car.engine.boost,
             };
             samples.push(s);
             if s.t > seconds || s.kmh > 125.0 {
@@ -206,7 +173,6 @@ pub(super) fn drive(
         let idle_rpm = samples.first().map_or(0.0, |s| s.rpm);
         Trace { samples, shifts, idle_rpm, limit_rpm: points.limit }
     })
-    .ok()
 }
 
 /// The first time the trace reaches `kmh`.
@@ -276,7 +242,7 @@ pub(super) fn rev_row(tr: &Trace) -> String {
 #[ignore]
 fn live_launch_measurements() {
     let only = std::env::var("RERBR_LAUNCH_ONLY").ok();
-    let runs: [(u32, &str); 2] = [(504, "Ford_Fiesta_Rally2_ngp7"), (345, "Citroen_C2_GT_S1600_ngp6")];
+    let runs: [(u32, &str); 2] = [(504, FIESTA), (345, "Citroen_C2_GT_S1600_ngp6")];
     for (stage, car) in runs {
         let cases: [(&str, bool, (bool, bool), Plan); 11] = [
             ("NGP clutch help, first at go", false, (true, false), Plan::FirstAtGo),
@@ -316,7 +282,7 @@ fn live_launch_measurements() {
 /// The clutch help keeps first at idle against the held wheels of the countdown (the bare car's engine stalled there).
 #[test]
 fn the_players_aids_reach_the_physical_car_live() {
-    let car = "Ford_Fiesta_Rally2_ngp7";
+    let car = FIESTA;
     let Some(auto) = drive(504, car, true, (true, true), Plan::Auto, 4.5) else { return };
     let last = auto.samples.last().unwrap();
     assert!(last.kmh > 60.0 && last.gear > 3, "automatic gears: {} km/h in gear {} after 4.5 s", last.kmh, last.gear);

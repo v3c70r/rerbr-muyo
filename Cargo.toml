@@ -7,6 +7,10 @@ resolver = "2"
 
 # The vector tests replay hundreds of MB of records; unoptimised they run ~40x slower.
 # Overflow checks and debug assertions stay on.
+# Line tables only (the tests inherit it): panics keep file and line, the test programs are smaller to link.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.test]
 opt-level = 1
 
@@ -16,7 +20,7 @@ opt-level = 3
 [profile.test.package.rbr-physics]
 opt-level = 3
 
-[profile.test.package.rbr-tyre]
+[profile.test.package.rerbr-water]
 opt-level = 3
 
 [profile.test.package.rerbr-tyre-model]
@@ -40,7 +44,7 @@ codegen-units = 1
 [profile.release.package.rbr-physics]
 codegen-units = 1
 
-# Fast-rebuilding release profile for verification gates (`scripts/gate.sh`, `scripts/same-build.sh`): keeps -O3
+# Fast-rebuilding release profile for verification runs: keeps -O3
 # runtime speed while parallelising codegen of `rbr-physics`.
 [profile.gate]
 inherits = "release"

@@ -20,20 +20,6 @@ mod tuning;
 pub(crate) use step::update_strut;
 pub(crate) use tuning::{probe_tuning_mem, step_slip};
 
-pub const E43VF5C: u32 = 0x539a90; // CWheel::E43Vf5C: the car's slots 28 and 29, then the clears
-pub const E43VF58: u32 = 0x539a20; // CWheel::E43Vf58 (Hook): the wheel's slot 96, in its profiler scope
-pub const UNK9660: u32 = 0x539660; // CWheel::Unk9660: the phase pick of this+0x5ac, written to the caller's p
-pub const M3B5B0: u32 = 0x53b5b0; // E51Wheel::M3B5B0: CSolid::Vf40 on the wheel, then a tail jump to the embedded object's slot 17
-pub const VF28: u32 = 0x53f230; // CWheel::Vf28: the finish of the step (reset, tyre tail, Step77, the emits, M3B880)
-/// E51Wheel::M3DD30 (the slot-96 step, vtable 0x180).
-pub const M3DD30: u32 = 0x53dd30;
-/// The tire-particle signal's Emit: the tyre-noise Emit's template.
-pub const E43VF20: u32 = 0x539090; // CWheel::E43Vf20 (vtable slot 8): clears two vectors, Vf40, then the solid's Vf20
-pub const E43VF6C: u32 = 0x539eb0; // CWheel::E43Vf6C (vtable slot 27): a tail call of CSolid::E43Vf6C
-pub const M3A9E0: u32 = 0x53a9e0; // E51Wheel::M3A9E0: the turn axis
-pub const M3AEF0: u32 = 0x53aef0; // E51Wheel::M3AEF0: the walk and its gain
-pub const M3B880: u32 = 0x53b880; // E51Wheel::M3B880: the strut's travel clamp, the end of Vf28
-
 /// Runs `run` on the wheel's store: the step's wheels in typed storage while the host holds them ([`Host::typed`]),
 /// any other wheel, and every wheel per call, on the image (`layout::WheelView`); the car's own state, the
 /// definitions and the solids likewise.
@@ -64,21 +50,6 @@ fn set_dirty_held(host: &dyn Host, object: u32) -> bool {
         host.ran_direct();
     }
     held
-}
-
-/// The wheels' rim speeds of the car at `car` (`CarStore::wheel_speeds`: each wheel's speed scale times its spin rate)
-/// as a step leaves them at this point: the pointers are the held slots while held, else the image's.
-pub(crate) fn wheel_speeds(host: &dyn Host, mem: &Mem, car: u32) -> [f32; 4] {
-    use crate::car_body::layout::wheel_list_at;
-    let read = |wheel, slot| read_wheel(host, mem, wheel, slot);
-    std::array::from_fn(|k| {
-        let wheel = crate::step::rigid_body::solid_word(host, mem, wheel_list_at(car, k as u32));
-        if wheel == 0 {
-            0.0
-        } else {
-            read(wheel, layout::slot::speed_scale) * read(wheel, layout::slot::spin_rate)
-        }
-    })
 }
 
 /// The original callees a wheel binding makes: the vtable calls on an object (`mem` shares the image).

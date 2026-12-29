@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use glam::Mat4;
 use rbr_recording::menu::Menu;
 use rbr_recording::splits::{Mark, Split, Splits, Standing};
+use rbr_render::hud::menu::Device;
 use rbr_render::hud::model::HudView;
 use rbr_render::hud::results::{self, ResultsMenu};
 use rbr_render::hud::{self, Overlay, Readout};
@@ -21,27 +22,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let gpu = renderer::request_gpu(&renderer::instance(), None)?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut overlay = Overlay::new(&gpu.device, format);
-    let stage = Stage {
-        name: "HUD capture".into(),
-        selection: Default::default(),
-        meshes: Vec::new(),
-        placed: Default::default(),
-        interactive: Vec::new(),
-        texture_names: Default::default(),
-        textures: Default::default(),
-        backlight: None,
-        start_digits: None,
-        snow_ground: false,
-        relief_grains: Default::default(),
-        grass_fx: None,
-        collision: None,
-        start: None,
-        atmosphere: Default::default(),
-        driveline: Vec::new(),
-        roads: None,
-        people: Vec::new(),
-        report: Default::default(),
-    };
+    let stage = Stage { name: "HUD capture".into(), ..Default::default() };
     let mut renderer = Renderer::new(&gpu, format, &stage, Default::default());
     let mark = Mark { splits: [69.85, 143.57], time: 233.68, holder: "Richard Burns".into(), ..Default::default() };
     let splits = Splits {
@@ -103,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     hud::paint_readout(ctx, hud, &readout);
                 }
                 if actions {
-                    results::paint(ctx, &menu);
+                    results::paint(ctx, &menu, Device::Keys);
                 }
             });
         })?;

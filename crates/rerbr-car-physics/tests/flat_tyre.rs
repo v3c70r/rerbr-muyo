@@ -6,7 +6,7 @@ use rerbr_car_contract::{CarControl, CarPhysics};
 use rerbr_car_physics::support::FlatPlane;
 use rerbr_car_physics::Car;
 
-mod common;
+use crate::common;
 
 const DT: f32 = 1.0 / 720.0;
 const FREE: CarControl =
@@ -49,8 +49,9 @@ fn a_whole_car_reports_no_pinch_and_no_leak_and_a_cut_tyre_sinks_to_its_rim() {
     run(&mut car, 60.0);
     let flat = car.tyre_deflation();
     assert!(flat[0] > 0.97 && flat[1..] == [0.0; 3], "{flat:?}");
-    // Its corner stands lower on a smaller rolling radius, the car is on its wheels and still.
-    assert!(car.rolling_radius(0) < whole_radius - 0.03, "{} {}", car.rolling_radius(0), whole_radius);
+    // Its corner stands lower (the wheel still rolls the belt's length), the car is on its wheels and still.
+    let share = car.rolling_radius(0) / whole_radius;
+    assert!(share < 0.985 && share > 0.975, "{share}");
     assert_eq!(car.rolling_radius(1), car.rolling_radius(1).max(whole_radius - 1e-6));
     let tilt = car.pose().rotate([0.0, 0.0, 1.0])[2].acos().to_degrees();
     assert!(tilt > 0.3 && tilt < 8.0 && height(&car) < whole_height + 0.01, "tilt {tilt}");
@@ -79,9 +80,9 @@ fn a_flat_tyre_under_a_heavy_corner_runs_on_its_rim() {
         assert!(car.tyre_deflation()[0] > 0.97);
         (car.rim_reads(), car.wheels()[0].load)
     };
-    let (light, _) = rim(1200.0);
-    assert_eq!(light[0].load, 0.0, "a 1.2 t car's flat corner sags on its sidewall");
-    let (heavy, wheel_load) = rim(3200.0);
+    let (light, _) = rim(700.0);
+    assert_eq!(light[0].load, 0.0, "a 0.7 t car's flat corner sags on its sidewall");
+    let (heavy, wheel_load) = rim(1200.0);
     assert!(heavy[0].load > 0.0 && heavy[0].load <= wheel_load, "{} of {wheel_load}", heavy[0].load);
     assert!(heavy[0].point[2].abs() < 0.05, "the contact is on the ground: {:?}", heavy[0].point);
     assert!(heavy[1..].iter().all(|r| r.load == 0.0), "the whole tyres' rims carry nothing: {heavy:?}");

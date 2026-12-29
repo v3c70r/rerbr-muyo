@@ -30,6 +30,7 @@ mod enhance;
 mod frame;
 mod gpu;
 mod gtao;
+mod light;
 mod mesh_grid;
 mod meshes;
 mod mirrors;
@@ -42,41 +43,35 @@ mod pipelines;
 mod placed;
 mod probes;
 mod reflection;
+mod road_meter;
 mod shadows;
 mod skinning;
 mod sun_mask;
 mod textures;
 mod uniforms;
 mod views;
+mod water_map;
 
+pub use crate::gpu_util::read_texture;
 pub use cloud_volume::survey::CloudSurvey;
-#[cfg(test)]
-pub(crate) use depth_pyramid::SHADER as PYRAMID_SHADER;
 pub use enhance::{AntiAliasing, CockpitLighting, DebugView, Detail, Enhance, ReflectionScale, Reflections};
 pub use frame::FrameStats;
 pub use gpu::{instance, request_gpu, Gpu, GpuError};
+pub use light::Light;
 pub(crate) use meshes::{mesh_bounds, placed_box};
 use meshes::{GpuMesh, MeshBuffers};
-#[cfg(test)]
-pub(crate) use occlusion_cull::SHADER as OCCLUSION_SHADER;
 pub use offscreen::ReadbackError;
 use pipelines::Context;
 pub(crate) use pipelines::{cutout, placed_layout, texture_entry, vertex_layout, SHADER, TEXTURE};
-pub(crate) use reflection::BLIT as BLIT_SHADER;
-#[cfg(test)]
 pub(crate) use reflection::BLIT;
 use reflection::{Reflection, ScreenReflection};
-#[cfg(test)]
-pub(crate) use shadows::RANGE_SHADER;
-#[cfg(test)]
-pub(crate) use skinning::SHADER as SKINNING_SHADER;
 pub use skinning::{SkinVertex, NO_BONE};
 use sun_mask::SunMask;
 use uniforms::FrameBinding;
 pub(crate) use uniforms::{LampUniform, MAX_LAMPS, MAX_STREET};
 pub use views::FrameView;
 
-pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const CLEAR_COLOR: wgpu::Color = wgpu::Color { r: 0.42, g: 0.58, b: 0.78, a: 1.0 };
 /// The binding of the frame's depth.
 pub(crate) fn depth_binding() -> wgpu::BindingType {
@@ -121,6 +116,8 @@ pub struct Renderer {
     wetness: f32,
     /// The car's dirt ([`Renderer::set_car_dirt`]).
     car_dirt: crate::dirt::CarDirt,
+    /// Where its wheels are ([`Renderer::set_car_wheels`]).
+    car_wheels: Option<crate::dirt::Wheels>,
     /// How much sun gets into the cabin ([`Renderer::set_cabin_sun`]) and the car body's model space to stage space
     /// ([`Renderer::set_car_body`]).
     cabin_sun: Option<crate::car::cabin::SunIn>,
@@ -131,6 +128,11 @@ pub struct Renderer {
     cabin_mask: Option<crate::particles::cabin::CabinMask>,
     /// The camera is outside the car ([`Renderer::set_outside_view`]).
     outside_view: bool,
+    /// The orthographic shot's eye and forward while its frame is drawn; only
+    /// [`Renderer::render_offscreen_ortho`] sets it. Eye-derived systems read [`Renderer::camera`] instead of the
+    /// view-projection's camera, so an exact orthographic projection keeps working.
+    pub(super) ortho: Option<(Vec3, Vec3)>,
+    meter_mount: Option<Vec3>,
     /// The sky gradient, drawn first ([`Atmosphere::zenith`] overhead, the fog colour at the horizon).
     sky: wgpu::RenderPipeline,
     /// The size the frame is drawn at, and the size of the target the post pass writes
@@ -272,6 +274,16 @@ impl Renderer {
         self.enhance
     }
 
+    /// The device and queue for headless compositing (the editor's UI shot over a `shot` frame).
+    pub fn gpu_pair(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.device, &self.queue)
+    }
+
+    /// The frame's depth for the editor's model preview to occlude against (the scene's reversed depth).
+    pub fn depth_view(&self) -> &wgpu::TextureView {
+        &self.depth_view
+    }
+
     /// The windscreen's drops of the next frames (the pass is made on the first call).
     pub fn set_glass(&mut self, drops: &[glass::gpu::Drop], wipers: glass::gpu::Wipers) {
         let pass = self
@@ -295,6 +307,11 @@ impl Renderer {
             (!lamps.is_empty()).then(|| crate::stage_lamps_pass::BulbPass::new(&self.device, SCENE_FORMAT, lamps));
     }
 
+    pub(crate) fn set_throws(&mut self, spray: &particles::wheel_spray::WheelSpray) {
+        self.effects.clumps.update(&self.queue, &spray.clumps.live);
+        self.effects.sheets.update(&self.queue, &spray.sheets.live);
+    }
+
     /// Sets our tyre marks to draw from `quads`.
     pub fn set_tyre_marks(&mut self, quads: &[crate::tyre_marks::Quad]) {
         let marks =
@@ -305,6 +322,11 @@ impl Renderer {
     /// Starts measuring each offscreen frame's stages ([`Renderer::profile`]), slowing the frames.
     pub fn enable_profiling(&mut self) {
         self.profiler = Some(Profiler::new(&self.device, &self.queue, false));
+    }
+
+    /// Ends [`Renderer::enable_profiling`]: its medians ([`Renderer::profile`]), and frames run unprofiled again.
+    pub fn end_profiling(&mut self) -> Vec<(&'static str, f64)> {
+        self.profiler.take().as_ref().map_or_else(Vec::new, Profiler::medians)
     }
 
     /// Starts feeding the performance log ([`crate::perf_log`]) the stages' CPU times and the passes' GPU times, which
@@ -335,9 +357,14 @@ impl Renderer {
         self.render_scale = scale.clamp(0.25, 1.0);
     }
 
-    /// Sets the car's dirt, which `CarPaint` faces blend their dirt map in by (`crate::dirt`).
+    /// Sets the car's dirt, which its outside takes by its shape (`crate::dirt`).
     pub fn set_car_dirt(&mut self, dirt: crate::dirt::CarDirt) {
         self.car_dirt = dirt;
+    }
+
+    /// Sets where the car's wheels are, about which its body's dirt lies; without them the body takes none.
+    pub fn set_car_wheels(&mut self, wheels: crate::dirt::Wheels) {
+        self.car_wheels = Some(wheels);
     }
 
     /// Sets whether the camera is outside the car (the reflections' interior flag).
@@ -370,6 +397,11 @@ impl Renderer {
     /// up to which the frame's highlights show.
     pub fn set_headroom(&mut self, headroom: f32) {
         self.post.set_headroom(headroom);
+    }
+
+    /// How dark the picture is made over a cut, 0 to 1 ([`crate::recovery::shade`]).
+    pub fn set_shade(&mut self, shade: f32) {
+        self.post.set_shade(shade);
     }
 
     /// Lights the start board's lamps by the race clock (`None`: no race, unlit; [`start_board::lamps`]).
@@ -478,6 +510,37 @@ impl Renderer {
         self.reset_parked();
     }
 
+    /// Every frame's state from the start again, as a renderer's first frame has it (the exposure metered outright, the
+    /// jitter, the noise, the cascades and the histories begun): a screenshot server's frames then match a screenshot's.
+    pub fn restart_frames(&mut self) {
+        self.reset_history();
+        self.reset_exposure();
+        if let Some(taa) = &mut self.taa {
+            taa.restart();
+        }
+        if let Some(blur) = &mut self.motion_blur {
+            blur.restart();
+        }
+        self.sun_mask.restart();
+        self.cascades_drawn = Default::default();
+        self.cloud_volume.restart();
+    }
+
+    /// The next frame as a still of a moving camera (a caller stepping along a path, frame after frame): the exposure
+    /// metered outright and no motion blur from the step, while the anti-aliasing's history, the cascades and the
+    /// clouds carry on, so the frame costs what a window's frame costs.
+    pub fn next_still(&mut self) {
+        self.reset_exposure();
+        if let Some(blur) = &mut self.motion_blur {
+            blur.restart();
+        }
+    }
+
+    /// The next frame meters the exposure outright, as a first frame does (a cut to another place: a screenshot server's).
+    pub fn reset_exposure(&mut self) {
+        self.post.reset_exposure();
+    }
+
     /// Drains the wheel spray's dry-dust emission since the last frame into the volumetric fog's dust trail
     /// ([`Particles::take_dust_births`]).
     pub fn feed_dust_from(&mut self, particles: &mut particles::Particles) {
@@ -523,6 +586,11 @@ impl Renderer {
     /// The rain or snow (`None` for none).
     pub fn set_precipitation(&mut self, precipitation: Option<particles::Precipitation>) {
         self.effects.set_precipitation(precipitation);
+    }
+
+    /// The snow surfaces where wind can lift loose powder, shared with the wheel spray.
+    pub fn set_snow_ground(&mut self, ground: std::sync::Arc<particles::ground::Ground>) {
+        self.effects.set_snow_ground(&self.device, ground);
     }
 
     /// The eye's velocity in stage space, metres per second, for the rain's streaks in frames that do not move on in

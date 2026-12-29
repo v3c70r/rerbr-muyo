@@ -1,5 +1,8 @@
 # AC cars on ReRBR's own physics: the integration plan (design, not built)
 
+The AC car import (`rbr-ac-cars`, `notes/ac-cars.md`) was removed 2026-12-24 (`status.md`); where this note names either,
+read them at `02b0c491a`.
+
 The umbrella plan for (1) the experimental profile reading ReRBR's car spec (`crates/rbr-car-spec`) instead of an NGP
 pack, subsystem by subsystem, and (2) AC cars reliable enough to ship. The driveline and the suspension are planned in
 `notes/ac-physics-driveline.md` and `notes/ac-physics-suspension.md`; this note defines the frame they plug into and
@@ -251,7 +254,7 @@ pass `ok`; the band is the NGP cars' range of measured over reference, widened 1
 | --- | --- | --- | --- | --- |
 | Settle | 3 s at rest | wheel loads, travels, body speed | NaN/panic; a wheel on its bump or droop stop; body moving > 0.01 m/s after 2 s | load sum off m g by > 2 %; front share off `cg_x / wheelbase` by > 3 % |
 | Launch, gears | `--flat-out` straight | 0-100, every gear engaged, engine speed | peak < 15 m/s; an engaged gear the run never reaches; engine under 0.8 x idle in gear after the start (the `ks_abarth_595ss` collapse) | 0-100 / reference outside the band; peak / reference speed at the same distance outside the band |
-| Circle | `--circle` r 40 (fits the pad: unverified) then r 100 (run before, `notes/tyre-model.md`), `--circle-ramp` | steer at 5 m/s, peak lateral g, spin | road-wheel steer at 5 m/s of the wrong sign (the R2 and 180SX wrong-way rack); spun before 0.5 g | steer at 5 m/s off `wheelbase / r` by > 20 %; peak g / (`mu_ref` with the spec's downforce at that speed) outside the band |
+| Circle | `--circle` r 40 (fits the pad: unverified) then r 100 (run before, `notes/tyre-evidence.md`), `--circle-ramp` | steer at 5 m/s, peak lateral g, spin | road-wheel steer at 5 m/s of the wrong sign (the R2 and 180SX wrong-way rack); spun before 0.5 g | steer at 5 m/s off `wheelbase / r` by > 20 %; peak g / (`mu_ref` with the spec's downforce at that speed) outside the band |
 | Braking | `--flat-out --brake-from 27.8` | mean decel 25-5 m/s, heading, offset | spin or > 3 m off line | decel / (`mu_ref g`) outside the band; heading change > 5 deg; brake capacity `max_torque / (m g r_tyre)` under 1 (cannot lock) |
 | Repeat | launch and circle with the start yaw +-0.5 deg | the two runs | - | > 10 % apart (a knife edge, `ysg_golf_r`, `hsrc_subaru_gc8`) |
 

@@ -4,16 +4,19 @@ mod feed;
 mod frame;
 mod input;
 mod results;
+mod serve;
 mod shell;
 
 pub use shell::run_window;
 
 use crate::args::{Args, QuitFrom};
+use crate::edit::Editor;
 use crate::latency::Latency;
 use crate::pacer::Pacer;
 use crate::scene::Scene;
 use crate::shown::{self};
 use crate::triple::{CurvedCache, Side};
+use egui::Rect;
 use feed::Feed;
 use input::shifter;
 use rbr_formats::data::Data;
@@ -21,11 +24,13 @@ use rbr_input::bindings::{Action, Bindings};
 use rbr_input::controls::Controls;
 use rbr_input::ffb;
 use rbr_input::gamepads::Gamepads;
-use rbr_input::nav::Nav;
-use rbr_input::shifter::Shifter;
+use rbr_input::nav::{self, Nav};
+use rbr_input::shifter::{Shifter, Takes};
 use rbr_input::soft_lock::SoftLock;
 use rbr_render::camera::FreeFly;
+use rbr_render::hud::camera_page::Fov;
 use rbr_render::hud::hud_page::Grab;
+use rbr_render::hud::menu::Device;
 use rbr_render::hud::pause::PauseMenu;
 use rbr_render::hud::results::ResultsMenu;
 use rbr_render::hud::Overlay;
@@ -134,7 +139,7 @@ impl Running {
         matches!(self.screens, Some(Screens::Triple(_))) && self.sides.is_empty()
     }
 
-    /// Where the HUD and the menus go in the window, `None` all of it ([`crate::triple::hud_region`]).
+    /// Where the HUD goes in the window, `None` all of it ([`crate::triple::hud_region`]).
     fn hud_region(&self) -> Option<[u32; 4]> {
         let size = (self.config.width, self.config.height);
         self.screens
@@ -142,7 +147,26 @@ impl Running {
             .filter(|screens| self.spanned() || matches!(screens, Screens::Curved(_)))
             .map(|screens| crate::triple::hud_region(screens, size))
     }
+
+    /// The HUD's screen in the window and the pause menu's, points, and the pixels in one: a triple's centre screen has
+    /// both; a curved panel has the HUD in its middle and the menu from its edge, over all of it.
+    fn layout(&self) -> (Rect, Rect, f32) {
+        let size = (self.config.width, self.config.height);
+        let region = self.hud_region();
+        let (hud, scale) = rbr_render::hud::screen(region, size);
+        (hud, rbr_render::hud::screen(region.filter(|_| self.spanned()), size).0, scale)
+    }
 }
+
+/// How long the wheel's gear paddles do nothing in a menu that came up by itself: the driver may still be shifting.
+const PADDLES_WAIT: Duration = Duration::from_secs(1);
+/// How long a key's notice shows.
+const NOTICE_SECONDS: f32 = 2.0;
+/// How long the restart is held in a drive before it restarts the stage: a slip while driving loses nothing.
+const RESTART_HOLD: Duration = Duration::from_millis(600);
+/// The mouse pointer hides over a drive when it did not move for this long.
+const POINTER_IDLE: Duration = Duration::from_secs(2);
+
 pub struct App {
     /// What the viewer shows.
     scene: Scene,
@@ -164,15 +188,20 @@ pub struct App {
     controls: Controls,
     /// The live mode's keys and device inputs (`--bindings`).
     bindings: Bindings,
-    /// The gamepads, for the pause menu's navigation.
+    /// The gamepads, for the menus' navigation, and what they and the wheel ([`Feed::menu`]) hold down.
     gamepads: Option<Gamepads>,
+    nav_held: nav::Held,
+    /// When the wheel's gear paddles select and go back in the menu: at once in one the driver opened, and
+    /// [`PADDLES_WAIT`] into one that came up by itself.
+    paddles_from: Instant,
     /// The wheel's force feedback (live mode), which the live process's step records set as they come.
     wheel: Option<Arc<ffb::Wheel>>,
     /// The wheel's rev lights (live mode, `[ffb] rev_lights`), set each frame.
     lights: Option<rbr_input::wheel_lights::Lights>,
     /// Each action's device input in the last frame, for the gear and restart presses.
     pads: [f32; Action::ALL.len()],
-    /// The advanced H-shifter (`h-shifter = advanced`), in live mode.
+    /// The gear actions the live drive takes, and the shifter of the realistic H-pattern.
+    takes: Takes,
     shifter: Option<Shifter>,
     /// The input thread (live mode).
     feed: Option<Feed>,
@@ -182,13 +211,26 @@ pub struct App {
     /// The live drive whose last stage result is saved when the window closes.
     save_replay: Option<PathBuf>,
     /// A failed replay closes the window and reports failure to the launcher.
-    replay_failure: Option<String>,
+    failure: Option<String>,
     running: Running,
+    /// What is driven, for the pause menu ([`crate::loading::title`]).
+    title: String,
+    /// What the player used last, whose keys the menus name.
+    device: Device,
+    /// Since when the restart is held in the drive ([`RESTART_HOLD`]).
+    restarting: Option<Instant>,
+    /// What a key just set, and when: shown over the HUD for [`NOTICE_SECONDS`].
+    notice: Option<(String, Instant)>,
+    /// The controllers that are gone, by name ([`Feed::lost`]).
+    lost: Vec<String>,
     /// Keys currently held.
     held: HashSet<KeyCode>,
     /// Whether the left mouse button is held (mouse look).
     looking: bool,
     pointer: Option<PhysicalPosition<f64>>,
+    /// When the pointer last moved, and whether it is hidden ([`POINTER_IDLE`]).
+    pointer_moved: Instant,
+    pointer_hidden: bool,
     /// The part of the HUD the pointer holds on the pause menu's HUD page.
     grab: Option<Grab>,
     /// The chase camera's turn around the car (`--drive`, `--live`): left drag turns, the wheel zooms, V resets.
@@ -200,6 +242,11 @@ pub struct App {
     clock: f64,
     /// The live drive's sound (`--no-sound` turns it off).
     sound: Option<rbr_render::sound::Player>,
+    /// The volumes and what the player listens on in the settings file (the pause menu's Sound page writes them when
+    /// they change).
+    saved_sound: (rbr_sound::Volumes, rbr_sound::mixer::Listening),
+    /// The fields of view in the settings file, as `saved_sound`.
+    saved_fov: Fov,
     /// The rally school's speech feed, loading its samples from the game data on the first school frame.
     school_speech: rbr_render::sound::SchoolSpeech,
     /// Frames with a live drive, for the school end page's `sub` (never the game's `rand()` stream).
@@ -209,6 +256,10 @@ pub struct App {
     went: Option<Instant>,
     /// When the live race was first seen over (`--quit-after end+S`).
     ended: Option<Instant>,
+    /// The stage's edits (`--edit`): what the serve `edit` command changes ([`edit`]).
+    edit: Option<Editor>,
+    /// `--serve`: the socket's commands, run between frames ([`serve`]).
+    serve: Option<serve::Hosted>,
     /// The live drive's pause menu, while it is open (the drive is paused).
     menu: Option<PauseMenu>,
     /// The school demo playing (a lesson's drive in the brief state): the replay's time and whether it ended.
@@ -225,11 +276,18 @@ pub struct App {
 }
 
 impl App {
-    fn new(scene: Scene, args: &Args, sound: Option<rbr_render::sound::Player>, running: Running, data: Data) -> App {
+    fn new(
+        scene: Scene,
+        args: &Args,
+        sound: Option<rbr_render::sound::Player>,
+        running: Running,
+        data: Data,
+        edit: Option<Editor>,
+    ) -> App {
         let view = scene.cameras.start_view(args.view);
         let ffb = args.ffb.clone();
         let replay = args.replay.is_some();
-        let shifter = shifter(args, scene.live.is_some() && !replay);
+        let (takes, shifter) = shifter(args, scene.live.is_some() && !replay);
         // Gamepads navigate the menu in live mode only. Opened before the wheel and the input thread: on macOS the
         // thread that first starts SDL's joysticks hears of the devices plugged in (`rbr_input::sdl`).
         let gamepads = scene.live.as_ref().filter(|_| !replay).and_then(|_| match Gamepads::open() {
@@ -315,28 +373,42 @@ impl App {
             controls: Controls::default(),
             bindings: args.bindings.clone(),
             gamepads,
+            nav_held: nav::Held::default(),
+            paddles_from: Instant::now(),
             wheel,
             lights,
             pads: [0.0; Action::ALL.len()],
+            takes,
             shifter,
             feed,
             replay,
+            title: crate::loading::title(args),
+            device: Device::default(),
+            restarting: None,
             save_replay: args.save_replay.clone().filter(|_| !replay),
-            replay_failure: None,
+            failure: None,
             running,
+            notice: None,
+            lost: Vec::new(),
             held: HashSet::new(),
             looking: false,
             pointer: None,
+            pointer_moved: Instant::now(),
+            pointer_hidden: false,
             grab: None,
             look: ChaseLook::default(),
             last_frame: Instant::now(),
             started: Instant::now(),
+            saved_sound: (args.volumes, args.spatial),
+            saved_fov: Fov { views: args.fov, chase: args.chase_fov },
             sound,
             school_speech: rbr_render::sound::SchoolSpeech::new(data),
             school_frame: 0,
             quit_after: args.quit_after,
             went: None,
             ended: None,
+            edit,
+            serve: None,
             menu: None,
             demo: None,
             results: None,
@@ -373,6 +445,27 @@ impl App {
     }
 }
 
+impl App {
+    /// Whether `code` held down acts again and again.
+    fn repeats(&self, code: KeyCode) -> bool {
+        let arrow = matches!(Nav::of_key(code), Some(Nav::Up | Nav::Down | Nav::Left | Nav::Right));
+        match self.scene.live {
+            Some(_) => (self.menu.is_some() || self.results.is_some()) && arrow,
+            None => true,
+        }
+    }
+
+    /// Hides the mouse pointer over a drive while nobody moves it, and shows it again for a menu.
+    fn show_pointer(&mut self) {
+        let free = self.menu.is_some() || self.results.is_some() || self.scene.playback.is_none();
+        let hide = !free && !self.looking && self.pointer_moved.elapsed() > POINTER_IDLE;
+        if hide != std::mem::replace(&mut self.pointer_hidden, hide) {
+            let windows = std::iter::once(&self.running.window).chain(self.running.sides.iter().map(|s| &s.window));
+            windows.for_each(|window| window.set_cursor_visible(!hide));
+        }
+    }
+}
+
 impl ApplicationHandler for App {
     /// The window is open before the app is made ([`Viewer`]).
     fn resumed(&mut self, _: &ActiveEventLoop) {}
@@ -381,13 +474,7 @@ impl ApplicationHandler for App {
     fn exiting(&mut self, _: &ActiveEventLoop) {
         // The drive's end for the automatic force-feedback sensitivity.
         self.scene.ffb.finish();
-        if let (Some(path), Some(splits)) =
-            (&self.save_replay, self.scene.live.as_ref().and_then(|live| live.splits.as_ref()))
-        {
-            if let Err(e) = rbr_recording::replay::save_result(path, splits) {
-                eprintln!("viewer: replay result: {e}");
-            }
-        }
+        self.save_result();
         if let Some(latency) = self.latency.take() {
             eprintln!("viewer: {}", latency.summary());
         }
@@ -414,8 +501,10 @@ impl ApplicationHandler for App {
                 event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat, .. },
                 ..
             } => match state {
+                // A held key is one press, but for the menus' arrows, and for stepping a recorded drive.
+                ElementState::Pressed if repeat && !self.repeats(code) => {}
                 ElementState::Pressed if self.results.is_some() => {
-                    self.results_key(code, repeat);
+                    self.results_key(code);
                 }
                 ElementState::Pressed
                     if matches!(code, KeyCode::Enter | KeyCode::NumpadEnter) && self.accept_message() => {}
@@ -423,9 +512,11 @@ impl ApplicationHandler for App {
                     self.replay_key(code, event_loop);
                 }
                 ElementState::Pressed if self.scene.live.is_some() && code == KeyCode::Escape => {
+                    self.device = Device::Keys;
                     self.press(Action::Pause);
                 }
                 ElementState::Pressed if self.menu.is_some() => {
+                    self.device = Device::Keys;
                     match self.bindings.action_for_key(code) {
                         Some(Action::Pause) => self.press(Action::Pause),
                         _ => Nav::of_key(code).into_iter().for_each(|nav| self.menu_nav(nav)),
@@ -441,6 +532,7 @@ impl ApplicationHandler for App {
                         self.look = ChaseLook::default();
                     }
                     if self.scene.live.is_some() {
+                        self.device = Device::Keys;
                         if let Some(action) = self.bindings.action_for_key(code) {
                             self.press(action);
                         }
@@ -473,18 +565,20 @@ impl ApplicationHandler for App {
             },
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = Some(position);
+                self.pointer_moved = Instant::now();
                 self.results_hover();
-                self.hud_drag();
+                self.menu_hover();
             }
             WindowEvent::CursorLeft { .. } => self.pointer = None,
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } if self.results.is_some() => {
                 if state == ElementState::Pressed {
+                    self.device = Device::Keys;
                     self.results_click();
                 }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 let pressed = state == ElementState::Pressed;
-                self.looking = !self.hud_hold(pressed) && pressed && !self.accept_message();
+                self.looking = !self.menu_press(pressed) && pressed && !self.accept_message();
             }
             WindowEvent::MouseWheel { delta, .. } if self.scene.playback.is_some() => {
                 let lines = match delta {
@@ -519,6 +613,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.serve_poll();
         let since = |(_, from): (f32, QuitFrom)| match from {
             QuitFrom::Open => Some(self.started),
             QuitFrom::Go => self.went,

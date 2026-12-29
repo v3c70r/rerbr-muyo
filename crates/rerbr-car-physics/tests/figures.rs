@@ -1,10 +1,10 @@
 //! The figures of a car at rest (`figures.rs`): each against a hand computation from the same car's parameters, on the
 //! synthetic car (every number from its spec: a plain AWD car with straight struts, `J = 1`, the library's tyre) and
-//! on the Golf II GTI 16V spec's published figures.
+//! on the checks' car, the Golf II GTI 16V (`docs/cars.md`), its published figures.
 
-mod common;
+use crate::common;
 
-use rbr_car_spec::car::Car as SpecCar;
+use rbr_car_spec::fixture::checks_spec;
 use rerbr_car_physics::figures::{figures, Figures, BRAKE_DECELERATIONS_G};
 
 const G: f32 = 9.80665;
@@ -16,16 +16,11 @@ fn close(got: f32, want: f32, tol: f32, what: &str) {
     );
 }
 
-fn golf_spec() -> SpecCar {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/cars/vw-golf-ii-gti-16v-gra/car.json");
-    SpecCar::read(&path).expect("the Golf spec reads")
-}
-
-fn golf(surface: &str) -> Figures {
-    let spec = golf_spec();
+fn golf(surface: &str) -> Option<Figures> {
+    let spec = checks_spec()?;
     let variant = spec.variant_for(surface).expect("variant").to_owned();
     let options = rerbr_car_physics::BuildOptions { variant: Some(variant), ..Default::default() };
-    figures(&mut rerbr_car_physics::build_with(&spec, options).expect("builds"))
+    Some(figures(&mut rerbr_car_physics::build_with(&spec, options).expect("builds")))
 }
 
 #[test]
@@ -89,17 +84,17 @@ fn the_synthetic_cars_figures_match_the_hand_computation() {
     }
     assert!(f.ideal_brake_front_share[0] < f.ideal_brake_front_share[2]);
 
-    // Gears: AWD on 0.31 m tyres at 7200 rpm, `n / (ratio x final) r` for each of the six forward gears.
+    // Gears: AWD on 0.31 m tyres (rolling on 0.971 of it) at 7200 rpm, `n / (ratio x final) r` for each of the six forward gears.
     assert_eq!(f.gear_speed_at_limit_kmh.len(), 6);
     let omega = 7200.0 * std::f32::consts::TAU / 60.0;
     for (v, ratio) in f.gear_speed_at_limit_kmh.iter().zip([3.2f32, 2.1, 1.6, 1.3, 1.05, 0.85]) {
-        close(*v, omega / (ratio * 4.0) * 0.31 * 3.6, 0.005, "road speed at the limit");
+        close(*v, omega / (ratio * 4.0) * 0.31 * 0.971 * 3.6, 0.005, "road speed at the limit");
     }
 }
 
 #[test]
 fn the_golf_tarmac_figures_are_the_validated_ones() {
-    let f = golf("tarmac");
+    let Some(f) = golf("tarmac") else { return };
     eprintln!("{f:#?}");
     assert!(f.static_load.iter().all(|l| l.is_finite() && *l > 0.0));
     assert!(f.axles.iter().all(|a| [a.wheel_rate, a.sprung_mass, a.ride_frequency, a.roll_stiffness]
@@ -123,9 +118,45 @@ fn the_golf_tarmac_figures_are_the_validated_ones() {
 
 #[test]
 fn the_golf_gravel_figures_are_finite() {
-    let f = golf("gravel");
+    let Some(f) = golf("gravel") else { return };
     eprintln!("{f:#?}");
     assert!(f.cg_height.is_finite() && f.static_stability_factor.is_finite());
     assert!(f.axles.iter().all(|a| a.ride_frequency.is_finite() && a.ride_frequency > 1.0 && a.ride_frequency < 3.5));
     close(f.front_weight_share, 0.62, 0.02, "front weight share");
+}
+
+/// The wheels' stance is the setup's: the stated camber and toe stand at rest, a degree more camber leans the front wheels
+/// a degree and leaves the rear's.
+#[test]
+fn the_golf_s_wheels_stand_at_the_stated_camber_and_toe() {
+    let Some(golf) = checks_spec() else { return };
+    let build = |camber: f64, toe: f64| {
+        let mut spec = golf.clone();
+        spec.axles[0].static_camber_deg = Some(camber);
+        spec.axles[0].static_toe_deg = Some(toe);
+        let mut car = rerbr_car_physics::build(&spec).expect("builds");
+        let wheels = figures(&mut car).wheels;
+        for (i, wheel) in wheels.iter().enumerate().take(2) {
+            let (c, t) = (wheel.camber.to_degrees(), wheel.toe_in.to_degrees());
+            assert!((c - camber as f32).abs() < 0.05, "wheel {i}: camber {c}, stated {camber}");
+            assert!((t - toe as f32).abs() < 0.03, "wheel {i}: toe-in {t}, stated {toe}");
+        }
+        wheels
+    };
+    let (a, b) = (build(-1.0, 0.0), build(-2.0, 0.2));
+    eprintln!("{a:#?}\n{b:#?}");
+    let degrees = |v: f32| v.to_degrees();
+    for i in 0..2 {
+        assert!((degrees(b[i].camber - a[i].camber) + 1.0).abs() < 0.05, "a degree more camber");
+        assert!((degrees(b[i].toe_in - a[i].toe_in) - 0.2).abs() < 0.03, "0.2 degrees more toe-in");
+        assert!(degrees(a[i].caster) > 0.0 && degrees(a[i].caster) < 10.0, "caster {}", degrees(a[i].caster));
+        assert!(degrees(a[i].kingpin) > 0.0 && degrees(a[i].kingpin) < 25.0, "kingpin {}", degrees(a[i].kingpin));
+        assert!(a[i].trail > 0.0 && a[i].trail < 0.06, "trail {}", a[i].trail);
+        assert!((degrees(b[i + 2].camber - a[i + 2].camber)).abs() < 0.02, "the rear stays");
+    }
+    for w in a {
+        assert!(w.bump_travel > 0.0 && w.droop_travel > 0.0 && w.bump_travel + w.droop_travel < 0.4, "{w:?}");
+    }
+    // Left and right mirror each other.
+    assert!(degrees(a[0].camber - a[1].camber).abs() < 0.02 && degrees(a[0].toe_in - a[1].toe_in).abs() < 0.02);
 }

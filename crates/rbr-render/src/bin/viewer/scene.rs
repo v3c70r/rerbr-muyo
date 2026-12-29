@@ -1,10 +1,11 @@
 //! Loading what the viewer shows, and the reports of what loaded.
 
-use crate::args::{Args, HudOptions};
+use crate::args::Args;
 use crate::loading::Step;
 use rbr_formats::data::Data;
 use rbr_input::controls::Controls;
 use rbr_recording::detach::{DoorAngle, PartPose};
+use rbr_recording::replay::{has, value};
 use rbr_render::actors::{self, Actors};
 use rbr_render::atmosphere::Rain;
 use rbr_render::camera::Orbit;
@@ -18,7 +19,7 @@ use rbr_render::ghost;
 use rbr_render::glass;
 use rbr_render::hud::model::{CustomKey, HudModel};
 use rbr_render::hud::pace;
-use rbr_render::hud::school;
+use rbr_render::hud::{options, school};
 use rbr_render::live::Live;
 use rbr_render::mirrors;
 use rbr_render::particles;
@@ -66,7 +67,7 @@ pub struct Scene {
     pub dials: Option<Dials>,
     /// The cockpit's moving needles (`rbr_render::needles`), with a drive.
     pub needles: Option<rbr_render::needles::Needles>,
-    pub hud: HudOptions,
+    pub hud: options::Options,
     /// The ghost car and the ghost recording, with a drive.
     pub ghost: Option<ghost::Session>,
     /// The school lesson's demonstration or ride (a lesson's drive in the brief state).
@@ -144,6 +145,9 @@ impl Scene {
         }
         renderer.set_stage_lamps(&self.stage_lamps);
         renderer.set_precipitation(self.precipitation);
+        if let Some(ground) = self.particles.as_ref().and_then(|p| p.snow_ground.as_ref()) {
+            renderer.set_snow_ground(ground.clone());
+        }
         renderer.set_cabin_sun(self.cabin_sun.clone());
         renderer.set_cabin_mask(self.cabin_mask);
         if let Some(grass) = &self.grass {
@@ -167,18 +171,18 @@ pub fn load(args: &Args, data: &Data, progress: &mut dyn FnMut(Step)) -> Result<
     if let Some(dir) = &args.upscale {
         match upscale::Upscaler::find(dir) {
             Some(upscaler) => {
-                // The stage's textures magnified from the road, within the budget, by `--size` (the launcher's
+                // The stage's textures worth it from the road, within the budget, by `--size` (the launcher's
                 // choice, fullscreen too): the temporal upscale samples textures for the frame, not the render scale.
                 let frame = args.size.map_or(720, |(_, height)| height);
                 let planned = std::time::Instant::now();
                 let plan = upscale::stage_plan(&scene.stage, frame);
                 let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
                 eprintln!(
-                    "upscale: {} stage textures to upscale ({} of them 2x), {} never magnified, {} past the {:.0} GB \
+                    "upscale: {} stage textures to upscale ({} of them 2x), {} not worth it, {} past the {:.0} GB \
                      budget (+{:.1} GB; planned in {:.0} ms)",
                     plan.picks.len(),
                     plan.picks.values().filter(|&&max| max < upscale::MAX).count(),
-                    plan.unmagnified,
+                    plan.not_worth,
                     plan.over_budget,
                     gb(upscale::STAGE_BUDGET),
                     gb(plan.added),
@@ -251,9 +255,15 @@ fn load_scene<'scope, 'env>(
     match (&args.stage, &args.car) {
         (None, Some(name)) => {
             progress(Step::Car);
-            let mut car =
-                car::load_fitted(data, name, car::placement_at(None), car::Set::Exterior, false, fitted(args))
-                    .map_err(error)?;
+            let mut car = car::load_fitted(
+                data,
+                name,
+                car::placement_at(None),
+                car::Set::Exterior,
+                args.light_pod.parts(false),
+                fitted(args),
+            )
+            .map_err(error)?;
             car.add_inner_glass();
             damage_static(&mut car, args);
             let car = car.at_rest();
@@ -275,10 +285,13 @@ fn load_scene<'scope, 'env>(
             // ground relief.
             if grass.is_some() || stage.has_sheen() || args.enhance.relief {
                 stage.mark_surfaces(&maps, grass.is_some());
+            } else if !folder_snow(args, name) {
+                stage.find_snow(&maps);
             }
             rbr_btb::phases::mark("viewer: stage load + mark surfaces");
             stage.atmosphere.fog = args.fog;
-            stage.atmosphere.clouds = args.clouds;
+            // `--clouds`, else the stage's own (`[ReRbrAir]` `clouds`).
+            stage.atmosphere.clouds = args.clouds.or(stage.atmosphere.clouds);
             stage.atmosphere.ambient_share = args.ambient;
             // The rain or snow, decided once: `--precipitation`, else ours by the road's wetness (`Rain::of_weather`).
             // The sky, the particles, the glass and the sound all take it ([`Scene::precipitation`]). Ours falls from
@@ -312,7 +325,8 @@ fn load_scene<'scope, 'env>(
             // With a drive: the roadside the helicopter lands clear of, the engine's reflections follow and the body
             // brushes.
             let drive = car_name.is_some() && (args.drive.is_some() || args.live.is_some());
-            let roadside = drive.then(|| rbr_render::roadside::Roadside::load(data, name, probe.clone()));
+            let load = || rbr_render::roadside::Roadside::load(data, name, probe.clone());
+            let roadside = drive.then(|| load().under(&stage.atmosphere));
             let mut actors = load_actors(data, name, &mut stage, probe.clone(), args, roadside.as_ref());
             let people = rbr_render::people::groups(&stage, actors.characters.as_ref());
             // Before the car: the playback keeps the car's mesh indices.
@@ -334,11 +348,11 @@ fn load_scene<'scope, 'env>(
                             car_name,
                             car::placement_at(stage.start),
                             car::Set::Exterior,
-                            lit(&day_clock),
+                            args.light_pod.parts(lit(&day_clock)),
                             fitted(args),
                         )
                         .map_err(error)?;
-                        car.set_lights(&args.car_lights.lamps, args.car_year);
+                        car.set_lights(&args.car_lights, args.car_year);
                         damage_static(&mut car, args);
                         report_car(&car.at_rest().add_to_stage(&mut stage));
                     }
@@ -364,11 +378,11 @@ fn load_scene<'scope, 'env>(
                             car_name,
                             car::placement_at(None),
                             car::Set::Exterior,
-                            lit(&day_clock),
+                            args.light_pod.parts(lit(&day_clock)),
                             fitted(args),
                         )
                         .map_err(error)?;
-                        car.set_lights(&args.car_lights.lamps, args.car_year);
+                        car.set_lights(&args.car_lights, args.car_year);
                         car.add_inner_glass();
                         let (model, damage) = (car.meshes.clone(), car.damage.clone());
                         let (lamp_points, (lo, hi)) =
@@ -376,7 +390,7 @@ fn load_scene<'scope, 'env>(
                         report_car(&car.add_to_stage(&mut stage));
                         // Both sets are in the stage before the playback looks up their meshes: adding sorts it.
                         let (mut interior, mut interior_damage, sun_in, window_tints) =
-                            add_interior(data, car_name, &mut stage, &model, lit(&day_clock))?;
+                            add_interior(data, car_name, &mut stage, &model, args.light_pod.parts(lit(&day_clock)))?;
                         (cabin_sun, tints) = (sun_in, window_tints);
                         car::follow_dents(&interior, &mut interior_damage, &model, &damage);
                         let rsf = args
@@ -541,22 +555,26 @@ fn load_scene<'scope, 'env>(
 /// An `--at` frame, the detached parts' poses it first lists, and the doors' hinge angles then.
 type Detaching = (isize, Vec<PartPose>, Vec<DoorAngle>);
 
-/// The live process (`--live`) and its drive: the first frame, then the `--at` frames, with the frames that first list
-/// a detached part, so that it starts where its body left the car. A screenshot steps the process in lockstep
-/// (`Live::lockstep`), a window drives it in real time. A replay's screenshot reads the replay back to back in real
-/// time (`--replay-pace free`): lockstep's `--frames -` takes no `--replay` beside it.
 /// The live command with the start board's clock at the hour the stage is drawn at (`--start-time`), unless it names
 /// one or races a championship stage (the season's clock).
 fn with_start_time(command: &[String], clock: Option<&relight::Clock>) -> Vec<String> {
     let mut command = command.to_vec();
-    let named = command.iter().any(|a| a == "--start-time" || a == "--championship");
-    if let (Some(clock), false) = (clock, named) {
+    if let (Some(clock), false) = (clock, has_clock(&command)) {
         let minutes = (clock.start * 60.0).round() as u32 % (24 * 60);
         command.extend(["--start-time".to_owned(), format!("{}:{:02}", minutes / 60, minutes % 60)]);
     }
     command
 }
 
+/// Whether the live `command` has a clock of its own: a start time, or a championship stage's (the season's).
+fn has_clock(command: &[String]) -> bool {
+    has(command, "--start-time") || has(command, "--championship")
+}
+
+/// The live process (`--live`) and its drive: the first frame, then the `--at` frames, with the frames that first list
+/// a detached part, so that it starts where its body left the car. A screenshot steps the process in lockstep
+/// (`Live::lockstep`), a window drives it in real time. A replay's screenshot reads the replay back to back in real
+/// time (`--replay-pace free`): lockstep's `--frames -` takes no `--replay` beside it.
 fn start_live(
     args: &Args,
     data: &Data,
@@ -564,7 +582,7 @@ fn start_live(
 ) -> Result<(Live, Drive, Vec<Detaching>, Option<Demo>), String> {
     // Watching a replay serves its frames, not the viewer's payloads, so lockstep's `--frames -` (which takes no
     // `--replay`) cannot step it: the replay runs back to back, its answers read to `--at`.
-    let replay = command.iter().any(|a| a == "--replay");
+    let replay = has(command, "--replay");
     if replay && args.at_drive.is_some() {
         return Err("--at-drive takes no --replay (the replay drives)".to_owned());
     }
@@ -578,7 +596,7 @@ fn start_live(
     };
     process.hud_model = HudModel::with_stack(args.hud.stack);
     use_custom_hud(&mut process, args, data, command);
-    let first = process.first_frame()?;
+    let mut drive = process.first_frame()?;
     // A school lesson's drive opens on the brief: its demonstration or ride plays there (viewer-only).
     let demo = process
         .hud_model
@@ -596,7 +614,6 @@ fn start_live(
             if demo.ride() { ", the confirm ends it" } else { "" },
         );
     }
-    let mut drive = process.parse(&first)?;
     // A school lesson's drive resolves its failed end's reasons through the English table (unknown keys
     // are skipped at the panel).
     if process.hud_model.view().school.is_some() {
@@ -605,7 +622,7 @@ fn start_live(
     // `--at N`: N more frames with no keys pressed, before the screenshot; with `--at-drive` each frame sends the
     // recording's control of the step it feeds, so the first one goes through the countdown's frames, which step nothing.
     // A replay's `--at N` reads its next N answers instead: the replay drives, each answer standing for its periods.
-    let (mut stepped, mut seen, mut detaching) = (0, Vec::new(), Vec::new());
+    let (mut seen, mut detaching) = (Vec::new(), Vec::new());
     if replay {
         if args.at.unwrap_or(0) > 0 {
             process.resume();
@@ -614,7 +631,7 @@ fn start_live(
             let Some((frame, _)) = process.next_answer() else {
                 return Err(format!("the replay ends before --at {} (after {k} frames)", args.at.unwrap_or(0)));
             };
-            drive.extend(process.parse(&frame)?);
+            drive.extend(frame);
             if process.detached.iter().any(|p| !seen.contains(&p.part)) {
                 seen.extend(process.detached.iter().map(|p| p.part));
                 detaching.push((k as isize + 1, process.detached.clone(), process.doors.clone()));
@@ -627,10 +644,12 @@ fn start_live(
         None => Vec::new(),
     };
     let neutral = Controls::default().payload();
+    let step = |drive: &Drive| drive.samples().last().map_or(0, |sample| sample.step);
+    let start = step(&drive);
     for k in 0..args.at.unwrap_or(0) {
+        let stepped = (step(&drive) - start) as usize;
         let frame = process.step_payload_periods(recorded.get(stepped).unwrap_or(&neutral), args.at_periods)?;
-        stepped += rbr_recording::Frames::new(&frame).map(|f| f.map_or(0, |f| f.substeps as usize)).sum::<usize>();
-        drive.extend(process.parse(&frame)?);
+        drive.extend(frame);
         if process.detached.iter().any(|p| !seen.contains(&p.part)) {
             seen.extend(process.detached.iter().map(|p| p.part));
             detaching.push((k as isize + 1, process.detached.clone(), process.doors.clone()));
@@ -686,6 +705,7 @@ fn light(args: &Args, stage: &mut Stage, name: &str) -> relight::Clock {
     let letter = stage.atmosphere.section.as_deref().map_or(letter, section_letter);
     let (at, country, stage_name, snow) = &args.stage_place;
     let site = relight::site(map, *at, country.as_deref(), stage_name, *snow);
+    let site = stage.atmosphere.stated_day.map_or(site, |day| (site.0, site.1, day));
     // The launcher names an RSF stage by its track file, so its country is read from the stage's folder.
     let rsf = || rbr_formats::stage_files::folder(name).and_then(|f| rbr_formats::rsf::open(f).ok());
     let rsf = rsf().filter(|_| country.is_none() && map != 0);
@@ -700,12 +720,14 @@ fn light(args: &Args, stage: &mut Stage, name: &str) -> relight::Clock {
     stage.atmosphere.snow_stage = !converted && (place_snow || stage.snow_ground);
     let base = stage.atmosphere.clone();
     // `--clock` wins, then `--sun`, then a championship or start-time command's own clock (the bake's, as before), then
-    // the time of day the section's comment or the stage's name states, else the bake's hour.
-    let own_clock = args.live.as_ref().is_some_and(|c| c.iter().any(|a| a == "--start-time" || a == "--championship"));
+    // the hour a converted stage states, then the time of day the section's comment or the stage's name states, else
+    // the bake's hour.
+    let own_clock = args.live.as_deref().is_some_and(has_clock);
     let sun = args.sun.filter(|_| args.clock.is_none());
     let stated = base.stated_time.filter(|_| args.clock.is_none() && sun.is_none() && !own_clock);
     let start = args.clock.or(sun.map(|moment| moment.hour(site)));
-    let start = start.or(stated.map(|(word, _)| relight::stated_hour(word, site)));
+    let stage_clock = base.stated_clock.filter(|_| args.clock.is_none() && sun.is_none() && !own_clock);
+    let start = start.or(stage_clock).or(stated.map(|(word, _)| relight::stated_hour(word, site)));
     let mut clock = relight::Clock::new(base, bake, site, letter, start, args.relight);
     if let Some(moment @ (relight::Moment::Best | relight::Moment::Golden)) = sun {
         let started = std::time::Instant::now();
@@ -740,6 +762,7 @@ fn light(args: &Args, stage: &mut Stage, name: &str) -> relight::Clock {
     let source = match (args.clock, sun) {
         (Some(_), _) => "clock",
         (None, Some(moment)) => moment.word(),
+        (None, None) if stage_clock.is_some() => "stage",
         (None, None) => stated.map_or("bake", |(_, from)| from.label()),
     };
     eprintln!(
@@ -779,8 +802,9 @@ fn load_actors(
     roadside: Option<&rbr_render::roadside::Roadside>,
 ) -> Actors {
     // Ours: a snow stage (its folder says so, or its off-road ground is snow) leaves our crowd's summer clothes out.
-    let winter = args.stage_place.3 || stage.snow_ground;
-    let options = characters::load::Options { birdstrike: args.birdstrike, seed: args.seed, winter };
+    let winter = folder_snow(args, name) || stage.snow_ground;
+    let options =
+        characters::load::Options { birdstrike: args.birdstrike, seed: args.seed, winter, recovery: args.recovery_at };
     let rescue = roadside.map(|roadside| actors::Rescue { posts: roadside.posts(), at: args.rescue_at });
     Actors::load(data, name, stage, probe, options, rescue)
 }
@@ -805,7 +829,7 @@ fn load_dials(root: &Path, install: &Path, car: &str, stage: &mut Stage) -> Opti
         eprintln!("dials: config not drawn: {skip:?}");
     }
     if dials.is_some() {
-        eprintln!("dials: RBRHUD gauges of {car} drawn");
+        eprintln!("dials: gauges of {car} drawn");
     }
     dials
 }
@@ -833,13 +857,15 @@ fn add_interior(
     car_name: &str,
     stage: &mut Stage,
     exterior: &[Mesh],
-    lit: bool,
+    lamps: car::LampParts,
 ) -> Result<Interior, String> {
-    let mut interior = car::load(data, car_name, car::placement_at(None), car::Set::Interior, lit)
+    let mut interior = car::load(data, car_name, car::placement_at(None), car::Set::Interior, lamps)
         .map_err(|e| e.to_string())?
         .after_textures_of(stage);
-    let sun_in = car::cabin::bake(&mut interior.meshes, &interior.damage, exterior, &interior.textures);
-    if let Some(sun_in) = &sun_in {
+    let mut sun_in = car::cabin::bake(&mut interior.meshes, &interior.damage, exterior, &interior.textures);
+    if let Some(sun_in) = &mut sun_in {
+        // The instruments' own light colour, where the car states one.
+        sun_in.dash *= stage.backlight.map_or(glam::Vec3::ONE, glam::Vec3::from);
         eprintln!("cabin: mean sky share {:.3}", sun_in.sky);
     }
     let tints = glass::Tints::measure(&interior.meshes, &interior.damage, &interior.textures);
@@ -872,10 +898,7 @@ fn mark_gauges(root: &Path, car_name: &str, stage: &mut Stage, interior: &mut [M
 /// The tyres the car is drawn with: `--tyre`'s, else the live command's (`rbr-standalone --tyre`, or its `--school`
 /// lesson's), else the dry tarmac tyre; ours unless `--tyres model`.
 fn fitted(args: &Args) -> Option<car::tyre::Fitted> {
-    let told = |name: &str| -> Option<u32> {
-        let command = args.live.as_deref()?;
-        command.get(command.iter().position(|word| word == name)? + 1)?.parse().ok()
-    };
+    let told = |name: &str| -> Option<u32> { value(args.live.as_deref()?, name)?.parse().ok() };
     let lesson = || rbr_school::Lesson::new(told("--school")?).map(rbr_school::Lesson::tyre);
     let kind = car::tyre::Kind::of_id(args.tyre.or_else(|| told("--tyre")).or_else(lesson).unwrap_or(0))?;
     Some(car::tyre::Fitted { kind, ours: args.tyres_ours })
@@ -912,6 +935,13 @@ fn report_car(report: &CarReport) {
     if !report.unknown_shaders.is_empty() {
         eprintln!("unknown shader classes: {:?}", report.unknown_shaders);
     }
+}
+
+/// Whether stage `name`'s folder says it is snow. The launcher names an RSF stage by its track file, which leaves
+/// `Args::stage_place` empty: its folder is read here.
+fn folder_snow(args: &Args, name: &str) -> bool {
+    let rsf = || rbr_formats::stage_files::folder(name).and_then(|f| rbr_formats::rsf::open(f).ok());
+    args.stage_place.3 || rsf().is_some_and(|rsf| rsf.surface == Some(rbr_formats::rsf::Surface::Snow))
 }
 
 /// The map number and variant letter of `track-NN_X` (0 and `O` otherwise; 0 for a BTB stage, which lies where its
@@ -975,10 +1005,10 @@ fn report_load(stage: &Stage) {
     }
 }
 
-/// Dents the car as the live process's last damage record says, cracks it by the damage emits since, hangs its
+/// Dents the car as the live process's last answer says, cracks it by the damage emits since, hangs its
 /// attached doors by their hinge angles, and places its detached parts.
 pub fn take_damage(playback: &mut Playback, process: &mut Live) {
-    playback.set_damage(&process.damage.zones);
+    playback.set_damage(&process.hud.car.dents);
     for hit in process.take_impacts() {
         playback.on_damage(hit.code, hit.index);
     }

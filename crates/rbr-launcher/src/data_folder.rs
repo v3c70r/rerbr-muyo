@@ -189,7 +189,7 @@ fn follow_file(path: &Path, from: &Path, to: &Path) -> Result<(), String> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    fs::write(path, follow(&text, from, to)).map_err(with_path(path))
+    rbr_formats::saves::write_atomic(path, follow(&text, from, to).as_bytes()).map_err(with_path(path))
 }
 
 /// `text`'s `key = value` lines whose value is a path in `from`, in `to` instead.
@@ -221,8 +221,12 @@ pub fn missing(home: &Path) -> Option<PathBuf> {
 /// Starts the launcher again with its arguments (the AppImage's file on Linux, not its mounted copy).
 pub fn restart() -> Result<(), String> {
     let appimage = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(PathBuf::from);
-    let program = appimage.or_else(|| std::env::current_exe().ok()).ok_or("no program to start")?;
-    std::process::Command::new(&program)
+    start(&appimage.or_else(|| std::env::current_exe().ok()).ok_or("no program to start")?)
+}
+
+/// Starts the launcher `program` with this one's arguments.
+pub fn start(program: &Path) -> Result<(), String> {
+    std::process::Command::new(program)
         .args(std::env::args_os().skip(1))
         .spawn()
         .map(drop)
@@ -512,7 +516,8 @@ mod tests {
                     install_folder = /mnt/games/RBR\nfolder=/home/p/.local/share/rerbr\ncar = 3\n";
         let want = "[launcher]\nngp_dll = /mnt/d/ReRBR/NGP 7.4.778/NGP.dll\n\
                     install_folder = /mnt/games/RBR\nfolder=/mnt/d/ReRBR\ncar = 3\n";
-        assert_eq!(follow(text, from, to), want);
+        // Windows joins with its own separator, which its paths take beside `/`.
+        assert_eq!(follow(text, from, to).replace('\\', "/"), want);
         assert_eq!(follow("a = /home/p/.local/share/rerbr-old/x", from, to), "a = /home/p/.local/share/rerbr-old/x");
     }
 
@@ -533,7 +538,8 @@ mod tests {
         assert_eq!(fs::read_to_string(to.join("NGP/NGP.dll")).unwrap(), "dll");
         assert_eq!(fs::read_to_string(to.join("sources/disc/Maps/a")).unwrap(), "map");
         let settings = fs::read_to_string(to.join(SETTINGS_FILE)).unwrap();
-        assert!(settings.contains(&to.join("NGP").join("NGP.dll").display().to_string()), "{settings}");
+        let moved = settings.lines().find_map(|line| line.strip_prefix("ngp_dll = ")).map(Path::new);
+        assert_eq!(moved, Some(to.join("NGP/NGP.dll").as_path()), "{settings}");
         assert!(!to.join("btb").exists() && !default.join("btb").exists() && !default.join("NGP").exists());
         move_files(&to, &default, &default, report, cancel).unwrap();
         assert_eq!(player::moved(&default), None);

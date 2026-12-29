@@ -7,21 +7,22 @@
 //! Elsewhere they come from SDL3's joysticks (`sdl` below; on macOS its HIDAPI, Game Controller and IOKit drivers):
 //! the axes and buttons in its order (unverified on macOS and Windows).
 
-use rbr_gameplay::control::NGP_GEAR_PRESS;
+use rbr_gameplay::control::{GEAR_ACTIONS, NGP_GEAR_ACTIONS, NGP_GEAR_PRESS};
 use rbr_gameplay::poll::{keyboard, Device as PollDevice, Poll, DEFAULT_RANGE};
 use rbr_gameplay::steering;
 use rbr_recording::input::{CELL_AXIS, CELL_BUTTON, CELL_STICK};
 
-use crate::bindings::{dik, Action, Bindings, Device, ACTIONS};
+use crate::bindings::{dik, Action, Binding, Bindings, Device, ACTIONS, PRESS};
 use crate::controls::Controls;
+use crate::nav::{Down, Nav};
 use crate::soft_lock::SoftLock;
 use rbr_formats::saves::action_map::Object as Target;
 
 /// The joysticks: each opened one, its state as last read, and whether its last read failed.
 pub struct Joysticks {
     list: Vec<(Device, imp::Joystick)>,
-    /// Per joystick: the read failed (unplugged); the state stays the last one read, as the game keeps a device's
-    /// entries when `GetDeviceState` fails, until [`Joysticks::reopen`] finds it again.
+    /// Per joystick: the read failed (unplugged); the state stays the last one read until [`Joysticks::reopen`] finds
+    /// it again.
     pub lost: Vec<bool>,
     context: imp::Context,
 }
@@ -133,6 +134,11 @@ impl Joysticks {
         partner(self.list[k].1.sticks(), axis)
     }
 
+    /// Whether joystick `k` is a gamepad, whose buttons the menus read by their names ([`crate::gamepads`]).
+    fn is_gamepad(&self, k: usize) -> bool {
+        !self.list[k].1.sticks().is_empty()
+    }
+
     /// Joystick `k`'s axis `axis` where it first reported, -1..1 as [`values`] has it; `None` until it has. Until then
     /// the state holds a placeholder (the centre), not where the axis is: a device that reports only when something
     /// changes has no value for an axis nothing has moved.
@@ -163,7 +169,7 @@ pub struct Input {
     pads: Vec<(Action, usize, usize)>,
     /// The bound devices not open, why.
     pub missing: Vec<String>,
-    /// The soft lock on the steering axis, if any, and the poll's place for it.
+    /// The soft lock on a wheel axis only. A stick always uses its own full travel.
     lock: Option<Lock>,
     /// How far past full lock the last poll found the wheel, degrees, signed as the steering ([`SoftLock::past`]).
     pub past_lock: f32,
@@ -172,6 +178,8 @@ pub struct Input {
     stick: Option<(usize, usize)>,
     /// The stick's dead zone and saturation, shares of its travel.
     stick_shares: (f32, f32),
+    /// The seventh gear's key (its scan code), where the action is bound: the poll has no slot for it.
+    seventh: Option<Option<u8>>,
 }
 
 /// A soft lock on joystick `joystick`'s axis `axis`, `invert` when the steering inverts it.
@@ -181,6 +189,13 @@ struct Lock {
     joystick: usize,
     axis: usize,
     invert: bool,
+}
+
+impl Lock {
+    fn for_axis(soft: SoftLock, joystick: usize, axis: u32, invert: bool, sticks: &[[u32; 2]]) -> Option<Self> {
+        // The launcher can keep a wheel's rotation settings when the player binds a gamepad.
+        partner(sticks, axis).is_none().then_some(Self { soft, joystick, axis: axis as usize, invert })
+    }
 }
 
 impl Input {
@@ -216,7 +231,7 @@ impl Input {
         let lock = soft.zip(bindings.steering_axis()).and_then(|(soft, pad)| {
             let Target::Axis(axis) = pad.object else { return None };
             let joystick = (0..joysticks.len()).position(|k| joysticks.device(k) == pad.device)?;
-            Some(Lock { soft, joystick, axis: axis as usize, invert: bindings.invert.steering })
+            Lock::for_axis(soft, joystick, axis, bindings.invert.steering, joysticks.list[joystick].1.sticks())
         });
         let stick = bindings.steering_axis().and_then(|p| {
             let Target::Axis(axis) = p.object else { return None };
@@ -233,6 +248,8 @@ impl Input {
             past_lock: 0.0,
             stick,
             stick_shares: bindings.steering.stick_shares(),
+            seventh: (bindings.get(Action::Gear7) != Binding::default())
+                .then(|| bindings.get(Action::Gear7).key.and_then(dik)),
         }
     }
 
@@ -243,8 +260,8 @@ impl Input {
 
     /// The joysticks open and not answering, by name.
     pub fn lost(&self) -> Vec<String> {
-        let names = self.names();
-        names.into_iter().zip(&self.joysticks.lost).filter(|(_, lost)| **lost).map(|(n, _)| n).collect()
+        let lost = (0..self.joysticks.len()).filter(|&k| self.joysticks.lost[k]);
+        lost.map(|k| self.joysticks.name(k).to_owned()).collect()
     }
 
     /// The joysticks open, by name.
@@ -261,8 +278,14 @@ impl Input {
         self.joysticks.read();
         self.poll.devices[0].update(keys, 0.0);
         for k in 0..self.joysticks.len() {
-            // A lost device keeps its entries: `Poll` skips the update on a failed `GetDeviceState`.
-            if !self.joysticks.lost[k] {
+            if self.joysticks.lost[k] {
+                // Its controls are let go (ours): the game skips the update on a failed `GetDeviceState`, which holds the
+                // throttle and the steering where they were.
+                self.poll.devices[k + 1].release();
+                if self.lock.is_some_and(|l| l.joystick == k) {
+                    self.past_lock = 0.0;
+                }
+            } else {
                 match self.lock.filter(|l| l.joystick == k) {
                     Some(lock) => {
                         let mut state = self.joysticks.state(k).to_vec();
@@ -281,6 +304,9 @@ impl Input {
         }
         *pads = [0.0; ACTIONS];
         for &(a, d, e) in &self.pads {
+            if d > 0 && self.joysticks.lost[d - 1] {
+                continue;
+            }
             let entry = &self.poll.devices[d].entries[e];
             let v = entry.value();
             pads[a as usize] = if entry.is_axis() { (v + 1.0) * 0.5 } else { v };
@@ -293,8 +319,15 @@ impl Input {
             raw.channels[0] = steering::stick(raw.channels[0], y, dead_zone, saturation);
             raw.select[0] = u32::from(CELL_STICK);
         }
-        let gears = self.poll.gear_actions();
-        let bits = |test: &dyn Fn(Option<f32>) -> bool| (0..8).filter(|&k| test(gears[k])).fold(0, |b, k| b | 1 << k);
+        let mut gears = [None; GEAR_ACTIONS];
+        gears[..NGP_GEAR_ACTIONS].copy_from_slice(&self.poll.gear_actions());
+        gears[NGP_GEAR_ACTIONS] = self.seventh.map(|key| {
+            let key = key.is_some_and(|k| keys[usize::from(k)] & 0x80 != 0);
+            pads[Action::Gear7 as usize].max(f32::from(u8::from(key)))
+        });
+        let bits = |test: &dyn Fn(Option<f32>) -> bool| {
+            gears.iter().enumerate().filter(|(_, &v)| test(v)).fold(0, |b, (k, _)| b | 1 << k)
+        };
         let [steering, throttle, brake, handbrake, clutch] = raw.channels;
         let cells = raw.select.map(|c| c as u8);
         Controls {
@@ -313,6 +346,35 @@ impl Input {
         }
     }
 
+    /// The menus' moves the wheel holds down as of the last poll, whose device inputs are `pads`: its d-pad's, and its gear
+    /// up and down as the select and the back (which button is which, no wheel says). So does every bound device but the
+    /// gamepads, whose own buttons do.
+    pub fn menu(&self, pads: &[f32; ACTIONS]) -> Down {
+        let wheel = |k: usize| !self.joysticks.lost[k] && !self.joysticks.is_gamepad(k);
+        let mut down = Down::default();
+        for k in (0..self.joysticks.len()).filter(|&k| wheel(k)) {
+            for (nav, held) in
+                [Nav::Up, Nav::Down, Nav::Left, Nav::Right].into_iter().zip(self.joysticks.list[k].1.hat())
+            {
+                down[nav as usize] |= held;
+            }
+        }
+        for (action, nav) in [(Action::GearUp, Nav::Select), (Action::GearDown, Nav::Back)] {
+            let held = pads[action as usize] > PRESS;
+            down[nav as usize] = held && self.pads.iter().any(|&(a, d, _)| a == action && d > 0 && wheel(d - 1));
+        }
+        down
+    }
+
+    /// Whether a wheel moves through the menus ([`Input::menu`]): one with a d-pad, and its gear up and down bound.
+    pub fn wheel_menu(&self) -> bool {
+        let wheel = |k: usize| !self.joysticks.is_gamepad(k);
+        (0..self.joysticks.len()).any(|k| wheel(k) && self.joysticks.list[k].1.has_hat())
+            && [Action::GearUp, Action::GearDown]
+                .iter()
+                .all(|action| self.pads.iter().any(|(a, d, _)| a == action && *d > 0 && wheel(d - 1)))
+    }
+
     /// Opens everything again, in the same context, when a bound joystick that was not connected is now; whether it
     /// did. The poll starts fresh, as at the open.
     pub fn find_missing(&mut self, bindings: &Bindings) -> bool {
@@ -324,21 +386,10 @@ impl Input {
         true
     }
 
-    /// Opens the lost joysticks again if they are back (the keepalive's).
+    /// Opens the lost joysticks again if they are back (the keepalive's). Such a device is a fresh one to the game, as
+    /// [`Input::controls`] left it: its axes settle again.
     pub fn reopen(&mut self) {
-        let lost = self.joysticks.lost.clone();
         self.joysticks.reopen();
-        // A device opened again is a fresh one to the game: its axes settle again.
-        for (k, was) in lost.iter().enumerate() {
-            if *was && !self.joysticks.lost[k] {
-                let (axes, buttons) = self.joysticks.objects(k);
-                let fresh =
-                    PollDevice::new([0; 16], &rbr_gameplay::poll::wine::objects(axes, buttons), |_| DEFAULT_RANGE);
-                if fresh.entries.len() == self.poll.devices[k + 1].entries.len() {
-                    self.poll.devices[k + 1] = fresh;
-                }
-            }
-        }
     }
 }
 
@@ -356,6 +407,12 @@ fn soft_lock_axis(state: &mut [u8], lock: Lock) -> f32 {
     } else {
         past
     }
+}
+
+/// A hat's directions held (up, down, left, right) from its two axes, -1..1 with up and left negative (evdev's).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn hat_directions([x, y]: [i32; 2]) -> [bool; 4] {
+    [y < 0, y > 0, x < 0, x > 0]
 }
 
 /// The keyboard's state (`c_dfDIKeyboard`): 0x80 at each held key's DIK code.
@@ -494,6 +551,10 @@ mod evdev {
         state: Vec<u8>,
         /// A gamepad's sticks, `[x, y]` axes (`ABS_X` with `ABS_Y`, `ABS_RX` with `ABS_RY`).
         sticks: Vec<[u32; 2]>,
+        /// The digital hats' first codes (a d-pad's `ABS_HAT0X`, its `ABS_HAT0Y` the next), and what they held at the last
+        /// read: up, down, left, right.
+        hats: Vec<u32>,
+        hat: [bool; 4],
     }
 
     impl Joystick {
@@ -536,7 +597,7 @@ mod evdev {
         fn new(file: File, absbits: &[u8], keybits: &[u8], actual: bool) -> Joystick {
             let mut name = [0u8; 256];
             ioctl(&file, 0x06, &mut name);
-            let name = String::from_utf8_lossy(name.split(|&b| b == 0).next().unwrap_or(&[])).into_owned();
+            let name = rbr_formats::le::c_str(&name);
             let keys: Vec<u32> = (BTN_JOYSTICK..KEY_MAX).chain(0..BTN_JOYSTICK).filter(|&k| bit(keybits, k)).collect();
             // A pair of hat codes SDL takes for a digital hat (`GuessIfAxesAreDigitalHat`) is not an axis.
             let hat = |pair: u32| {
@@ -546,16 +607,18 @@ mod evdev {
                 let quiet = |i: Option<AbsInfo>| i.is_none_or(|i| i.fuzz == 0 && i.flat == 0 && i.resolution == 0);
                 (x.is_some() || y.is_some()) && (digital(x) && digital(y) || quiet(x) && quiet(y))
             };
+            let hats: Vec<u32> = (ABS_HAT0X..=ABS_HAT3Y).step_by(2).filter(|&pair| hat(pair)).collect();
             let axes: Vec<_> = (0..ABS_MAX)
                 .filter(|&k| bit(absbits, k))
-                .filter(|&k| !((ABS_HAT0X..=ABS_HAT3Y).contains(&k) && hat(ABS_HAT0X + (k - ABS_HAT0X) / 2 * 2)))
+                .filter(|k| !hats.iter().any(|&pair| (pair..=pair + 1).contains(k)))
                 .filter_map(|k| abs(&file, k).map(|i| (k, i.minimum, i.maximum, i.value, actual)))
                 .collect();
             let state = wine::state(&vec![CENTRE; axes.len()], &vec![false; keys.len()]);
             let index = |code: u32| axes.iter().position(|a| a.0 == code).map(|k| k as u32);
             let pairs: &[(u32, u32)] = if bit(keybits, BTN_SOUTH) { &[(ABS_X, ABS_Y), (ABS_RX, ABS_RY)] } else { &[] };
             let sticks = pairs.iter().filter_map(|&(x, y)| Some([index(x)?, index(y)?])).collect();
-            let mut joystick = Joystick { file, name, axes, keys, reported: false, state, sticks };
+            let mut joystick =
+                Joystick { file, name, axes, keys, reported: false, state, sticks, hats, hat: [false; 4] };
             // SDL sends the buttons held when it opens the device; the axes not.
             let mut keybits = [0u8; KEY_BYTES];
             joystick.reported =
@@ -583,6 +646,15 @@ mod evdev {
             &self.sticks
         }
 
+        /// The d-pad's directions held at the last read: up, down, left, right.
+        pub fn hat(&self) -> [bool; 4] {
+            self.hat
+        }
+
+        pub fn has_hat(&self) -> bool {
+            !self.hats.is_empty()
+        }
+
         /// The axis's dinput value when it was opened, once it has changed or was read `actual`: what winebus reports
         /// of it; `None` while it holds the centre.
         pub fn first(&self, axis: u32) -> Option<i32> {
@@ -603,6 +675,11 @@ mod evdev {
                     Some(info) => values[k] = info.value,
                     None => return false,
                 }
+            }
+            self.hat = [false; 4];
+            for &pair in &self.hats {
+                let held = super::hat_directions([pair, pair + 1].map(|k| abs(&self.file, k).map_or(0, |i| i.value)));
+                self.hat = std::array::from_fn(|k| self.hat[k] | held[k]);
             }
             let axes = self.axes.len();
             for (k, (_, min, max, opened, moved)) in self.axes.iter_mut().enumerate() {
@@ -715,6 +792,8 @@ mod sdl {
         /// A gamepad's sticks, `[x, y]` axes, from its SDL mapping.
         #[cfg_attr(target_os = "linux", allow(dead_code))]
         sticks: Vec<[u32; 2]>,
+        /// What its hats held at the last read: up, down, left, right.
+        hat: [bool; 4],
     }
 
     impl Joystick {
@@ -755,7 +834,7 @@ mod sdl {
                     )
                 };
                 let state = wine::state(&vec![wine::axis(0); axes as usize], &vec![false; buttons as usize]);
-                let mut joystick = Joystick { handle, name, axes, buttons, state, sticks };
+                let mut joystick = Joystick { handle, name, axes, buttons, state, sticks, hat: [false; 4] };
                 joystick.read(context);
                 out.push((device, joystick));
             }
@@ -781,6 +860,16 @@ mod sdl {
         #[cfg_attr(target_os = "linux", allow(dead_code))]
         pub fn sticks(&self) -> &[[u32; 2]] {
             &self.sticks
+        }
+
+        /// The d-pad's directions held at the last read: up, down, left, right.
+        pub fn hat(&self) -> [bool; 4] {
+            self.hat
+        }
+
+        pub fn has_hat(&self) -> bool {
+            // SAFETY: the handle is open until the drop.
+            unsafe { SDL_GetNumJoystickHats(self.handle.0) > 0 }
         }
 
         /// The axis's dinput value at its first report (SDL knows it at once for the gamepads it has drivers for);
@@ -810,6 +899,8 @@ mod sdl {
                     let down = SDL_GetJoystickButton(joystick, k as i32);
                     self.state[4 * self.axes as usize + k] = if down { 0x80 } else { 0 };
                 }
+                let held = (0..SDL_GetNumJoystickHats(joystick)).fold(0, |h, k| h | SDL_GetJoystickHat(joystick, k));
+                self.hat = [SDL_HAT_UP, SDL_HAT_DOWN, SDL_HAT_LEFT, SDL_HAT_RIGHT].map(|d| held & d != 0);
             }
             true
         }
@@ -819,6 +910,16 @@ mod sdl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bound_stick_ignores_the_wheels_soft_lock() {
+        let soft = SoftLock::new(Some(540), Some(900)).unwrap();
+        for axis in 0..4 {
+            let lock = Lock::for_axis(soft, 0, axis, true, &[[0, 1], [2, 3]]);
+            assert!(lock.is_none(), "stick axis {axis}");
+        }
+        assert!(Lock::for_axis(soft, 0, 0, true, &[]).is_some());
+    }
 
     #[test]
     fn the_soft_lock_reaches_full_lock_early_and_tells_how_far_past() {
@@ -849,6 +950,14 @@ mod tests {
         assert_eq!(mapping_sticks(ds5), [[0, 1], [2, 3]]);
         assert_eq!(mapping_sticks("x,wheel,leftx:a0,lefty:b4,"), Vec::<[u32; 2]>::new(), "a stick on a button");
         assert_eq!((partner(&[[0, 1], [3, 4]], 4), partner(&[[0, 1]], 2)), (Some(3), None));
+    }
+
+    #[test]
+    fn a_hat_s_directions() {
+        assert_eq!(hat_directions([0, 0]), [false; 4]);
+        assert_eq!(hat_directions([0, -1]), [true, false, false, false]);
+        assert_eq!(hat_directions([1, 1]), [false, true, false, true]);
+        assert_eq!(hat_directions([-1, 0]), [false, false, true, false]);
     }
 
     #[test]
@@ -888,6 +997,7 @@ mod tests {
             let (ours, theirs) = (joystick.state(), other.state());
             let axes = 4 * joystick.axes() as usize;
             assert_eq!(ours[axes..], theirs[axes..], "{}", joystick.name());
+            assert_eq!((joystick.has_hat(), joystick.hat()), (other.has_hat(), other.hat()), "{}", joystick.name());
             let rest = rbr_gameplay::poll::wine::axis(0).to_le_bytes();
             for (k, (ours, theirs)) in ours[..axes].chunks(4).zip(theirs[..axes].chunks(4)).enumerate() {
                 assert!(ours == theirs || ours == rest, "{} axis {k}: {ours:?}, evdev {theirs:?}", joystick.name());

@@ -124,10 +124,22 @@ const fn fact(folder: &'static str, cylinders: u32) -> Fact {
     Fact { folder, cylinders: Some(cylinders), actuation: None, idle: None, anti_lag: None }
 }
 
-const FACTS: [Fact; 12] = [
+const FACTS: [Fact; 24] = [
+    fact("Audi_quattro_Grp4", 5),
+    fact("Audi_quattro_A1_GrpB", 5),
     fact("Audi_quattro_A2_GrpB", 5),
+    fact("Audi_Sport_quattro_GrpB", 5),
+    fact("Audi_200_quattro_GrpA", 5),
+    fact("BMW_M1_GrpB", 6),
+    fact("BMW_M3_E36_GrpA", 6),
+    fact("Lancia_Stratos_HF_Grp4", 6),
+    fact("Lotus_Exige_S_RGT", 6),
+    fact("Porsche_911_GT3_RS_2007_RGT", 6),
+    fact("Porsche_911_GT3_RS_2010_RGT", 6),
+    fact("Aston_Martin_Vantage_RGT", 8),
     fact("Porsche_911_SC_3.0_Grp4", 6),
     fact("Porsche_911_SC_RS_GrpB", 6),
+    fact("Ford_Fiesta_Mk_VIII_R2", 3),
     fact("Ford_Fiesta_Rally3", 3),
     fact("Ford_Fiesta_Rally3_Evo", 3),
     fact("Ford_Fiesta_Rally4", 3),
@@ -233,6 +245,7 @@ pub fn classify(car: &Car, turbo: bool) -> Class {
         class.idle = f.idle.unwrap_or(class.idle);
         class.anti_lag = f.anti_lag.unwrap_or(class.anti_lag);
     }
+    class.idle = car.idle.unwrap_or(class.idle);
     class
 }
 
@@ -241,7 +254,7 @@ mod tests {
     use super::*;
 
     fn car(folder: &str, group: &str, year: u32) -> Car {
-        Car { folder: folder.into(), group: Some(group.into()), year: Some(year) }
+        Car { folder: folder.into(), group: Some(group.into()), year: Some(year), idle: None }
     }
 
     #[test]
@@ -274,6 +287,15 @@ mod tests {
     }
 
     #[test]
+    fn the_cars_that_are_no_fours_have_their_cylinders() {
+        let count = |folder: &str, turbo| classify(&car(folder, "Group B", 1984), turbo).cylinders;
+        assert_eq!([count("Audi_200_quattro_GrpA_ngp6", true), count("Audi_Sport_quattro_GrpB_ngp6", true)], [5; 2]);
+        assert_eq!([count("BMW_M3_E36_GrpA_ngp6", false), count("Lancia_Stratos_HF_Grp4_ngp6", false)], [6; 2]);
+        assert_eq!([count("Ford_Fiesta_Mk_VIII_R2_ngp6", true), count("Toyota_GR_Yaris_Rally2_ngp7", true)], [3; 2]);
+        assert_eq!([count("Aston_Martin_Vantage_RGT_ngp6", false), count("BMW_M3_E30_GrpA_ngp6", false)], [8, 4]);
+    }
+
+    #[test]
     fn subarus_are_boxers() {
         let c = classify(&car("Subaru_Impreza_N14_N4_ngp6", "Group N4", 2011), true);
         assert!(c.boxer);
@@ -285,7 +307,12 @@ mod tests {
 
     #[test]
     fn a_car_without_metadata_goes_by_its_turbo_flag() {
-        let c = classify(&Car { folder: "slot5".into(), group: None, year: None }, true);
+        let stop = Car { idle: Some(Idle::Stop), ..car("ours", "Group A7", 1987) };
+        assert_eq!(
+            (classify(&stop, false).idle, classify(&car("ours", "Group A7", 1987), false).idle),
+            (Idle::Stop, Idle::Ecu)
+        );
+        let c = classify(&Car { folder: "slot5".into(), ..Car::default() }, true);
         assert_eq!((c.actuation, c.anti_lag, c.idle, c.cylinders), (Actuation::Cable, false, Idle::Ecu, 4));
     }
 }

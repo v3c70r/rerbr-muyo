@@ -33,6 +33,9 @@ builders, `ksh` the collision meshes, `ids` the RSF stage ids, `xfile`/`xform` t
 - `track.ini` `[INFO]` `circuit=1` (ReRBR's own key, which the plugin does not know): the stage is a circuit. Its
   `driveline.ini` is a closed ring (the last point repeats the first, distance the lap length) and `classic::trk` writes
   `trk::CLOSED_LINE_WORDS` on the first record; `rbr-standalone --laps` plays it (`notes/session.md`).
+- With `circuit=1`, adding `free_roam=1` under `[INFO]` starts untimed driving from Rally without the Circuit
+  feature flag. There is no countdown, pace call, ghost, wrong-way warning or timed finish. Explicit `--laps`
+  still selects timed driving. See `stage::free_roam` and `Game::with_free_roam`.
 - `Objects.zip`/`Textures.zip`: the `.x` meshes, `.xform` placements and textures ([Meshes](#meshes)).
 
 ## Built files
@@ -96,9 +99,15 @@ same side.
 
 ## Collision
 
-`rbr_btb::col::build(track)` writes `CACHE/col.col` byte for byte (19 of 19 cached folders, `tests/col.rs`; 0.2 to 1.9 s per
+`rbr_btb::col::build_with(track, d3dx)` writes `CACHE/col.col` byte for byte (19 of 19 cached folders, `tests/col.rs`; 0.2 to 1.9 s per
 stage, Sagen Sweden 2012 the slowest). `rbr_rx.dll` addresses are RVAs from the base 0x10000000; the pipeline is
 `ColSplit` 0x10022c10 (`col.cpp`) -> gather 0x10022770 -> `Split` 0x10025e80 -> `DumpCol` 0x100243a0.
+- Solids wound inside out (ours, 2026-12-27): the stage's own `.col` is `col::build`, the plugin's with every closed solid
+  that looks inwards turned round (`inside_out::turned`). The mesh collides with a face's front alone, so such a solid
+  stops nothing. Of the 41 installed stages with their source, six have any: the Playground 3,930 (its tree trunks, since
+  0.42), Spa's Chevron and Theux 229 each, Spa 147 and Wanne 144 (prop boxes), Thizy 1. Yards, pits, ground patches and
+  meshes with a hole stay as they are. The track maker winds them so: `propmodel::collider`, and `village::face` in the
+  Playground.
 - `CollisionOnly=1` (ReRBR's key, unknown to the plugin) puts a `Visible=0` object's faces in `col.col` too: an undrawn collision mesh (converted stages).
 - `ReRbrInstanced=1` (ReRBR's key, not BTB's `DrawInstanced`) opts an object into the renderer's GPU instancing: one mesh,
   a transform per placement ([Drawing](#drawing)). Where no object has it, objects of 8 or more placements are instanced
@@ -372,8 +381,9 @@ Evidence: the reverse-engineering report of `rbr_rx.dll` (Q2). Code: `rbr_btb::s
   placements in the world (`placed::crowns`, binding 22: RSF trees are cards of 8 to 30 vertices whose crowns form only
   across objects), and its own baked ambient: every placement is expanded into packs of its own for the sky occlusion
   and bounce bakes, read back into 16 bytes a placed vertex (binding 21, `placed::Ambient`) and dropped. Exact within
-  2 M placed vertices (`EXACT_VERTICES`, 32 MB, the smallest models first); past that a placement takes one probe
-  (the middle of its box, facing up) and its model's own crowns (DiRT Rally Finland route_0: 199 of 367 models exact,
+  2 M placed vertices (`EXACT_VERTICES`, 32 MB, the smallest models first); past that a placement takes the mean of
+  two probes (the middle of its box and over it at its top, facing up; the middle alone until 24 Dec 2026: every tree past
+  the limit, trunk and all, was as dark as its innermost leaves, most of a track maker stage's) and its model's own crowns (DiRT Rally Finland route_0: 199 of 367 models exact,
   2.1 M records). `sunlit` and `stage_lamps` take the instanced groups too (golden hour flipped 6.78 to 18.23 h
   without). Not taken: the bounce's surface draw (trees send no light down), `relight::fit` (Stoccareddo II's strength
   0.547 to 0.476, RMSE 0.00 on the shot), grass occluders (excluded by eligibility).
@@ -419,6 +429,11 @@ Evidence: the reverse-engineering report of `rbr_rx.dll` (Q2). Code: `rbr_btb::s
   decision 2026-12-17: installed imports keep their look unimported; a new writer gives its strength). The retail roads' rough dielectric (sky reflection, GGX sun) on the
   bumped normal, drawn where the collision surface under the vertex is tarmac (`Vertex::wet`, `puddles::mark_roads`), in
   place of the highlight there. Needs the own light; the viewer marks the roads for it without the grass.
+- `ReRbrWater=<u>,<v>` (ReRBR's own; decimal points): the mesh is drawn as the original stages' flowing water
+  (`scene::Material::water`, `water_flowing` in `water.wgsl`, with its reflections), in place of the section's textures, which
+  a ReRBR without the key draws. The pair is UV set 0's scroll in coordinates a second (`0.0,0.0` still water); UV set 2's u
+  is 0 at the shore, where the water fades out, and 1 in open water. Draw only: what a wheel meets is the collision
+  surface under it (157, `Water_Surface`, splashes). The Playground's river and pool use it.
 - `ReRbrLayerDiffuse`, `ReRbrLayerMask` (file names), `ReRbrLayerDetail=a,b,c,d` (four names), `ReRbrLayerScale=` (eight numbers, the
   `(u, v)` multiplier of each detail, decimal points), `ReRbrLayerMagic=` and, for details in world space,
   `ReRbrLayerWorld=ox,oz` (ReRBR's own, with `ReRbrEffect`; `scene::Layers`, `stage::Layers`, `layered` in `shader.wgsl`): an Assetto Corsa
@@ -439,6 +454,9 @@ Evidence: the reverse-engineering report of `rbr_rx.dll` (Q2). Code: `rbr_btb::s
   `track::GrassFx`): a converted stage's Assetto Corsa `[GRASS_FX]`: Dense grass grows on the marked materials by the
   ground texel's luminance (`luminance=min,max`) from the atlas `texture` (its `grid`, `base` and `group<n>_piece<m>`
   pieces), in place of its choice by colour; keys in `notes/assetto.md`.
+- In `settings.ini`, `whole_track=1` under `[ReRbrGrass]` lets grass grow on marked materials beyond the
+  40 m driveline band. A track with this option and no marked materials grows no grass. Existing luminance,
+  cover and occlusion masks still apply (`track::GrassFx`, `grass::add`).
 - `[ReRbrGrass] cover=<file>` and `cover_rect=xmin,ymin,xmax,ymax` (ReRBR's own, 2026-11-24; `track::GrassFx::cover`,
   `stage::Cover`, `Field::grassy`): a cover map, an 8-bit greyscale PNG in `Textures.zip`, a byte a texel over the
   rectangle (the stage's x and y as the `.trk` has them, row 0 at `ymin`): 0 no grass, any other value grows grass as

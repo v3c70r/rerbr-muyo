@@ -8,8 +8,11 @@
 
 use std::sync::Arc;
 
-use rerbr_car_contract::{CarPhysics, WorldQuery};
-use rerbr_contacts::{BodyShape, BodyTemplate, Placement, PropObject, PropPose, Props, Scenery};
+use rerbr_car_contract::{CarPhysics, WheelObstacle, WorldQuery};
+use rerbr_contacts::wheel::{self, Against};
+use rerbr_contacts::{
+    slope, BodyShape, BodyTemplate, Give, Hull, Placement, PropObject, PropPose, Props, Scenery, Source,
+};
 
 /// The booted stage's solids as our contacts take them: the fixed scenery (inverse mass 0) as hulls, the props
 /// (inverse mass above 0) as bodies asleep at their boot poses.
@@ -22,11 +25,11 @@ pub struct StageObjects {
 }
 
 /// The booted stage's solids ([`StageObjects`]), read once.
-pub fn scenery(runner: &rbr_physics::step::runner::Runner) -> StageObjects {
-    fn placement(o: &rbr_physics::step::read::SceneryObject) -> Placement<'_> {
+pub fn scenery(world: &rbr_world::WorldHandle) -> StageObjects {
+    fn placement(o: &rbr_world::SceneryObject) -> Placement<'_> {
         Placement { key: o.grid, vertices: &o.vertices, orientation: o.orientation, position: o.position }
     }
-    let objects = rbr_physics::step::read::scenery(runner);
+    let objects = world.scenery();
     StageObjects {
         fixed: Arc::new(Scenery::of(objects.iter().filter(|o| o.inverse_mass == 0.0).map(placement))),
         characters: Vec::new(),
@@ -45,8 +48,12 @@ pub fn scenery(runner: &rbr_physics::step::runner::Runner) -> StageObjects {
 /// placement held the rescued car). A guess, not NGP's (NGP's props are its own).
 pub const CLEAR_REACH: f32 = 5.0;
 
+/// How far around the wheels their ground faces are fetched, m: the walk over the stage's tree reads every face of the road
+/// it meets, so once every few metres and not once a step (50 us a step on RSF 345).
+const NEAR: f32 = 2.0;
+
 /// A script character's box: the "animationobject" mesh's sphere (`E02FireCollisionMesh`, 0x440980), its radius the
-/// shape record's first half length, the `.rdata` float 0.3 at `0x72afcc` (`rbr_physics::load::mesh_params`), m.
+/// shape record's first half length, the `.rdata` float 0.3 at `0x72afcc` (`load::mesh_params` in `rbr-physics`), m.
 pub const CHARACTER_RADIUS: f32 = 0.3;
 
 /// What a step's contacts did, for traces and tests.
@@ -56,7 +63,8 @@ pub struct StepContacts {
     pub deepest: f32,
     /// The total impulse's size, N s.
     pub impulse: f32,
-    /// The largest single contact impulse's size, N s, and where it acted (world): what the sound hears of a hit.
+    /// The largest single contact impulse's size of a hit that began in this step, as a rigid body takes it whole, N s, and
+    /// where it acted (world): what the sound hears of it.
     pub strongest: f32,
     pub strongest_at: [f32; 3],
     /// The props awake after the step and the impulse between the car and them (N s).
@@ -77,13 +85,21 @@ pub struct Contacts {
     /// The car's shape (its hull, else its box), built at the first step.
     template: Option<Arc<BodyTemplate>>,
     prev: Option<BodyShape>,
-    /// The normals the body's sample points were pushed along at the last step: each keeps its side.
+    /// The side each of the body's sample points was met at, which it keeps.
     held: rerbr_contacts::Held,
+    /// The hits the body is still giving to.
+    give: Give,
     ground: Vec<[[f32; 3]; 3]>,
+    /// The ground's faces meeting the box `near_box`, for the wheels ([`Contacts::wheels`]).
+    near: Vec<slope::Face>,
+    near_box: Option<(glam::Vec3, glam::Vec3)>,
+    /// What stood against each wheel at the last step ([`Contacts::wheels`]).
+    against: [Vec<Against>; 4],
     pub last: StepContacts,
-    /// The impulses the car took in the last step: the world point and the impulse (N s) of each contact, the damage's
-    /// inputs ([`rerbr_car_damage::force`]).
+    /// The impulses the car took in the last step: the world point and the impulse (N s) of each contact.
     pub impulses: Vec<([f32; 3], [f32; 3])>,
+    /// How deep they crushed the body for good and where ([`rerbr_contacts::crush`](fn@rerbr_contacts::crush)), the damage's inputs.
+    pub crushes: Vec<rerbr_contacts::Crush>,
     /// The last step's contacts, for the tests' traces.
     #[cfg(test)]
     pub found: Vec<rerbr_contacts::Contact>,
@@ -106,9 +122,13 @@ impl Contacts {
     pub fn car_placed(&mut self) {
         self.prev = None;
         self.held = Vec::new();
+        self.give = Give::default();
+        self.against = Default::default();
+        self.near_box = None;
         self.touching = false;
         self.last = StepContacts::default();
         self.impulses.clear();
+        self.crushes.clear();
     }
 
     /// `car`'s shape (built once).
@@ -132,6 +152,44 @@ impl Contacts {
         self.props.moved()
     }
 
+    /// Finds what stands against `car`'s wheels beside the ground under them (the fixed scenery and the ground's faces too
+    /// steep to be ground) and hands it to the car for its step of `dt`, the next. The props are left to the body.
+    pub fn wheels(&mut self, dt: f32, car: &mut rerbr_car_physics::Car, world: &dyn WorldQuery) {
+        let discs = car.wheel_discs();
+        let up = glam::Vec3::from(car.pose().rotate([0.0, 0.0, 1.0]));
+        let (mut low, mut high) = (glam::Vec3::MAX, glam::Vec3::MIN);
+        for d in &discs {
+            let (at, v) = (glam::Vec3::from_array(d.centre), glam::Vec3::from_array(d.velocity));
+            let far = glam::Vec3::splat(slope::FAR * (libm::hypotf(d.radius, d.half_width) + v.length() * dt));
+            (low, high) = (low.min(at - far), high.max(at + far));
+        }
+        if !self.near_box.is_some_and(|(l, h)| l.cmple(low).all() && h.cmpge(high).all()) {
+            let far = glam::Vec3::splat(NEAR);
+            (low, high) = (low - far, high + far);
+            world.ground_triangles(low.to_array(), high.to_array(), &mut self.ground);
+            self.near.clear();
+            self.near.extend(self.ground.iter().filter_map(slope::Face::of));
+            self.near_box = Some((low, high));
+        }
+        let (ground, steep): (Vec<&slope::Face>, Vec<&slope::Face>) =
+            self.near.iter().partition(|f| f.normal.dot(up) >= rerbr_car_physics::suspension::MIN_GROUND_COS);
+        let steep: Vec<Hull> = steep.iter().filter_map(|f| wheel::face(&f.corners.map(|v| v.to_array()))).collect();
+        for (disc, held) in discs.iter().zip(&mut self.against) {
+            *held = wheel::against(disc, dt, held, &steep, &self.scenery);
+        }
+        // Where the ground under a wheel is not one plane, the parts of it the tread is on.
+        let parts = discs.iter().enumerate().filter(|(_, d)| slope::broken(d, dt, ground.iter().copied()));
+        let parts: Vec<(usize, WheelObstacle)> = parts
+            .filter_map(|(i, d)| Some((i, d, car.ground_under(i, world)?)))
+            .flat_map(|(i, d, hit)| {
+                let plane = (glam::Vec3::from_array(hit.point), glam::Vec3::from_array(hit.normal).normalize());
+                slope::under(d, dt, plane, ground.iter().copied()).into_iter().map(move |o| (i, o))
+            })
+            .collect();
+        let all = self.against.iter().enumerate().flat_map(|(i, w)| w.iter().map(move |&(_, o)| (i, o)));
+        car.set_wheel_obstacles(all.chain(parts));
+    }
+
     /// Finds `car`'s contacts with `world`'s ground, the scenery and the props after its step of `dt`, steps the
     /// props with them and applies the car's impulses.
     pub fn step(&mut self, dt: f32, car: &mut dyn CarPhysics, world: &dyn WorldQuery) -> StepContacts {
@@ -139,6 +197,7 @@ impl Contacts {
         let Some(template) = self.template(car) else {
             self.last = StepContacts::default();
             self.impulses.clear();
+            self.crushes.clear();
             return self.last;
         };
         let now = BodyShape::of(&template, &pose);
@@ -149,25 +208,40 @@ impl Contacts {
             let props = self.props.near(low, high);
             rerbr_contacts::find_held(&now, self.prev.as_ref(), &self.held, &self.ground, &self.scenery, &props)
         };
-        self.held = rerbr_contacts::held(&contacts);
+        self.held = rerbr_contacts::held(&contacts, &self.held);
         rerbr_contacts::ground_frictions(&mut contacts, world);
         #[cfg(test)]
         {
             self.found = contacts.clone();
         }
+        let hull = |source| match source {
+            Source::Hull(k) => Some((self.scenery.hull(k), 0.0)),
+            _ => None,
+        };
+        self.give.limit(&mut contacts, &rerbr_contacts::Objects { ground: &self.ground, hull: &hull }, dt);
         let mut solver = rerbr_contacts::Body::of(&body, &pose);
-        let (impulses, push) = self.props.step(dt, Some((&mut solver, &contacts)), world, &self.scenery);
-        let mut total = glam::Vec3::ZERO;
-        let (mut strongest, mut strongest_at) = (0.0f32, glam::Vec3::ZERO);
+        let before = solver;
+        let solved = self.props.step(dt, Some((&mut solver, &contacts)), world, &self.scenery);
+        let hull = |source| match source {
+            Source::Hull(k) => Some((self.scenery.hull(k), 0.0)),
+            Source::Prop(k) => Some(self.props.hull(k)),
+            Source::Ground(_) => None,
+        };
+        let objects = rerbr_contacts::Objects { ground: &self.ground, hull: &hull };
+        let told = self.give.told(&contacts, &solved.giving, &solved.rigid, &solved.rows());
+        self.crushes = rerbr_contacts::crush(&now, &before, &contacts, &told, &objects);
+        let (strongest, strongest_at) = told
+            .iter()
+            .map(|&(k, j)| (j.length(), contacts[k].point))
+            .fold((0.0, glam::Vec3::ZERO), |most, hit| if hit.0 > most.0 { hit } else { most });
         self.impulses.clear();
-        for (at, j) in impulses {
+        let mut total = glam::Vec3::ZERO;
+        for (_, at, j) in solved.impulses {
             self.impulses.push((at.to_array(), j.to_array()));
-            if j.length() > strongest {
-                (strongest, strongest_at) = (j.length(), at);
-            }
             car.apply_impulse(at.to_array(), j.to_array());
             total += j;
         }
+        let push = solved.push;
         // The depth is worked off in the pose for this step, not in the velocity.
         car.displace((push.v * dt).to_array(), (push.w * dt).to_array());
         // The original's box retires the car in every step of the contact; ours, once for each time it is reached.

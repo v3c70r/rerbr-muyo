@@ -10,6 +10,7 @@ name = "rbr-standalone"
 path = "src/main.rs"
 
 [dependencies]
+libm = "0.2.16"
 rbr-btb = { path = "../rbr-btb" }
 rbr-car-spec = { path = "../rbr-car-spec" }
 rbr-ngp-car = { path = "../rbr-ngp-car" }
@@ -23,17 +24,21 @@ rerbr-contacts = { path = "../rerbr-contacts" }
 rbr-formats = { path = "../rbr-formats" }
 rbr-gameplay = { path = "../rbr-gameplay" }
 rbr-physics = { path = "../rbr-physics" }
+rbr-world = { path = "../rbr-world" }
 rbr-recording = { path = "../rbr-recording" }
 rbr-school = { path = "../rbr-school" }
 rbr-session = { path = "../rbr-session" }
-rbr-tyre = { path = "../rbr-tyre" }
 rerbr-car-contract = { path = "../rerbr-car-contract" }
 rerbr-car-physics = { path = "../rerbr-car-physics" }
 rerbr-car-tests = { path = "../rerbr-car-tests" }
 rerbr-tyre-model = { path = "../rerbr-tyre-model" }
+rerbr-water = { path = "../rerbr-water" }
+# The fingerprint of a drive's stage and car files (`fingerprint`).
+sha2 = "0.10"
 
 [dev-dependencies]
-# The advanced H-shifter runs over the records a live answer carries (`live::tests::reverse`).
+rbr-car-spec = { path = "../rbr-car-spec", features = ["fixture"] }
+# The realistic H-shifter runs over the records a live answer carries (`live::tests::reverse`).
 rbr-input = { path = "../rbr-input" }
 # The sound model hears the records the physical car builds (`physics::physical` tests).
 rbr-sound = { path = "../rbr-sound" }

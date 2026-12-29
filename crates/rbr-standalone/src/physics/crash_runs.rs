@@ -13,16 +13,16 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use glam::{Mat3, Quat, Vec2, Vec3};
-use rbr_formats::car_pack;
 use rbr_gameplay::control::CarControl;
 use rbr_physics::stage::typed::DriveLine;
-use rbr_physics::step::read::{SceneryObject, StageWorld};
+use rbr_physics::step::read::SceneryObject;
+use rbr_recording::particles::CarDamage;
+use rbr_world::StageWorld;
 use rerbr_car_contract::{CarPhysics, CarPose, WorldQuery};
 
-use super::on_big_stack;
-use super::physical::Physical;
+use super::physical::{self, Physical};
 use super::rescue::{FLAG_CALL_FOR_HELP, HOLD_SECONDS};
-use crate::stage::stage_data;
+use crate::test_boots::on_rsf;
 
 const OUT: &str = "/tmp/rerbr-crashes";
 const DT: f32 = 1.0 / 720.0;
@@ -37,48 +37,21 @@ pub fn on_stage(
     car: &str,
     f: impl FnOnce(&mut Physical, &mut StageWorld<'_>, &[SceneryObject], &DriveLine) + Send,
 ) -> bool {
-    let (Some(_), Some(root), Some(ngp)) = (
-        rbr_formats::data::Data::from_env().filter(|d| d.patch().is_some()),
-        std::env::var_os("RBR_RSF").map(PathBuf::from),
-        std::env::var_os("RBR_NGP_PHYSICS").map(PathBuf::from),
-    ) else {
-        eprintln!("RBR_DATA, RBR_PATCH, RBR_RSF or RBR_NGP_PHYSICS unset; skipped");
-        return false;
-    };
-    if !root.join("rsfdata/cars").join(format!("{car}.zip")).is_file() {
-        eprintln!("{car} not installed; skipped");
-        return false;
-    }
-    let argv = format!(
-        "--autopilot /tmp/x --boot --rsf-stage {rsf} --rsf-car {car} --physics physical --ngp-physics {}",
-        ngp.display()
-    );
-    let env = |name| std::env::var_os(name).map(PathBuf::from);
-    let mut args = crate::args::parse(argv.split(' ').map(str::to_owned), env("RBR_DATA"), Some(root)).unwrap();
-    on_big_stack(move || {
-        let data = rbr_formats::data::Data::new(args.data.clone(), env("RBR_PATCH"));
-        let rsf = args.rsf.clone().unwrap();
-        let (_, weather) = crate::race::race_weather(&args, rsf.id).unwrap();
-        args.stage = rsf.stage(weather.letter_char());
-        let stage = stage_data(&data, &args.stage, car_pack::SLOT).unwrap();
-        let (data, race) = crate::race::race(&args, data, &stage, car_pack::SLOT).unwrap();
-        let live = crate::live::Live::boot(&data, &args.stage, &race, &stage, Default::default(), false).unwrap();
+    on_rsf(car, &format!("--autopilot /tmp/x --boot --rsf-stage {rsf} --physics physical"), |ready| {
+        let live = ready.live(false);
         let runner = live.runner();
-        let chosen = super::physical::race_car(&race, None).unwrap();
-        let mut car = super::physical::build(&race, &chosen, "curve").unwrap();
-        let fit = super::physical::use_body_hull(&mut car, &data, &race, runner);
-        let damage = super::physical::race_damage(&data, &race, &car, fit);
-        let start = super::physical::start_pose(&car, runner);
-        let line = super::physical::drive_line(runner, &stage.track);
-        let mut world = StageWorld::new(runner);
-        let mut physical = Physical::new(car, &chosen.spec, line.clone(), start, None)
+        let chosen = physical::race_car(&ready.race, None).unwrap();
+        let handle = runner.world_handle();
+        let engine = crate::profile::Profile::PHYSICAL.engine;
+        let (car, damage) = physical::fitted(&ready.data, &ready.race, &chosen, engine, &handle).unwrap();
+        let mut world = StageWorld::new(&handle);
+        let mut physical = Physical::at_start(car, &chosen.spec, &handle, &ready.stage.track)
             .with_damage(damage)
-            .with_contacts(super::physical::scenery(runner), Some((&mut world, DT)));
+            .with_contacts(physical::scenery(&handle), Some((&mut world, DT)));
         let objects = rbr_physics::step::read::scenery(runner);
-        f(&mut physical, &mut world, &objects, &line);
+        f(&mut physical, &mut world, &objects, &physical::drive_line(&handle, &ready.stage.track));
     })
-    .unwrap();
-    true
+    .is_some()
 }
 
 /// The ground straight under `p` (from 30 m above it, 60 m down): its height and normal.
@@ -176,8 +149,9 @@ pub struct Outcome {
     pub moved: [f32; 2],
     /// The body's up axis' z after the rest (1 upright, -1 on the roof).
     pub up: f32,
-    /// The damage emits the sound hears, with the time of the step that made them (s) and their force.
-    pub emits: Vec<(f32, f32)>,
+    /// The damage emits the sound hears, with the time of the step that made them (s) and the car's speed (m/s); where
+    /// each hit is on the car (x left, y back, z up).
+    pub emits: Vec<(f32, f32, CarDamage)>,
     /// The damage after the hit and the rest (before the drive away), where the car has the rules.
     pub damage: Option<rerbr_car_damage::DamageState>,
 }
@@ -310,7 +284,16 @@ pub fn crash(
             _ => drive_away(phase_t, REVERSE),
         };
         p.step(DT, control, world);
-        out.emits.extend(p.take_impacts().iter().map(|e| (t, e.force)));
+        let own = p.car.pose();
+        out.emits.extend(p.take_impacts().into_iter().map(|e| {
+            let at = Vec3::from_array(e.at) - Vec3::from_array(own.position);
+            let axis = |a: [f32; 3]| at.dot(Vec3::from_array(own.rotate(a)));
+            (
+                t,
+                own.speed(),
+                CarDamage { at: [axis([1.0, 0.0, 0.0]), axis([0.0, 1.0, 0.0]), axis([0.0, 0.0, 1.0])], ..e },
+            )
+        }));
         if phase == 4 {
             p.after_assisted_step(DT, world);
             if let Some(code) = p.take_outside_assistance() {
@@ -516,6 +499,8 @@ pub struct Hit {
 /// Runs `hit` ([`crash`]), its start moved back along its heading by 3 m at a time (up to 9 m) while it touches the
 /// stage; `None` when it always did.
 pub fn run_hit(p: &mut Physical, world: &mut StageWorld<'_>, hit: &Hit, name: &str, keep: bool) -> Option<Outcome> {
+    // The car whole before it is stood on the road: a bent strut from the last run would set it lower.
+    p.place(None);
     for back in [0.0, 3.0, 6.0, 9.0] {
         let moved = Hit { name: String::new(), from: hit.from - hit.forward * back, ..*hit };
         let Some(pose) = moved.pose(p, world) else { continue };
@@ -802,13 +787,12 @@ fn one_crash() {
 }
 
 /// What the sound makes of a run's emits as the live loop feeds it: the emits of each 7 ms period (the live step's
-/// 1/720 s, five to a period) to [`rbr_sound::impact::Impacts`]; the times of the ranged impacts and of the screams.
-pub fn heard(emits: &[(f32, f32)]) -> (Vec<f32>, Vec<f32>) {
-    use rbr_recording::particles::CarDamage;
-    use rbr_sound::voice::{Command, Shot};
+/// 1/720 s, five to a period) to [`rbr_sound::impact::Impacts`]; the times of the hits it plays.
+pub fn heard(emits: &[(f32, f32, CarDamage)]) -> Vec<f32> {
+    use rbr_sound::voice::{Command, Crash};
     let period = rbr_recording::STEP_SECONDS;
-    let mut impacts = rbr_sound::impact::Impacts::new(1.0, 1.0, 20, 2);
-    let (mut ranged, mut screams) = (Vec::new(), Vec::new());
+    let mut impacts = rbr_sound::impact::Impacts::new(1.0, 20).with_crash([8, 8, 6, 5]);
+    let mut played = Vec::new();
     let last = emits.last().map_or(0, |e| (e.0 / period) as usize + 1);
     let mut next = 0;
     for n in 0..last {
@@ -816,23 +800,18 @@ pub fn heard(emits: &[(f32, f32)]) -> (Vec<f32>, Vec<f32>) {
         while next < emits.len() && (emits[next].0 / period) as usize <= n {
             next += 1;
         }
-        let hits: Vec<CarDamage> = emits[from..next]
-            .iter()
-            .map(|&(_, force)| CarDamage { code: 0, kind: 2, index: 0, force, at: [0.0; 3] })
-            .collect();
-        for c in impacts.step(&hits, 10.0, true, None, || 0) {
-            match c {
-                Command::Shot { shot: Shot::Ranged(_), .. } => ranged.push(n as f32 * period),
-                Command::Shot { shot: Shot::Scream(_), .. } => screams.push(n as f32 * period),
-                _ => {}
+        let hits: Vec<CarDamage> = emits[from..next].iter().map(|e| e.2).collect();
+        for c in impacts.step(&hits, 10.0, None, |_| 0.0, || 0) {
+            if let Command::Crash { layer: Crash::Knock | Crash::Blow, .. } = c {
+                played.push(n as f32 * period);
             }
         }
     }
-    (ranged, screams)
+    played
 }
 
 /// The emits and what the sound makes of them for the hits of `CRASH_STAGE` named in `CRASH_HIT` (a comma list), a
-/// report on stderr: the emits' count and forces, then the ranged impacts' and screams' times.
+/// report on stderr: the emits' count and forces, then the played hits' times.
 #[test]
 #[ignore]
 fn crash_sound() {
@@ -847,19 +826,23 @@ fn crash_sound() {
         for name in name.split(',') {
             let Some(hit) = hits.iter().find(|h| h.name == name) else { continue };
             let Some(o) = run_hit(p, world, hit, &format!("sound-{stage}-{name}"), false) else { continue };
-            let forces: Vec<f32> = o.emits.iter().map(|e| e.1).collect();
+            let forces: Vec<f32> = o.emits.iter().map(|e| e.2.force).collect();
             let top = forces.iter().copied().fold(0.0, f32::max);
-            let (ranged, screams) = heard(&o.emits);
+            let played = heard(&o.emits);
             // The emits in runs (a gap of 50 ms ends one): where it starts, its length in s, its count and strongest.
             let mut runs: Vec<(f32, f32, usize, f32)> = Vec::new();
-            for &(t, f) in &o.emits {
+            for &(t, _, CarDamage { force: f, .. }) in &o.emits {
                 match runs.last_mut() {
                     Some(r) if t - (r.0 + r.1) < 0.05 => (r.1, r.2, r.3) = (t - r.0, r.2 + 1, r.3.max(f)),
                     _ => runs.push((t, 0.0, 1, f)),
                 }
             }
             if let Some(dir) = std::env::var_os("CRASH_CSV") {
-                let rows: String = o.emits.iter().map(|(t, f)| format!("{t:.5},{f:.1}\n")).collect();
+                let row = |(t, v, e): &(f32, f32, CarDamage)| {
+                    let [x, y, z] = e.at;
+                    format!("{t:.5},{:.1},{x:.2},{y:.2},{z:.2},{v:.1}\n", e.force)
+                };
+                let rows: String = o.emits.iter().map(row).collect();
                 std::fs::write(PathBuf::from(dir).join(format!("{name}.csv")), rows).unwrap();
             }
             for (t, len, n, f) in &runs {
@@ -867,14 +850,12 @@ fn crash_sound() {
             }
             let at = |v: &[f32]| v.iter().map(|t| format!("{t:.2}")).collect::<Vec<_>>().join(" ");
             eprintln!(
-                "{name}: hit {:.1} m/s, {} emits over {:.0}..{top:.0}, {} ranged [{}], {} screams [{}]",
+                "{name}: hit {:.1} m/s, {} emits over {:.0}..{top:.0}, {} hits played [{}]",
                 o.hit_speed.unwrap_or(0.0),
                 forces.len(),
                 forces.iter().copied().fold(f32::MAX, f32::min),
-                ranged.len(),
-                at(&ranged),
-                screams.len(),
-                at(&screams),
+                played.len(),
+                at(&played),
             );
         }
     });

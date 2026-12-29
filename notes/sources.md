@@ -11,9 +11,61 @@ Decisions (user, 2026-12-03), answering the **Q**s below: Q1 an ISO is imported 
 into the player folder; the image is not needed after), while an RBR or RSF folder is read in place; Q2 `sources.ini`;
 Q3 the player's list order decides duplicates; Q4 the full disc setup (`--install-from-disc`) is retired for the
 importer; Q5 several RBR-family sources may be listed together; Q6 the DVD image first. The import brings stages,
-car models, the school's data and, until our sound replaces it, `audio.dat`; the disc is read unpatched. Decision
+car models and the school's data including `audio.dat`. The disc is read unpatched. Decision
 (user, 2026-12-03): the retail co-driver voice is dropped (it cannot say every pace note): no pack is imported and the
-Sources list offers no retail voice; `audio.dat` stays for the other sounds.
+Sources list offers no retail voice. Only school speech uses `audio.dat` in the game.
+
+## Official content packs
+
+Direction agreed 2026-12-21, hosting and order 2026-12-24. Steps 1 to 3 are built;
+[docs/packs.md](../docs/packs.md) defines the packs.
+
+- **Contents.** Our own work only: the Golf and Playground first, then other cars, stages and sounds, each a pack with
+  its own version. Converted AC and DiRT stages never; community content stays under "Get more". Provenance and
+  redistribution rights are checked per pack.
+- **Hosting.** A public GitHub repository, `rerbr-content`. Its git holds the manifests, the licences' texts, the
+  catalogue and `publish.py`; the archives are release assets, one release per pack version (`<id>-1.2.0`). GitHub
+  allows under 2 GiB per file, with no limit on a release's size or on bandwidth. The catalogue is read as
+  committed, from `raw.githubusercontent.com`: not the GitHub API, which limits calls per address, nor GitHub Pages,
+  which redirects to the account's own domain. It holds full URLs, so archives can move without a launcher update; only
+  its own address is built in. Fallback: Cloudflare R2 (10 GB free, no egress charge). No Git LFS (quotas), no server of our own.
+- **Catalogue** (`official/catalogue.rs`). `catalogue.txt`: the Ed25519 signature in hex on the first line, then the
+  JSON it signs, `{"packs": [...]}`, each entry the manifest's fields with `url`, `size` and `sha256`. A pack may have
+  several versions: a launcher takes the newest it can use, so an old launcher keeps the last one made for it. The
+  private key is outside every repository; its public half is `KEYS`, a list, so that a new key can be added a release
+  before it is used.
+- **Gallery** (`official/gallery.rs`, user 2026-12-24). Our packs are cards with a picture above the community's in Get more
+  cars and stages; a card opens the pack's pictures, licence and credits. The pictures are `pictures/<id>/*.jpg` in
+  `rerbr-content` (1280x720; `publish.py` alone renews them), listed per pack as `pictures: [{url, sha256}]` under the
+  signature, so they change without a new version; the launcher keeps them in `official/.downloads/`. They show only our
+  own content.
+- **New packs.** `official/.seen.txt` has the ids the player had the chance to see. An id not in it is new: a sidebar card
+  with Show and a ×, and New on its card. The first list read starts the record, so nothing is new then.
+- **Updates.** Cars and stages alike: a card in the launcher's sidebar with one button for all of them (2026-12-24,
+  instead of updating cars in the background). Only installed packs, in versions this launcher can use, never during a
+  drive.
+- **Times.** The manifest's `driving` counter says which versions compare. Today it only words the notice; times, ghosts
+  and replays do not carry it yet.
+- **Safety.** The catalogue's signature and each archive's SHA-256 are checked before the install, which already keeps
+  the working version on failure. Installed content works offline.
+- **No car in git here** (user, 2026-12-24). A car's numbers, sound and model are rerbr-cars'; the checks here drive the
+  published Golf (`docs/cars.md` "The checks' car"). 571 MB of rerbr's history was car files on 2026-12-24.
+
+Steps:
+
+1. Done: manifest, `<player>/official/`, the Add's pack kind, `rerbr --pack`, the Golf's and Playground's manifests.
+2. Done and published (2026-12-24: the Golf 1.0.0, the Playground 0.41.0): the repository, the signed catalogue, the packs in
+   Get more cars and stages with licences and credits, updates, the gallery, the licences' texts in the archives. No
+   launcher release reads it yet. Open: `driving` in the times, needed before the first version
+   that raises it (times without it count as 1).
+   The cars are made in rerbr-cars (2026-12-24), whose `./car pack` hands a finished car to `rerbr-content`.
+3. Done (2026-12-24): no built-in cars. The first start's step three (`Page::Pick`, 2026-12-25) shows ours as cards,
+   every car and the Playground ticked (user decision), and gvrc.de's cars as a list; what is picked comes in one run,
+   with skip and retry; a player from before there were packs (no `official/.seen.txt`) gets the same page once
+   (`Page::News`); the copies earlier versions left are version 0 of their packs (`notes/cameras-hud-launcher.md`).
+   Open: a full offline download, and packs of the other cars earlier versions had built in.
+4. The Spa stages. Before they are published: the credits (SPW, OpenStreetMap, the CC-BY models), and whether Google's
+   terms allow what was measured or modelled from Street View (rerbr-tracks' `notes/track-maker.md`).
 
 ## State (branch `launcher/sources`, 2026-12-03)
 
@@ -22,7 +74,7 @@ Sources list offers no retail voice; `audio.dat` stays for the other sounds.
   file. Every listed source is of the RBR family (RBR install, RSF install, imported DVD). Settings › General shows
   the list (each row: found or not, what it gives first, how many of its stages an earlier source gives, Rescan,
   Remove, move up), Add folder… (refused with the reason without `Cars`/`Maps`) and Import disc image…; the first
-  start's page offers the same, the install found in the usual places, and Start without RBR. A change writes the
+  start's page offers the same, the install found in the usual places, and Continue without it. A change writes the
   file and loads the form again. Remove of an imported source asks whether its files go too.
 - Migration: a player folder without `sources.ini` takes its list from `install_folder` (one source, kind by
   `rsfdata/`) or `no_install = on` (empty); neither is the first start. The window writes the file at its first
@@ -47,7 +99,7 @@ Sources list offers no retail voice; `audio.dat` stays for the other sounds.
   disc (a needed `data<N>.cab` not on it) and copies `Root` (but `.exe`/`.dll` and the retail `physics.rbz`) and the
   groups `Maps`, `Cars`, `Generic`, `SGA`, `SGS`, `Textures`, `PixelShaders`, `VertexShaders`, `sescenes` into
   `<player>/sources/<image name>/` through a temp folder (cancel or failure: the earlier copy stays), then lists it.
-  The retail co-driver voice is not imported as a pack (dropped, decision above); `audio.dat` comes for the other sounds.
+  The retail co-driver voice is not imported as a pack (dropped, decision above); `audio.dat` comes for school speech.
   `rerbr --import-disc ISO` does the same from the command line. `--extract-test-data` keeps the same reader.
   `docs/import-disc.md` is the player's doc.
 - Verified: unit tests (list round trip and migration; RSF + imported source with a duplicate map, layers,
@@ -122,8 +174,7 @@ text.
   no school (decision 2026-12-01).
 - Retail stages and cars: RBR ISO, RBR install or RSF install.
 - RSF stages: an RSF install; encrypted stages (`01 a0` headers, `Key` in `[Map]`) are unsupported and listed as such.
-- FMOD car sounds: the car's own banks (pack or RSF). Retail sounds: `audio.dat` from an RBR-family source (not its
-  co-driver voice, dropped); without one our fill plays (rejected by ear, to be redone; standalone-plan Direction).
+- Car sounds come from the embedded set and optional car banks (pack or RSF). See [Gameplay sound](sound.md).
 - Nothing: BTB/classic/AC/DR stages, packed cars with models, co-driver packs, NGP.
 
 ## Today and the change

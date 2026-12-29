@@ -6,10 +6,13 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use rbr_car_spec::car::{GearEngagement, GearboxKind};
 use rbr_formats::{car_pack, cars, fmod_ini, rbz, rsf, stage_files};
 use rbr_gameplay::weather::{self, Preset, Season, Weather};
+use rbr_input::shifter::{CarBox, Engagement};
 
 use crate::car_packs::{self, StoredModel};
+use crate::settings::TyreSet;
 
 /// Each car number's folder in `physics.rbz` (the exe's table at 0x7c18d4).
 pub(crate) const PHYSICS_DIRS: [&str; 8] =
@@ -101,6 +104,12 @@ pub struct Car {
     /// A spec car whose `car.json` has no `ngp` namespace: it has no NGP data, so only the physical car
     /// ([`crate::physics::PhysicsProfile::Physical`]) drives it.
     pub no_ngp: bool,
+    /// Its pack's version, when it is a ReRBR pack's or an earlier ReRBR's copy of it ([`crate::official`]).
+    pub pack_version: Option<String>,
+    /// The gearbox its `car.json` states ([`spec_gearbox`]); without one the player picks it on the Drive page.
+    pub gearbox: Option<CarBox>,
+    /// The physical car's tyres until the player picks others (`crate::settings::CarTyres`): its `car.json`'s, else Pro.
+    pub tyre_set: TyreSet,
 }
 
 impl Default for Car {
@@ -121,6 +130,9 @@ impl Default for Car {
             added: false,
             found_in: Vec::new(),
             no_ngp: false,
+            pack_version: None,
+            gearbox: None,
+            tyre_set: TyreSet::Pro,
         }
     }
 }
@@ -189,7 +201,7 @@ impl Car {
 }
 
 /// What a launch plays for a car: the car with the bank to play, the volumes to play it at and why it plays another
-/// sound than the player or its entry asked for ([`with_audio_ini`]).
+/// sound than the player or its entry asked for ([`with_player_sound`]).
 #[derive(Debug, PartialEq)]
 pub struct Sound {
     pub car: Car,
@@ -197,22 +209,23 @@ pub struct Sound {
     pub problem: Option<String>,
 }
 
-/// `car` with the sound the player's `AudioFMOD.ini` gives it (`AudioFMOD/AudioFMOD.ini` in `cars`, the added cars'
-/// folder; NGP's file, `rbr_formats::fmod_ini`): its `[Car05]`, the slot every pack car races in, names a bank that
-/// plays in place of the car's own, found in `AudioFMOD/` of `cars`, else of the game folder `game`, and sets the
-/// volumes (none when it changes none). A built-in car without a bank plays its reference car's
-/// ([`crate::builtin_cars::reference_bank`]) when installed in the same folders. An archive car has no FMOD sound.
+/// `car` with the sound the player gave it: the one imported for it into the player's folder `home`
+/// ([`crate::car_sounds`]), else what the player's `AudioFMOD.ini` says (`cars/AudioFMOD/AudioFMOD.ini`; NGP's file,
+/// `rbr_formats::fmod_ini`): its `[Car05]`, the slot every pack car races in, names a bank that
+/// plays in place of the car's own, found in `AudioFMOD/` of `cars/`, else of the game folder `game`, and it sets the
+/// volumes (none when it changes none), an imported sound's too. An archive car has no FMOD sound.
 /// The problem is a bank the file names that is in neither (the car's own plays), or the one its entry names that is not installed (the default bank plays).
-pub fn with_audio_ini(car: Car, cars: &Path, game: &Path) -> Sound {
+pub fn with_player_sound(car: Car, home: &Path, game: &Path) -> Sound {
     if matches!(car.physics, Physics::Archive) {
         return Sound { car, volumes: None, problem: None };
     }
+    let cars = &home.join(car_packs::DIR);
     let slot = cars::resolve(cars, "AudioFMOD\\AudioFMOD.ini")
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|text| fmod_ini::slot(&String::from_utf8_lossy(&text), car_pack::SLOT));
     let asked = slot.as_ref().and_then(|s| s.bank.as_deref());
     let installed = |name: &str| {
-        [cars, game]
+        [cars.as_path(), game]
             .into_iter()
             .filter(|root| !root.as_os_str().is_empty())
             .find_map(|root| cars::resolve(root, &format!("AudioFMOD\\{name}.bank")))
@@ -226,12 +239,10 @@ pub fn with_audio_ini(car: Car, cars: &Path, game: &Path) -> Sound {
         _ => None,
     };
     let volumes = slot.map(|s| s.volumes).filter(|v| *v != fmod_ini::Volumes::default());
-    // A built-in car without a bank of its own plays its reference car's, when the player has it.
-    let reference = || {
-        let id = car.vehicle_folder()?.file_name()?.to_str()?;
-        installed(crate::builtin_cars::reference_bank(id)?)
-    };
-    let bank = found.or_else(|| car.bank.clone()).or_else(reference);
+    if let Some(bank) = crate::car_sounds::imported(home, &car.key) {
+        return Sound { car: Car { bank: Some(bank), ..car }, volumes, problem: None };
+    }
+    let bank = found.or_else(|| car.bank.clone());
     Sound { car: Car { bank, ..car }, volumes, problem }
 }
 
@@ -300,6 +311,9 @@ fn rsf_cars(install: &Path, root: &Path) -> Result<Vec<Car>, String> {
                 added: false,
                 found_in: Vec::new(),
                 no_ngp: false,
+                pack_version: None,
+                gearbox: None,
+                tyre_set: TyreSet::Pro,
             }
         })
         .collect())
@@ -331,8 +345,22 @@ fn sorted_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// The gearbox a spec states whole: a sequential one, or an H-pattern one with how its gears go in (an Assetto Corsa
+/// import knows the pattern alone).
+pub(crate) fn spec_gearbox(driveline: &rbr_car_spec::car::Driveline) -> Option<CarBox> {
+    let engagement = driveline.gear_engagement.map(|e| match e {
+        GearEngagement::Synchro => Engagement::Synchro,
+        GearEngagement::Dog => Engagement::Dog,
+    });
+    match driveline.gearbox_kind? {
+        GearboxKind::HPattern => engagement.map(|engagement| CarBox { engagement, sequential: false }),
+        GearboxKind::SequentialManual | GearboxKind::SequentialPaddle => Some(crate::settings::SEQUENTIAL),
+    }
+}
+
 /// The spec car of the folder `folder` (`<player>/vehicles/<id>/`): `car.json` beside its one model
-/// (`Cars/<model>/<file>.sgc`) and its one sound bank (`AudioFMOD/<bank>.bank`), raced in slot 5. A folder
+/// (`Cars/<model>/<file>.sgc`) and its sound, one bank (`AudioFMOD/<bank>.bank`) or its engine loops (`Engine/`,
+/// `rbr_sound::loop_bank`), raced in slot 5. A folder
 /// without a readable `car.json`, more than one model or bank, or no model and no retail stand-in (D3,
 /// `no_retail`) lists as unavailable with the reason, like a broken stage. A spec with no `ngp` namespace lists
 /// ([`Car::no_ngp`]): the physical car drives it, NGP's physics refuse it ([`crate::physics::PhysicsProfile::refusal`]). Its
@@ -349,10 +377,8 @@ fn spec_car(folder: &Path, retail: &[cars::CarEntry], no_retail: bool) -> Car {
         found_in: vec![crate::sources::PLAYER.to_owned()],
         ..Car::default()
     };
-    // The listing's figures (name, group, drive) do not depend on the strut rates' version: a version 4 spec with
-    // NGP's old rates lists, and the race reads it through `rbr_ngp_car::read_car`, which converts them.
     let text = std::fs::read_to_string(&spec_path).map_err(|e| format!("{}: {e}", spec_path.display()));
-    let spec = match text.and_then(|t| rbr_car_spec::car::Car::from_json_keeping_strut_rates(&t).map(|(c, _)| c)) {
+    let spec = match text.and_then(|t| rbr_car_spec::car::Car::from_json(&t)) {
         Ok(spec) => spec,
         Err(e) => return Car { model: Err(format!("car.json: {e}")), ..base },
     };
@@ -366,7 +392,13 @@ fn spec_car(folder: &Path, retail: &[cars::CarEntry], no_retail: bool) -> Car {
         .to_owned()
     });
     let no_ngp = !spec.namespaces.contains_key("ngp");
-    let car = Car { name, group: spec.group.clone(), year: spec.year, drive_train, no_ngp, ..base };
+    let gearbox = spec_gearbox(&spec.driveline);
+    let tyre_set = match spec.tyre_set {
+        Some(rbr_car_spec::car::TyreSet::Classic) => TyreSet::Classic,
+        Some(rbr_car_spec::car::TyreSet::Pro) | None => TyreSet::Pro,
+    };
+    let (group, year) = (spec.group.clone(), spec.year);
+    let car = Car { name, group, year, drive_train, no_ngp, gearbox, tyre_set, ..base };
     // Exactly one model: `Cars/<model>/<file>.sgc`.
     let mut models: Vec<(String, String)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(folder.join("Cars")) {
@@ -410,7 +442,7 @@ fn spec_car(folder: &Path, retail: &[cars::CarEntry], no_retail: bool) -> Car {
         })
         .collect();
     let (bank, bank_problem) = match banks.len() {
-        0 => (None, None),
+        0 => (Some(folder.join("Engine")).filter(|p| p.is_dir()), None),
         1 => (Some(banks[0].clone()), None),
         _ => (None, Some("more than one sound bank in AudioFMOD/: a spec car folder holds one".to_owned())),
     };
@@ -422,6 +454,24 @@ fn spec_car(folder: &Path, retail: &[cars::CarEntry], no_retail: bool) -> Car {
     };
     let bank = if model.is_ok() { bank } else { None };
     Car { model_path, model, bank, ..car }
+}
+
+/// The spec cars in `dir`, by folder name.
+fn spec_cars(dir: &Path, install: &Path) -> Vec<Car> {
+    let (retail, no_retail) = match retail_entries(install) {
+        Ok(retail) => (retail, false),
+        Err(e) => {
+            if install.join("Cars").join("Cars.ini").exists() {
+                eprintln!("launcher: spec cars: {e}");
+            }
+            (Vec::new(), true)
+        }
+    };
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|entries| entries.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    folders.sort();
+    folders.iter().map(|f| spec_car(f, &retail, no_retail)).collect()
 }
 
 /// Removes the spec car's folder `folder` from `vehicles` (its `car.json`, model and bank with it): only a
@@ -470,6 +520,9 @@ fn added_car(cars: &Path, retail: &[cars::CarEntry], no_retail: bool, stored: &c
         added: true,
         found_in: vec![crate::sources::PLAYER.to_owned()],
         no_ngp: false,
+        pack_version: None,
+        gearbox: None,
+        tyre_set: TyreSet::Pro,
     }
 }
 
@@ -553,6 +606,10 @@ impl Map {
         }
     }
 
+    pub fn free_roam(&self) -> bool {
+        self.btb().is_some_and(|track| track.free_roam)
+    }
+
     /// The retail map whose presentation the map takes (its weathers): a BTB stage's is `rbr_btb::stage::SKY_MAP`, any
     /// other map's its own number.
     pub fn sky_map(&self) -> u32 {
@@ -612,8 +669,9 @@ impl Map {
 pub const WEARS: [&str; 3] = ["new", "normal", "worn"];
 
 /// Whether to use the game's computed tyre, or a tyre selected by the player.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TyreChoice {
+    #[default]
     Auto,
     Fixed(u32),
 }
@@ -780,10 +838,10 @@ impl Catalog {
         }
     }
 
-    /// Adds the BTB stages in `dir` (`<dir>/<stage>/`): the player's own, in the player's folder
-    /// ([`rbr_btb::player::TRACKS`]). The player's folder is the first source: a stage a game folder has too is the
-    /// player's, under the number it is listed with.
-    pub fn add_tracks_folder(&mut self, dir: &Path) {
+    /// Adds the BTB stages in `dir` (`<dir>/<stage>/`) as `source`'s, over the ones listed: first the installed packs'
+    /// ([`crate::official`]), then the player's own ([`rbr_btb::player::TRACKS`]). A stage listed already is this
+    /// folder's from here on, under the number it is listed with.
+    pub fn add_tracks_folder(&mut self, dir: &Path, source: &str) {
         let taken = self.taken();
         for map in crate::btb::folder_maps(dir, |n| taken.contains(&n)) {
             let folder_name = |m: &Map| m.btb().and_then(|b| b.folder.file_name()).map(|n| n.to_ascii_lowercase());
@@ -795,10 +853,10 @@ impl Catalog {
                     let name = rbr_btb::stage::stage_name(&folder, number);
                     listed.stages = vec![Stage { name, map: number, letter: rbr_btb::stage::LETTER }];
                     listed.origin = map.origin;
-                    self.found_in.entry(number).or_default().insert(0, crate::sources::PLAYER.to_owned());
+                    self.found_in.entry(number).or_default().insert(0, source.to_owned());
                 }
                 None => {
-                    self.found_in.insert(map.number, vec![crate::sources::PLAYER.to_owned()]);
+                    self.found_in.insert(map.number, vec![source.to_owned()]);
                     self.maps.push(map);
                 }
             }
@@ -845,23 +903,30 @@ impl Catalog {
     /// and bank), replacing the ones listed from there: a rescan sees a folder edited or removed since. A car
     /// with no folder of its own takes the retail stand-in from `install`'s `Cars.ini` as an added pack car
     /// does (D3 without one). No index file: a folder there is listed, readable `car.json` or not. A spec car
-    /// is never matched against a pack car of the same name: both list.
+    /// is never matched against a pack car of the same name: both list. A copy an earlier ReRBR left there
+    /// ([`crate::official::is_copy`]) is its pack's version 0, not the player's own.
     pub fn add_vehicles(&mut self, dir: &Path, install: &Path) {
         self.all_cars.retain(|c| !matches!(c.physics, Physics::Spec(_)));
-        let (retail, no_retail) = match retail_entries(install) {
-            Ok(retail) => (retail, false),
-            Err(e) => {
-                if install.join("Cars").join("Cars.ini").exists() {
-                    eprintln!("launcher: spec cars: {e}");
-                }
-                (Vec::new(), true)
+        self.all_cars.extend(spec_cars(dir, install).into_iter().map(|car| {
+            match car.vehicle_folder().is_some_and(crate::official::is_copy) {
+                true => Car { pack_version: Some(crate::official::COPY_VERSION.to_owned()), ..car },
+                false => car,
             }
-        };
-        let mut folders: Vec<PathBuf> = std::fs::read_dir(dir)
-            .map(|entries| entries.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.path()).collect())
-            .unwrap_or_default();
-        folders.sort();
-        self.all_cars.extend(folders.iter().map(|f| spec_car(f, &retail, no_retail)));
+        }));
+    }
+
+    /// Adds the cars of the installed packs in `dir` ([`crate::official`]), after [`Catalog::add_vehicles`]: a pack's
+    /// car stands for an earlier ReRBR's copy of its folder's name, and the player's own car of that name for the pack's.
+    pub fn add_pack_cars(&mut self, dir: &Path, install: &Path) {
+        for car in spec_cars(dir, install) {
+            let version = car.vehicle_folder().and_then(|f| crate::official::Manifest::read(f).ok()).map(|m| m.version);
+            let car = Car { pack_version: version, found_in: vec![crate::official::SOURCE.to_owned()], ..car };
+            match self.all_cars.iter_mut().find(|c| c.key == car.key) {
+                Some(listed) if listed.pack_version.is_some() => *listed = car,
+                Some(listed) => listed.found_in.push(crate::official::SOURCE.to_owned()),
+                None => self.all_cars.push(car),
+            }
+        }
     }
 
     /// Replaces the pack cars by those of RSF's cache in the game folder `dir` (none without one; none, with the
@@ -1263,6 +1328,22 @@ mod tests {
         assert_ne!(spec_key("Evo_NGP7"), pack_key("Evo_NGP7"));
     }
 
+    /// A sequential box or an H-pattern with its engagement is the car's; a pattern alone leaves the pick to the player.
+    #[test]
+    fn a_spec_s_gearbox_is_the_car_s_when_it_is_stated_whole() {
+        let of = |kind, engagement| {
+            let driveline =
+                rbr_car_spec::car::Driveline { gearbox_kind: kind, gear_engagement: engagement, ..Default::default() };
+            spec_gearbox(&driveline).map(CarBox::arg)
+        };
+        assert_eq!(of(Some(GearboxKind::HPattern), Some(GearEngagement::Synchro)), Some("synchro"));
+        assert_eq!(of(Some(GearboxKind::HPattern), Some(GearEngagement::Dog)), Some("dog"));
+        assert_eq!(of(Some(GearboxKind::SequentialPaddle), None), Some("sequential"));
+        assert_eq!(of(Some(GearboxKind::SequentialManual), Some(GearEngagement::Dog)), Some("sequential"));
+        assert_eq!(of(Some(GearboxKind::HPattern), None), None);
+        assert_eq!(of(None, None), None);
+    }
+
     /// The spec cars of `vehicles/<id>/`: one folder per car, listed from its `car.json` with its one model
     /// and bank; a broken folder lists unavailable with the reason. No install needed (its model is its own).
     #[test]
@@ -1276,6 +1357,7 @@ mod tests {
             spec.group = Some("Rally 2".into());
             spec.year = Some(2019);
             spec.driveline.layout = Some(rbr_car_spec::Layout::Fwd);
+            spec.tyre_set = (!ngp).then_some(rbr_car_spec::car::TyreSet::Classic);
             if ngp {
                 spec.namespaces.insert("ngp".into(), rbr_car_spec::car::Namespace { files: vec![] });
             }
@@ -1304,6 +1386,9 @@ mod tests {
         std::fs::create_dir_all(&bare).unwrap();
         write_spec(&bare, "Bare Spec", false);
         model(&bare, "bare", "bare");
+        // One with engine loops of its own.
+        let folder_engine = bare.join("Engine");
+        std::fs::create_dir_all(&folder_engine).unwrap();
         // One with two banks.
         let loud = vehicles.join("Loud");
         std::fs::create_dir_all(loud.join("AudioFMOD")).unwrap();
@@ -1343,7 +1428,9 @@ mod tests {
         // A spec with no `ngp` namespace lists as available, marked as having no NGP data (the physical car drives it).
         let bare = by_name("Bare Spec");
         assert_eq!((bare.unavailable(), bare.no_ngp), (None, true));
+        assert_eq!(bare.bank, Some(folder_engine), "its own loops are its sound");
         assert!(!car.no_ngp);
+        assert_eq!([car.tyre_set, bare.tyre_set], [TyreSet::Pro, TyreSet::Classic]);
         // A rescan replaces them (a removed folder goes), and set_community_cars keeps them.
         std::fs::remove_dir_all(&loud).unwrap();
         catalog.set_community_cars(&install, " ", &dir.join("cars"));
@@ -1371,7 +1458,7 @@ mod tests {
         let own = cars.join("AudioFMOD/own.bank");
         let pack =
             Car { name: "P".into(), physics: Physics::Pack("/p".into()), bank: Some(own.clone()), ..Car::default() };
-        let sound = |car: &Car| with_audio_ini(car.clone(), &cars, &game);
+        let sound = |car: &Car| with_player_sound(car.clone(), &dir, &game);
         let unchanged = |car: &Car, problem: Option<&str>| Sound {
             car: car.clone(),
             volumes: None,
@@ -1397,6 +1484,17 @@ mod tests {
         let lost = sound(&pack);
         assert_eq!(lost.car, pack);
         assert!(lost.problem.is_some_and(|p| p.contains("Nowhere.bank")));
+        // A sound imported for the car comes first, at the ini's volumes, and nothing is asked for in vain.
+        let keyed = Car { key: "pack-p".into(), ..pack.clone() };
+        let imported = dir.join("sounds/pack-p");
+        std::fs::create_dir_all(&imported).unwrap();
+        std::fs::write(imported.join("Better.v1.0.strings.bank"), b"strings").unwrap();
+        std::fs::write(imported.join("Better.v1.0.bank"), b"bank").unwrap();
+        ini("[Car05]\nbankName=Nowhere\nwindVolume=0.2\n");
+        let better = sound(&keyed);
+        assert_eq!(better.car.bank, Some(imported.join("Better.v1.0.bank")));
+        assert_eq!((better.volumes.map(|v| v.wind), better.problem), (Some(0.2), None));
+        assert_eq!(sound(&pack).car.bank, Some(own.clone()), "only that car");
         // Other slots are not the pack cars'; an archive car has no FMOD sound.
         ini("[Car00]\nbankName=Clio_Williams_B\n");
         assert_eq!(sound(&pack), unchanged(&pack, None));
@@ -1406,29 +1504,23 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A built-in car without a bank plays its reference car's when the player has it (in the cars folder, else the
-    /// game's); a bank of its own or the ini's comes first, and without it the default bank stays.
+    /// A spec car plays its own engine loops whatever banks are installed; only a bank the player asks for replaces
+    /// them.
     #[test]
-    fn a_builtin_car_plays_its_reference_banks() {
-        let dir = crate::test_dir("catalog-reference-bank");
+    fn a_spec_car_plays_its_own_loops() {
+        let dir = crate::test_dir("catalog-own-loops");
         let (cars, game) = (dir.join("cars"), dir.join("game"));
-        let golf =
-            Car { physics: Physics::Spec(dir.join("vehicles/vw-golf-ii-gti-16v-gra/car.json")), ..Car::default() };
-        let other = Car { physics: Physics::Spec(dir.join("vehicles/other/car.json")), ..Car::default() };
-        let bank = |car: &Car| with_audio_ini(car.clone(), &cars, &game).car.bank;
-        assert_eq!(bank(&golf), None, "no bank installed: the default bank");
-        std::fs::create_dir_all(game.join("AudioFMOD")).unwrap();
-        std::fs::write(game.join("AudioFMOD/golf_mk2_grpa.bank"), b"bank").unwrap();
-        assert_eq!(bank(&golf), Some(game.join("AudioFMOD/golf_mk2_grpa.bank")));
-        assert_eq!(bank(&other), None, "only a car with a reference");
-        let own = dir.join("vehicles/vw-golf-ii-gti-16v-gra/AudioFMOD/own.bank");
-        assert_eq!(bank(&Car { bank: Some(own.clone()), ..golf.clone() }), Some(own));
-        std::fs::create_dir_all(cars.join("AudioFMOD")).unwrap();
-        std::fs::write(cars.join("AudioFMOD/Golf_mk2_GrpA.bank"), b"bank").unwrap();
-        assert_eq!(bank(&golf), Some(cars.join("AudioFMOD/Golf_mk2_GrpA.bank")), "the player's folder first");
-        std::fs::write(cars.join("AudioFMOD/Other.bank"), b"bank").unwrap();
-        std::fs::write(cars.join("AudioFMOD/AudioFMOD.ini"), "[Car05]\nbankName=Other\n").unwrap();
-        assert_eq!(bank(&golf), Some(cars.join("AudioFMOD/Other.bank")), "the ini's bank before the reference's");
+        let folder = dir.join("vehicles/vw-golf-ii-gti-16v-gra");
+        let own = folder.join("Engine");
+        let golf = Car { physics: Physics::Spec(folder.join("car.json")), bank: Some(own.clone()), ..Car::default() };
+        let bank = || with_player_sound(golf.clone(), &dir, &game).car.bank;
+        for root in [&cars, &game] {
+            std::fs::create_dir_all(root.join("AudioFMOD")).unwrap();
+            std::fs::write(root.join("AudioFMOD/Golf_mk2_GrpA.bank"), b"bank").unwrap();
+        }
+        assert_eq!(bank(), Some(own));
+        std::fs::write(cars.join("AudioFMOD/AudioFMOD.ini"), "[Car05]\nbankName=Golf_mk2_GrpA\n").unwrap();
+        assert_eq!(bank(), Some(cars.join("AudioFMOD/Golf_mk2_GrpA.bank")), "the player's choice");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1507,13 +1599,13 @@ mod tests {
     fn a_car_with_a_missing_bank_says_so() {
         let dir = crate::test_dir("catalog-missing-bank");
         let pack = Car { physics: Physics::Pack("/p".into()), missing_bank: Some("Gone".into()), ..Car::default() };
-        let sound = with_audio_ini(pack.clone(), &dir, Path::new(""));
+        let sound = with_player_sound(pack.clone(), &dir, Path::new(""));
         assert_eq!(sound.problem.as_deref(), Some("Gone.bank is not installed"));
         assert_eq!(sound.car, pack);
-        std::fs::create_dir_all(dir.join("AudioFMOD")).unwrap();
-        std::fs::write(dir.join("AudioFMOD/Here.bank"), b"bank").unwrap();
-        std::fs::write(dir.join("AudioFMOD/AudioFMOD.ini"), "[Car05]\nbankName=Here\n").unwrap();
-        assert_eq!(with_audio_ini(pack, &dir, Path::new("")).problem, None);
+        std::fs::create_dir_all(dir.join("cars/AudioFMOD")).unwrap();
+        std::fs::write(dir.join("cars/AudioFMOD/Here.bank"), b"bank").unwrap();
+        std::fs::write(dir.join("cars/AudioFMOD/AudioFMOD.ini"), "[Car05]\nbankName=Here\n").unwrap();
+        assert_eq!(with_player_sound(pack, &dir, Path::new("")).problem, None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1745,6 +1837,7 @@ mod tests {
             km: None,
             surface: "gravel",
             circuit: false,
+            free_roam: false,
             problem: None,
             import: None,
             weather: Default::default(),

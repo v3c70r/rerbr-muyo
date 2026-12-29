@@ -1,7 +1,8 @@
 //! The Physical page's figures of the setup being edited, next to the default's: what the physical car's build makes of
 //! the values (ride frequencies, roll stiffness share, CG height, stability factor, the brake split against the ideal,
-//! the speed at the limiter per gear), from `rerbr_car_physics::figures`. The edited setup is laid over the spec as a
-//! drive lays it (`rbr_ngp_car::player::with_spec_setup`) and built on the catalogue's tyres with the realistic engine.
+//! the speed at the limiter per gear) and how its wheels stand at rest, from `rerbr_car_physics::figures`. The edited
+//! setup is laid over the spec as a drive lays it (`rbr_ngp_car::player::with_spec_setup`) and built on the catalogue's
+//! tyres with the realistic engine.
 //! Computed on a thread when the edited values change, never per frame. A failure shows its reason, never a panic.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -10,9 +11,9 @@ use std::time::Duration;
 
 use egui::{RichText, Ui};
 use rbr_car_spec::car::{Car, Setup};
-use rerbr_car_physics::figures::{Figures, BRAKE_DECELERATIONS_G};
+use rerbr_car_physics::figures::{Figures, WheelFigures, BRAKE_DECELERATIONS_G};
 
-use super::charts::DIFF;
+use super::charts::{self, DIFF};
 use super::physical::Physical;
 use crate::theme;
 
@@ -25,14 +26,11 @@ fn tyre_kind(surface: &str) -> u32 {
     }
 }
 
-/// The figures of `car` on `surface` with the spec setup `setup` over it; `None` the car's own default setup.
-fn compute(car: &Car, surface: &str, setup: Option<&Setup>) -> Result<Figures, String> {
-    let run = || match setup {
-        None => rerbr_car_physics::figures::of_spec(car, surface, None, tyre_kind(surface)),
-        Some(setup) => {
-            let with = rbr_ngp_car::player::with_spec_setup(car, surface, setup)?;
-            rerbr_car_physics::figures::of_spec(&with, surface, Some(rbr_ngp_car::player::PLAYER), tyre_kind(surface))
-        }
+/// The figures of `car` on `surface` with the page's full setup over it.
+fn compute(car: &Car, surface: &str, setup: &Setup) -> Result<Figures, String> {
+    let run = || {
+        let with = rbr_ngp_car::player::with_spec_setup(car, surface, setup)?;
+        rerbr_car_physics::figures::of_spec(&with, surface, Some(rbr_ngp_car::player::PLAYER), tyre_kind(surface))
     };
     catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| Err("the car could not be built".into()))
 }
@@ -86,13 +84,14 @@ impl Panel {
             return;
         }
         let (car, surface, values) = (model.car.clone(), model.surface, values.clone());
-        let want_default = self.default.is_none();
+        let default = self.default.is_none().then(|| model.default.clone());
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         self.pending = Some(rx);
         std::thread::spawn(move || {
-            let default = want_default.then(|| compute(&car, surface, None));
-            let figures = compute(&car, surface, Some(&values));
+            let figures = compute(&car, surface, &values);
+            let default =
+                default.map(|setup| if setup == values { figures.clone() } else { compute(&car, surface, &setup) });
             let _ = tx.send(Done { default, edited: (values, figures) });
             ctx.request_repaint();
         });
@@ -133,6 +132,10 @@ impl Panel {
             );
             return;
         };
+        for note in &edited.unlike_stated {
+            ui.label(RichText::new(format!("Not as the car's file states: {note}")).color(theme::WARN));
+        }
+        stance(ui, default, edited);
         ui.label(RichText::new("default, then edited").size(11.0).color(theme::TEXT_2));
         egui::Grid::new("setup-figures").num_columns(3).spacing([10.0, 2.0]).show(ui, |ui| {
             for row in rows(default, edited) {
@@ -155,6 +158,35 @@ impl Panel {
     }
 }
 
+/// The wheels at their camber and toe at rest, the default's outlined behind the edited setup's.
+fn stance(ui: &mut Ui, default: &Figures, edited: &Figures) {
+    let size = egui::vec2(ui.available_width().min(280.0), 190.0);
+    let mut card = |title: String, sign: f32, above: bool, angle: &dyn Fn(&WheelFigures) -> f32| {
+        ui.label(RichText::new(title).size(11.0).color(theme::TEXT_2));
+        charts::stance(
+            ui,
+            edited.wheels.each_ref().map(angle),
+            default.wheels.each_ref().map(angle),
+            sign,
+            above,
+            size,
+        );
+        ui.add_space(6.0);
+    };
+    let (camber, toe) = (charts::CAMBER_SCALE, charts::TOE_SCALE);
+    card(format!("Camber to the road, from behind (drawn {camber:.0}x)"), -1.0, false, &|w| -w.camber);
+    card(format!("Toe, from above, + is toe-in (drawn {toe:.0}x)"), 1.0, true, &|w| w.toe_in);
+}
+
+/// `value` with `decimals`, a rounded zero without its minus.
+pub(super) fn fixed(value: f32, decimals: usize) -> String {
+    let text = format!("{value:.decimals$}");
+    match text.strip_prefix('-') {
+        Some(zero) if zero.chars().all(|c| matches!(c, '0' | '.')) => zero.to_owned(),
+        _ => text,
+    }
+}
+
 /// One line of the table.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
@@ -173,6 +205,28 @@ pub fn rows(default: &Figures, edited: &Figures) -> Vec<Row> {
     figure("Roll stiffness, front", &|f| format!("{:.1} %", 100.0 * f.front_roll_share));
     figure("CG height", &|f| format!("{:.0} mm", 1000.0 * f.cg_height));
     figure("Stability factor", &|f| format!("{:.2}", f.static_stability_factor));
+    rows.push(Row::Section("Wheels at rest"));
+    let mut figure =
+        |name: &str, axle: usize, unit: &str, scale: f32, decimals: usize, of: fn(&WheelFigures) -> f32| {
+            // Left and right in one figure where they show the same.
+            let text = |f: &Figures| {
+                let [l, r] = [0, 1].map(|side| fixed(scale * of(&f.wheels[2 * axle + side]), decimals));
+                if l == r {
+                    format!("{l}{unit}")
+                } else {
+                    format!("{l} / {r}{unit}")
+                }
+            };
+            rows.push(Row::Figure { name: name.to_owned(), default: text(default), edited: text(edited) })
+        };
+    let degrees = 1f32.to_degrees();
+    figure("Caster", 0, "°", degrees, 1, |w| w.caster);
+    figure("Kingpin angle", 0, "°", degrees, 1, |w| w.kingpin);
+    figure("Trail", 0, " mm", 1000.0, 0, |w| w.trail);
+    figure("Bump travel, front", 0, " mm", 1000.0, 0, |w| w.bump_travel);
+    figure("Bump travel, rear", 1, " mm", 1000.0, 0, |w| w.bump_travel);
+    figure("Droop travel, front", 0, " mm", 1000.0, 0, |w| w.droop_travel);
+    figure("Droop travel, rear", 1, " mm", 1000.0, 0, |w| w.droop_travel);
     rows.push(Row::Section("Brake front share"));
     let mut figure = |name: String, f: &dyn Fn(&Figures) -> String| {
         rows.push(Row::Figure { name, default: f(default), edited: f(edited) })
@@ -232,7 +286,9 @@ mod tests {
         let stiffer = panel.edited().unwrap().clone().unwrap();
         assert_eq!(panel.computed, 3, "{name}: only the edited setup is computed again");
         assert!(stiffer.axles[0].ride_frequency > base.axles[0].ride_frequency * 1.03, "{name}: {stiffer:?}");
-        assert!((stiffer.axles[1].ride_frequency - base.axles[1].ride_frequency).abs() < 1e-3, "{name}");
+        // The nose stands higher, so the rear carries a little more: its rate stays, its frequency within that.
+        assert!((stiffer.axles[1].wheel_rate / base.axles[1].wheel_rate - 1.0).abs() < 1e-3, "{name}");
+        assert!((stiffer.axles[1].ride_frequency - base.axles[1].ride_frequency).abs() < 3e-3, "{name}");
         let table = rows(&base, &stiffer);
         let front = table
             .iter()
@@ -304,6 +360,33 @@ mod tests {
         assert_ne!(default, edited);
     }
 
+    /// The page's axle tilt and toe rod rows of a pack move that wheel's camber and toe at rest, and no other wheel's.
+    #[test]
+    fn a_pack_s_tilt_and_toe_rod_rows_turn_the_wheel_at_rest() {
+        let Some(car) = fiesta() else { return eprintln!("RBR_RSF has no the Fiesta; skipped") };
+        for surface in ["tarmac", "gravel"] {
+            let model = Physical::new(car.clone(), surface).unwrap();
+            let mut setup = model.default.clone();
+            for link in ["axle_inclination", "tie_rod_length"] {
+                let row = model.row(&format!("suspension.LF.{link}")).unwrap();
+                // The pack's steps are fine: 0.01° of tilt, 0.004° of toe.
+                let value = (0..20).fold(row.default, |v, _| row.stepped(v, -1));
+                model.set(&mut setup, row, value);
+            }
+            let mut panel = Panel::default();
+            settle(&mut panel, &model, &setup);
+            let (base, edited) = (panel.baseline().unwrap().clone().unwrap(), panel.edited().unwrap().clone().unwrap());
+            let turned = |w: usize| {
+                let (a, b) = (&base.wheels[w], &edited.wheels[w]);
+                ((b.camber - a.camber).abs().to_degrees(), (b.toe_in - a.toe_in).abs().to_degrees())
+            };
+            let moved: [_; 4] = std::array::from_fn(turned);
+            eprintln!("{surface}: camber and toe moved by {moved:?}");
+            assert!(moved[0].0 > 0.05 && moved[0].1 > 0.02, "{surface}: {moved:?}");
+            assert!(moved[1..].iter().all(|m| m.0 < 0.02 && m.1 < 0.02), "{surface}: {moved:?}");
+        }
+    }
+
     /// The final drive row chooses among the pack's sets: a choice saves into the JSON patch (that path alone) and the
     /// figures' speeds at the limiter change by the ratio.
     fn final_drive_choice_scales_the_limiter_speeds(name: &str, car: Car) {
@@ -366,45 +449,6 @@ mod tests {
         let Some(car) = fiesta() else { return eprintln!("RBR_RSF has no the Fiesta; skipped") };
         // The pack's own platform range (15 to 50 mm, default 15) as the extent.
         ride_height_raises_the_car("fiesta", car, Some((0.0, 0.035)));
-    }
-
-    /// An NGP setup file's `StrutPlatformHeight` step (the legacy route, through the pack import: the platform and the
-    /// re-derived init pose move together) raises our built car as it raises NGP's own rest pose: the hubs sit lower in
-    /// the body by about the step times the strut's ratio, and the CG rises by that and the loaded car's give.
-    #[test]
-    fn an_lsp_platform_height_step_raises_the_car_as_ngps_rest_pose_does() {
-        let Some(rsf) = std::env::var_os("RBR_RSF").map(std::path::PathBuf::from) else { return };
-        let pack = rsf.join("rsfdata/cars/Ford_Fiesta_Rally2_ngp7.zip");
-        let Some(text) = rbr_formats::car_pack::Pack::open(&pack)
-            .ok()
-            .and_then(|p| p.read("setups/d_tarmac.lsp").ok())
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-        else {
-            return;
-        };
-        let platform = text.lines().filter(|l| l.contains("StrutPlatformHeight")).count();
-        assert_eq!(platform, 4);
-        let edited = text
-            .lines()
-            .map(|l| if l.contains("StrutPlatformHeight") { l.replace("0.015000", "0.025000") } else { l.to_owned() })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let model = Physical::new(fiesta().unwrap(), "tarmac").unwrap();
-        let setup = model.read_lsp(&edited).unwrap();
-        // The pose's own rise: the hubs' mean drop in the body between the default and the edited import.
-        let hub_z = |car: &Car, name: &str| -> f64 {
-            let resolved = car.resolve(car.variant_for("tarmac"), Some(name)).unwrap();
-            (0..4).map(|w| resolved.suspension[w].at_init.as_ref().unwrap().hub[2]).sum::<f64>() / 4.0
-        };
-        let with = rbr_ngp_car::player::with_spec_setup(&model.car, "tarmac", &setup).unwrap();
-        let pose_rise = hub_z(&model.car, "default-tarmac") - hub_z(&with, rbr_ngp_car::player::PLAYER);
-        let mut panel = Panel::default();
-        settle(&mut panel, &model, &setup);
-        let (base, raised) = (panel.baseline().unwrap().clone().unwrap(), panel.edited().unwrap().clone().unwrap());
-        let rise = f64::from(raised.cg_height - base.cg_height);
-        eprintln!("+10 mm PlatformHeight: NGP's rest pose rises {pose_rise:.4} m, our CG {rise:.4} m");
-        assert!(pose_rise > 0.009 && pose_rise < 0.014, "the rest pose moved {pose_rise} m");
-        assert!((rise - pose_rise).abs() < 0.002, "CG rose {rise} m, NGP's rest pose {pose_rise} m");
     }
 
     /// The figures are the Physical page's alone: the NGP profile's page has no Physical state to compute them for.

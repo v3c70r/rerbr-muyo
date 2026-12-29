@@ -2,7 +2,7 @@
 //! `listen OUT_DIR [CAR]`. Reads `RBR_DATA` (a Root with `audio.dat`) and `RBR_PATCH`.
 //!
 //! - `OUT/retail/ID-K.wav` and `OUT/ours/ID-K.wav`: each voice's samples, 1.02's own (`CarBank::install_only`) and
-//!   ours (`CarBank::load_with` with our set), car `CAR`, default 6, mono 16-bit at their own rate. A voice the install has no sound
+//!   ours (`CarBank::embedded`), car `CAR`, default 6, mono 16-bit at their own rate. A voice the install has no sound
 //!   for (`audio.dat` gives the same wave as ours) is dumped under `ours` only.
 //! - `OUT/engine/NAME-VIEW-SCENE.wav`: the engine at 44.1 kHz, stereo: the install's `.eng` voice, and each of the
 //!   default engine banks ours plays for a car without a bank of its own, over the same rpm and throttle, heard
@@ -15,7 +15,7 @@ use std::path::Path;
 use rbr_formats::data::Data;
 use rbr_recording::sound::Inputs;
 use rbr_sound::data::{CarBank, Wave};
-use rbr_sound::default_bank::{self, EngineParams};
+use rbr_sound::default_bank::{self, EngineType};
 use rbr_sound::fmod::FmodCar;
 use rbr_sound::mixer::Mixer;
 use rbr_sound::{Models, Scene, Sky};
@@ -46,7 +46,7 @@ fn voices(retail: &CarBank, ours: &CarBank) -> Vec<Voice> {
 
     add("Drivetrain", "transmission", "Transmission whine", one(&retail.transmission), one(&ours.transmission));
     add("Drivetrain", "turbo", "Turbo whistle", one(&retail.turbo), one(&ours.turbo));
-    add("Drivetrain", "blow_off", "Blow-off valve", one(&retail.blow_off), one(&ours.blow_off));
+    add("Drivetrain", "blow_off", "Blow-off valve", &retail.blow_off, &ours.blow_off);
     add("Drivetrain", "gear", "Gear changes", &retail.gear_changes, &ours.gear_changes);
     add("Drivetrain", "driveshaft", "Driveshaft clunks", &retail.drive_shafts, &ours.drive_shafts);
     add("Drivetrain", "dogring", "Dog rings", &retail.dog_rings, &ours.dog_rings);
@@ -79,7 +79,6 @@ fn voices(retail: &CarBank, ours: &CarBank) -> Vec<Voice> {
     add("Body and impacts", "squeak", "Suspension squeaks", &retail.squeaks, &ours.squeaks);
     add("Body and impacts", "knock", "Bump-stop knocks", &retail.bottomings, &ours.bottomings);
     add("Body and impacts", "ranged", "Ranged impacts (crashes)", &retail.ranged, &ours.ranged);
-    add("Body and impacts", "scream", "Driver's grunts", &retail.screams, &ours.screams);
 
     add("Windscreen", "wipers", "Wipers (retail: motor, up, down)", &retail.wiper, &glass(ours));
     add("Windscreen", "rain", "Rain inside (light, heavy)", &retail.glass.rain, &ours.glass.rain);
@@ -89,9 +88,14 @@ fn voices(retail: &CarBank, ours: &CarBank) -> Vec<Voice> {
     add("World", "siren", "Siren", one(&retail.siren), one(&ours.siren));
     add("World", "helicopter", "Rescue helicopter", one(&retail.helicopter), one(&ours.helicopter));
     add("World", "bird_hit", "Bird hit", one(&retail.bird_hit), one(&ours.bird_hit));
-    add("World", "go", "Start beep", one(&retail.go), one(&ours.go));
 
-    add("Co-driver", "countdown", "Countdown, one to three", &retail.codriver.numbers, &ours.codriver.numbers);
+    add(
+        "Co-driver",
+        "countdown",
+        "Countdown, the go and one to three",
+        &retail.codriver.numbers,
+        &ours.codriver.numbers,
+    );
     add("Co-driver", "damage", "Damage calls", &retail.codriver.damage[1..], &ours.codriver.damage[1..]);
 
     for (extra, wave) in &ours.extras {
@@ -146,7 +150,7 @@ fn render_engine(
 ) -> Result<(), String> {
     let mut models = Models::new(bank, Sky::default(), Vec::new());
     models.codriver.muted = true;
-    let mut mixer = Mixer::new(bank, RATE, 1.0);
+    let mut mixer = Mixer::new(bank, RATE, rbr_sound::Volumes::default());
     if let Some(car) = fmod {
         mixer.set_fmod(car.loop_waves(), car.waves.clone(), &car.buses);
         models.fmod = Some(car);
@@ -162,10 +166,7 @@ fn render_engine(
     for k in 0..(f64::from(seconds) / step) as usize {
         let (rpm, throttle) = run(k as f32 * step as f32);
         let mut inputs = Inputs::default();
-        inputs.sound.battery = 12.0;
-        inputs.sound.engine[0] = (rpm / 9.549_296).to_bits();
-        inputs.sound.engine[1] = throttle.to_bits();
-        inputs.sound.engine[8..12].fill(1.0f32.to_bits());
+        (inputs.car.engine.speed, inputs.car.engine.throttle) = (rpm / 9.549_296, throttle);
         mixer.apply(&models.step(&inputs, &scene));
         block.resize(at(k + 1) - at(k), [0.0f32; 2]);
         mixer.render(&mut block);
@@ -185,7 +186,7 @@ fn main() -> Result<(), String> {
         return Err("RBR_DATA has no Root/audio.dat: nothing to compare".into());
     }
     let retail = CarBank::install_only(&data, car)?;
-    let ours = CarBank::load_with(&data, car, true)?;
+    let ours = CarBank::embedded()?;
     for dir in ["retail", "ours", "engine"] {
         std::fs::create_dir_all(out.join(dir)).map_err(|e| e.to_string())?;
     }
@@ -204,7 +205,6 @@ fn main() -> Result<(), String> {
 
     // The engine: the install's `.eng` and each default bank, over the same two scenes, inside and outside.
     let scenes: [(&str, Run, f32); 2] = [("sweep", sweep, 14.0), ("lift", lift, 6.0)];
-    let banks = [("i4", 4, false), ("boxer4", 4, true), ("i5", 5, false), ("i6", 6, false), ("v8", 8, false)];
     for (view, inside) in [("inside", true), ("outside", false)] {
         for (scene, run, seconds) in scenes {
             let mut engine = |name: &str, fmod: Option<FmodCar>, bank: &CarBank, side: &str| -> Result<(), String> {
@@ -213,9 +213,9 @@ fn main() -> Result<(), String> {
                 writeln!(manifest, "Engine\t{name}\t{name}\t{side}\t{view}-{scene}\t{file}").map_err(|e| e.to_string())
             };
             engine("eng", None, &retail, "retail")?;
-            for (name, cylinders, boxer) in banks {
-                let params = EngineParams { cylinders, boxer, idle_rpm: 1000.0, max_rpm: 8000.0, turbo: false };
-                engine(name, Some(FmodCar::new(&default_bank::bank(&params))?), &ours, "ours")?;
+            for kind in EngineType::ALL {
+                let name = format!("{kind:?}").to_lowercase();
+                engine(&name, Some(default_bank::of_kind(kind)?), &ours, "ours")?;
             }
         }
     }

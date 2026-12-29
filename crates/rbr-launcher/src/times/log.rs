@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use rbr_recording::physics::PhysicsId;
-use rbr_recording::replay;
+use rbr_recording::replay::{self, has, value};
 
 use super::{class_of, Road};
 use crate::catalog::Catalog;
@@ -77,11 +77,6 @@ fn seconds(ms: u32) -> String {
 fn parse_seconds(text: &str) -> Option<u32> {
     let value: f64 = text.parse().ok()?;
     (value.is_finite() && value >= 0.0).then(|| (value * 1000.0).round() as u32)
-}
-
-/// The first value after `flag`.
-fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].as_str())
 }
 
 /// The stage number of a stage path ending `track-<number>_<letter>`.
@@ -154,7 +149,7 @@ impl Run {
             return None;
         }
         let drive = replay::DriveArgs::split(&args);
-        if args.iter().any(|a| a == "--laps" || a == "--school") {
+        if has(&args, "--laps") || has(&args, "--school") {
             return None;
         }
         let command = drive.command?;
@@ -208,19 +203,18 @@ pub fn write(home: &Path, runs: &[Run]) -> io::Result<()> {
         text.push_str(&run.line());
         text.push('\n');
     }
-    let temp = home.join(format!("{FILE}.tmp"));
-    fs::write(&temp, text)?;
-    fs::rename(temp, home.join(FILE))
+    rbr_formats::saves::write_atomic(&home.join(FILE), text.as_bytes())
 }
 
 /// Builds the log from every replay in `replays/` (under the physics of before the versions), oldest first, leaving
-/// out `skip`; the runs.
-pub fn backfill(home: &Path, names: &Names, skip: Option<&Path>) -> io::Result<Vec<Run>> {
+/// out the replays of `skip`; the runs.
+pub fn backfill(home: &Path, names: &Names, skip: &[Run]) -> io::Result<Vec<Run>> {
+    let skipped = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| skip.iter().any(|r| r.replay == n));
     let mut runs: Vec<Run> = match fs::read_dir(home.join("replays")) {
         Ok(files) => files
             .filter_map(Result::ok)
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "rrp") && Some(p.as_path()) != skip)
+            .filter(|p| p.extension().is_some_and(|e| e == "rrp") && !skipped(p))
             .filter_map(|p| Run::from_replay(&p, names, None))
             .collect(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -231,13 +225,13 @@ pub fn backfill(home: &Path, names: &Names, skip: Option<&Path>) -> io::Result<V
     Ok(runs)
 }
 
-/// Adds `run` to the log (made first from the replays when there is none, without `run`'s).
-pub fn append(home: &Path, names: &Names, run: &Run) -> io::Result<()> {
+/// Adds `runs` to the log (made first from the replays when there is none, without theirs).
+pub fn append(home: &Path, names: &Names, runs: &[Run]) -> io::Result<()> {
     if !home.join(FILE).exists() {
-        backfill(home, names, Some(&home.join("replays").join(&run.replay)))?;
+        backfill(home, names, runs)?;
     }
     let mut file = fs::OpenOptions::new().append(true).open(home.join(FILE))?;
-    writeln!(file, "{}", run.line())
+    runs.iter().try_for_each(|run| writeln!(file, "{}", run.line()))
 }
 
 #[cfg(test)]
@@ -250,7 +244,7 @@ mod tests {
         if home.join(FILE).exists() {
             return read(home);
         }
-        backfill(home, names, None).unwrap()
+        backfill(home, names, &[]).unwrap()
     }
 
     fn names() -> Names {
@@ -294,7 +288,7 @@ mod tests {
             car_name: "Evo".into(),
             class: "Group A".into(),
             road: Road::Wet,
-            physics: PhysicsId::current("experimental-brush").unwrap(),
+            physics: PhysicsId::parse("experimental-brush@0.1.0").unwrap(),
             time: 389_123,
             penalties: 10_000,
             splits: vec![100_500, 200_250],
@@ -327,7 +321,7 @@ mod tests {
         assert_eq!(run.splits, vec![100_500, 200_250]);
         assert_eq!(run.physics.text(), "experimental@unversioned");
         assert_eq!(run.replay, "1700000001-track_54_E.rrp");
-        let now = PhysicsId::current("experimental").unwrap();
+        let now = PhysicsId::parse("experimental@0.3.2").unwrap();
         assert_eq!(Run::from_replay(&ok, &names(), Some(&now)).unwrap().physics, now);
         // Without a catalog: the key and the title's stage.
         let bare = Run::from_replay(&ok, &Names::default(), None).unwrap();
@@ -368,7 +362,7 @@ mod tests {
         replay::keep_physics(&path, &now).unwrap();
         let run = Run::from_replay(&path, &names(), None).unwrap();
         assert_eq!((run.physics.text(), run.physics.line().text()), (now.text(), "physical@0.1.0".to_owned()));
-        append(&home, &names(), &run).unwrap();
+        append(&home, &names(), &[run]).unwrap();
         assert_eq!(read(&home).iter().map(|r| r.physics.clone()).collect::<Vec<_>>(), [now]);
         fs::remove_dir_all(home).unwrap();
     }
@@ -389,16 +383,18 @@ mod tests {
         // A later drive is added, and the log is not built again from the replays.
         let fresh = drive(&dir, 400, &[], &finished());
         let run = Run::from_replay(&fresh, &names(), Some(&PhysicsId::current("ngp").unwrap())).unwrap();
-        append(&home, &names(), &run).unwrap();
+        append(&home, &names(), std::slice::from_ref(&run)).unwrap();
         assert_eq!(load(&home, &names()).len(), 3);
         // The first drive after an upgrade: the others are built from the replays, the new one has its own physics.
         fs::remove_file(home.join(FILE)).unwrap();
-        let now = PhysicsId::current("experimental").unwrap();
-        let run = Run { physics: now.clone(), ..run };
-        append(&home, &names(), &run).unwrap();
+        let now = PhysicsId::parse("experimental@0.3.2").unwrap();
+        // It finished twice, restarted in between.
+        let again = drive(&dir, 500, &[], &finished());
+        let again = Run::from_replay(&again, &names(), Some(&now)).unwrap();
+        append(&home, &names(), &[Run { physics: now.clone(), ..run }, again]).unwrap();
         let runs = read(&home);
-        assert_eq!(runs.len(), 3);
-        assert_eq!(runs.iter().filter(|r| r.physics == now).count(), 1);
+        assert_eq!(runs.iter().map(|r| r.recorded).collect::<Vec<_>>(), [100, 300, 400, 500]);
+        assert_eq!(runs.iter().filter(|r| r.physics == now).count(), 2);
         fs::remove_dir_all(home).unwrap();
     }
 }

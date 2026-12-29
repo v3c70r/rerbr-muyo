@@ -7,12 +7,11 @@ use super::shadows::{
     OVERCAST_SHADE, SHADOW_MOST, SHADOW_SCALE, SUN_SHADE,
 };
 use super::Renderer;
-use crate::camera;
 use crate::lights::Lamp;
 use crate::stage::Layer;
 use crate::sun::{self, Cascades};
 use bytemuck::{bytes_of, Pod, Zeroable};
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 
 /// The shader mode uniform (`Mode` in `shader.wgsl`).
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -38,7 +37,7 @@ pub(super) struct ModeUniform {
     /// counts, `z` what lights it (`textures::GlowKind`), `w` a lit lamp's kind (`stage::Shade::glow_kind`).
     pub(super) glow: [f32; 4],
     /// `x` a glass pane's share of the mud film (`Shade::grime`), `y` the car face's role (`stage::FaceRole`, `car_role`
-    /// in `shader.wgsl`).
+    /// in `shader.wgsl`), `z` a cabin face's albedo lift (`Shade::albedo_lift`, `cabin_albedo` in `cabin.wgsl`).
     pub(super) car: [f32; 4],
     /// The near ground's detail window in its first texture's uv (low u and v, width and height; zero for none;
     /// [`terrain_detail::window`](crate::terrain_detail::window)).
@@ -94,7 +93,8 @@ pub(super) struct FrameUniform {
     fog_range: [f32; 4],
     /// `x` 1 when the sky's draw lays the volumetric clouds' image over it, 2 their dome; `z` the textures' mip bias
     /// ([`Renderer::upscale_bias`]); `w` for the backdrop, how near the eye it is drawn at the least, metres
-    /// ([`BACKDROP_NEAR`]), else 0; `y` unused.
+    /// ([`BACKDROP_NEAR`]), else 0; `y` 1 for the cubes the car mirrors, whose sky shows no stars, 2 for
+    /// the probes, whose sky shows neither those nor the sun's and moon's discs.
     haze: [f32; 4],
     zenith: [f32; 4],
     /// The direction the sunlight travels, and `w` 1 to draw the sun's glow in the sky.
@@ -122,7 +122,7 @@ pub(super) struct FrameUniform {
     reflection: [f32; 4],
     /// `x` how wet the stage is (0 dry, 0.5 damp, 1 wet), for the road shine (`shader.wgsl`); `y` the car's dirt level
     /// ([`Renderer::set_car_dirt`], [`Look`](crate::dirt::Look)); `z` how much sun gets into the cabin
-    /// ([`Renderer::set_cabin_sun`]); `w` unused.
+    /// ([`Renderer::set_cabin_sun`]); `w` 1 for drizzle on damp ground.
     wetness: [f32; 4],
     /// `x` and `y` unused, `z` 1 for [`Enhance::wet`](super::Enhance::wet), `w` the dither's phase.
     enhance: [f32; 4],
@@ -196,10 +196,16 @@ pub(super) struct FrameUniform {
     pub(super) cloud_shadow: [f32; 4],
     /// The car's dirt colour, and `w` the share of the paint's reflection it keeps ([`Look`](crate::dirt::Look)).
     car_dirt: [f32; 4],
+    /// The car's wheels in its model space ([`Wheels`](crate::dirt::Wheels)): the front and rear axles' z, the hubs'
+    /// distance from the middle and height; then `x` the tyres' radius (0: no wheels known, no dirt on the body) and
+    /// `y` the snow's share of the dirt, `z` how dirty the body is ([`Look::body`](crate::dirt::Look::body)).
+    car_wheels: [f32; 4],
+    car_soil: [f32; 4],
     /// How light gets into the cabin ([`SunIn`](crate::car::cabin::SunIn)): `x` the scale of the baked sun bounce
-    /// ([`SunIn::bounce_scale`](crate::car::cabin::SunIn::bounce_scale)), `w` the faces' mean sky share; and
-    /// where they see it, stage space, `w` the share of the sun the glass lets in
-    /// ([`SunIn::through`](crate::car::cabin::SunIn::through)). 0 without the cabin light.
+    /// ([`SunIn::bounce_scale`](crate::car::cabin::SunIn::bounce_scale)), `y` the colour of the lit dials' light
+    /// ([`SunIn::dash`](crate::car::cabin::SunIn::dash)) as a whole number, 8 bits a channel, red the highest, `z`
+    /// unused, `w` the faces' mean sky share; and where they see it, stage space, `w` the share of the sun the glass
+    /// lets in ([`SunIn::through`](crate::car::cabin::SunIn::through)). 0 without the cabin light.
     cabin: [f32; 4],
     cabin_seen: [f32; 4],
     /// The stage's lamps nearest the eye ([`Renderer::street_lamps`]): their colour times how lit they are and `w` the
@@ -335,7 +341,7 @@ impl Renderer {
         height: u32,
     ) -> [FrameUniform; 3] {
         let reflect = view.with_car();
-        let eye = camera::eye(view_projection);
+        let (eye, _) = self.camera(view_projection);
         // With the physical light the game's light follows the day's (`Renderer::game_light`).
         let (lit, _) = self.game_light();
         let a = &lit;
@@ -394,7 +400,9 @@ impl Renderer {
         let cabin = (self.cabin_sun.as_ref().zip(self.car_body)).map_or(([0.0; 4], [0.0; 4]), |(sun_in, body)| {
             let through = sun_in.through(body.inverse().transform_vector3(-a.sun_direction));
             let bounce = sun_in.bounce_scale(body.inverse().transform_vector3(-a.sun_direction));
-            ([bounce, 0.0, 0.0, sun_in.sky], body.transform_vector3(sun_in.seen).extend(through).to_array())
+            let [r, g, b] = (sun_in.dash.clamp(Vec3::ZERO, Vec3::ONE) * 255.0).round().to_array();
+            let dash = 65536.0 * r + 256.0 * g + b;
+            ([bounce, dash, 0.0, sun_in.sky], body.transform_vector3(sun_in.seen).extend(through).to_array())
         });
         // The backdrop's depth in the physically based sky's haze is scaled as the game's scattering scales it.
         let depth_scale = a.superbowl_scale.clamp(0.0, 1.0);
@@ -412,6 +420,7 @@ impl Renderer {
         };
         let cloud_height = if cloud_volume { super::cloud_volume::shadow_height(a) } else { 0.0 };
         let dirt = self.car_dirt.look(self.wetness);
+        let drizzle = self.wetness == 0.5 && self.effects.rain() == crate::atmosphere::Rain::Light.intensity();
         // Once: a pass over every mesh's draws (0.035 ms on 580), which the frames took six times.
         let car_bounds = self.car_bounds();
         let (street_light, street) = self.street_lamps(eye, MAX_STREET);
@@ -435,7 +444,11 @@ impl Renderer {
                 fog_range: [0.0, 0.0, 0.0, depth],
                 haze: [
                     if index == 1 { cloud_image } else { 0.0 },
-                    0.0,
+                    match view {
+                        View::Main | View::Mirror { .. } => 0.0,
+                        View::Reflection | View::Surroundings => 1.0,
+                        View::Probe => 2.0,
+                    },
                     self.upscale_bias(view),
                     if index == 2 { BACKDROP_NEAR } else { 0.0 },
                 ],
@@ -450,7 +463,7 @@ impl Renderer {
                 shadow_box: boxes[0],
                 ground_box: boxes[1],
                 reflection: [reflection, f32::from(u8::from(self.in_car(view))), probes, surroundings],
-                wetness: [self.wetness, dirt.level, cabin_sun, 0.0],
+                wetness: [self.wetness, dirt.level, cabin_sun, f32::from(u8::from(drizzle))],
                 enhance: [0.0, 0.0, f32::from(self.enhance.wet), self.dither_phase(view)],
                 sun_matrices: [cascades.matrices[0], cascades.matrices[1], cascades.matrices[2], cascades.far]
                     .map(|m| m.to_cols_array_2d()),
@@ -500,6 +513,8 @@ impl Renderer {
                 // other views the main view's (a frame stale before its own are written).
                 cloud_shadow: self.cloud_volume.shadow_params(),
                 car_dirt: [dirt.colour[0], dirt.colour[1], dirt.colour[2], dirt.sheen],
+                car_wheels: self.car_wheels.map_or([0.0; 4], |w| [w.axles[0], w.axles[1], w.track, w.height]),
+                car_soil: [self.car_wheels.map_or(0.0, |w| w.radius), dirt.snow, dirt.body, 0.0],
                 cabin: cabin.0,
                 cabin_seen: cabin.1,
                 street_light,
@@ -536,7 +551,7 @@ crate::shader_check::wgsl_layout!(
         enhance, sun_matrices, sun_shadow, sun_texels, sun_splits, world_matrix, world_shadow, wind, night,
         lamp_matrix, lamps, relight, relight_light, dusk, clouds, skylight, height_fog, car_body, car_probes,
         car_blend, moon,
-        occlusion, ground_grid, day_sun, day_sky, moon_disc, cloud_shadow, car_dirt, cabin, cabin_seen,
+        occlusion, ground_grid, day_sun, day_sky, moon_disc, cloud_shadow, car_dirt, car_wheels, car_soil, cabin, cabin_seen,
         street_light, street, grass, bounce, parts
     }
 );

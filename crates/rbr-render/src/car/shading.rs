@@ -20,33 +20,26 @@ pub(super) fn shade_for(settings: &[Section], class: &str) -> Option<Shade> {
         role: FaceRole::Body,
         glow: None,
         glow_kind: 0,
-        dirt: None,
+        dirt: false,
         grime: 0,
         finish: None,
+        albedo_lift: 0,
     })
 }
 
 /// The role of a face of class `class` ([`FaceRole`]), whose material has an opacity map when `opacity`, on a part with
-/// the wheels' spatter when `spatter`, with a dirt map when `dirt`; `reflects` when its class's Fresnel is not zero
-/// (`FresnelMax * Kf`). The panes go by class; a window's pane is told by its part after (`FaceRole::Window`). A lens is a
-/// reflecting face with no dirt map off the wheels: `CarLight`, and with it every reflecting class with no dirt map
-/// (`CarPaintInt`, `CarColor`, `CarTextureNoDirt`, `Chrome`, a spare wheel's `CarRim`), as the shader told it.
-pub(super) fn role(class: &str, opacity: bool, spatter: bool, dirt: bool, reflects: bool) -> FaceRole {
+/// the wheels' spatter when `spatter`; `reflects` when its class's Fresnel is not zero (`FresnelMax * Kf`). The panes go
+/// by class; a window's pane is told by its part after (`FaceRole::Window`). A lens is a reflecting face off the wheels of
+/// a class the game gives no dirt map: `CarLight`, and with it `CarPaintInt`, `CarColor`, `CarTextureNoDirt`, `Chrome`
+/// and a spare wheel's `CarRim`, as the shader told it.
+pub(super) fn role(class: &str, opacity: bool, spatter: bool, reflects: bool) -> FaceRole {
+    let painted = matches!(class, "CarPaint" | "CarTexture" | "CarTire");
     match class {
         "CarGlass" => FaceRole::Glass,
         "CarIntGlass" if opacity => FaceRole::InteriorGlass,
         _ if spatter => FaceRole::Wheel,
-        _ if reflects && !dirt => FaceRole::Lens,
+        _ if reflects && !painted => FaceRole::Lens,
         _ => FaceRole::Body,
-    }
-}
-
-/// The friendly name of the dirt mask a car class blends in by the dirt level (`Shade::dirt`).
-pub(super) fn dirt_texture(shader: &str) -> Option<&'static str> {
-    match shader {
-        "CarPaint" | "CarTexture" => Some("Dirt"),
-        "CarTire" => Some("TireDirt"),
-        _ => None,
     }
 }
 
@@ -92,20 +85,15 @@ pub(super) fn draw_state(
     DrawState {
         textures: [texture, scrape],
         address: [if pass == Pass::Crack { Address::Clamp } else { Address::Wrap }; 2],
-        second_texture: scrape.is_some(),
         alpha_ref: (blend && pass != Pass::Crack).then_some(0),
         // `CShaderCarBase::Load` sets the diffuse sampler's bias for every class with a diffuse bitmap. Ours: not on a
         // converted car's faces with a normal map, whose textures are made for the plain filter (DiRT Rally's 2048 to
         // 4096 atlases, a carbon weave repeated 300 to 500 times): 8 times finer than the pixel they alias.
         mip_bias: texture.is_some() && normal.is_none(),
-        ground: false,
-        grass: None,
         cull_back: !matches!(pass, Pass::Plastic | Pass::InteriorGlass | Pass::TwoSided),
         blend,
-        depth_test: true,
         depth_write: matches!(pass, Pass::Opaque | Pass::Plastic | Pass::TwoSided),
         shade,
-        specular: None,
         surface: normal.map(|texture| Surface {
             normal: Some(NormalMap { texture, uv1: false, doubled: false, scale: [1.0; 2] }),
             highlight: None,
@@ -113,6 +101,7 @@ pub(super) fn draw_state(
             light: Light::NONE,
             layers: None,
         }),
+        ..Default::default()
     }
 }
 
@@ -204,14 +193,14 @@ mod tests {
     }
 
     #[test]
-    fn roles_follow_class_part_and_maps() {
-        assert_eq!(role("CarGlass", true, true, false, true), FaceRole::Glass);
-        assert_eq!(role("CarIntGlass", true, false, false, true), FaceRole::InteriorGlass);
-        assert_eq!(role("CarIntGlass", false, false, false, false), FaceRole::Body);
-        assert_eq!(role("CarRim", false, true, false, true), FaceRole::Wheel);
-        assert_eq!(role("CarLight", false, false, false, true), FaceRole::Lens);
-        assert_eq!(role("CarPaintInt", false, false, false, true), FaceRole::Lens);
-        assert_eq!(role("CarPaint", false, false, true, true), FaceRole::Body);
-        assert_eq!(role("CarLight", false, false, false, false), FaceRole::Body);
+    fn roles_follow_class_and_part() {
+        assert_eq!(role("CarGlass", true, true, true), FaceRole::Glass);
+        assert_eq!(role("CarIntGlass", true, false, true), FaceRole::InteriorGlass);
+        assert_eq!(role("CarIntGlass", false, false, false), FaceRole::Body);
+        assert_eq!(role("CarRim", false, true, true), FaceRole::Wheel);
+        assert_eq!(role("CarLight", false, false, true), FaceRole::Lens);
+        assert_eq!(role("CarPaintInt", false, false, true), FaceRole::Lens);
+        assert_eq!(role("CarPaint", false, false, true), FaceRole::Body);
+        assert_eq!(role("CarLight", false, false, false), FaceRole::Body);
     }
 }

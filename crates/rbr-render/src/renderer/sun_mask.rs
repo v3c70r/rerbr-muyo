@@ -72,14 +72,7 @@ impl SunMask {
             entries: &[
                 texture_entry(0, TEXTURE),
                 texture_entry(1, depth_binding()),
-                texture_entry(
-                    5,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                ),
+                texture_entry(5, gpu_util::unfiltered(wgpu::TextureViewDimension::D2Array)),
             ],
         });
         let passes = Some({
@@ -117,6 +110,13 @@ impl SunMask {
     /// one when `None`); `None` without the passes.
     pub(super) fn exchange(&mut self, device: &wgpu::Device, history: Option<GtaoHistory>) -> Option<GtaoHistory> {
         Some(self.gtao.as_mut()?.exchange(device, history))
+    }
+
+    /// [`SunMask::reset_history`] with the occlusion's noise from its first frame again.
+    pub(super) fn restart(&self) {
+        if let Some(gtao) = &self.gtao {
+            gtao.restart();
+        }
     }
 
     /// Starts the screen occlusion's history again with the next frame.

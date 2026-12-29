@@ -1,15 +1,18 @@
 """tyre_scorecard.py: score the tyre physics against the published targets in data/tyre-targets.csv.
 
-  python3 -I -B harness/tyre_scorecard.py [--physics ngp,experimental-brush] [--only REGEX] [--quick] [--jobs N]
+  python3 -I -B harness/tyre_scorecard.py [--physics ngp,physical] [--only REGEX] [--quick] [--jobs N]
       [--json OUT] [--work DIR]
   python3 -I -B harness/tyre_scorecard.py --compare A.json B.json
+
+Physical uses the installed car's front catalogue tyre on the same material and slip grid.
+Its stage autopilot and worn-start tests are unavailable. Use vehicle_scorecard.py for pad tests.
 
 Every target row whose `how` is not `none` is measured for each physics and printed with its band, PASS or MISS and
 how far outside the band it lies (bands are inclusive; an empty bound is open). A row with both bounds empty is
 context: measured and printed (CTX), not scored. The `how` keys:
 
-  tyre:SURFACE:KEY        a key of the rbr-tyre-lab `scorecard` example (steady forces of the tyre model the physics
-                          runs, NGP's where it hands back) on the probed wheel of SURFACE: tarmac (map 85, wheel 1 at
+  tyre:SURFACE:KEY        a key of the `physical_scorecard` example (Physical's catalogue tyre's steady forces)
+                          on the probed wheel of SURFACE: tarmac (map 85, wheel 1 at
                           step 8000 of the r40 circle), gravel (RSF 345, wheel 0 at step 6000 of the r40 circle), snow
                           (map 10, wheel 0 at step 6000), ice (pad-116 with `--surface tarmac`: NGP's
                           material 116 through the tarmac tyre's class factor, as on RSF 565/614; wheel 1 at step
@@ -32,14 +35,14 @@ context: measured and printed (CTX), not scored. The `how` keys:
                           the game, as on RSF 568 where a locked car drifts into the edge, is refused)
   brake-ratio:A/B:KMH:X/Y surface A's X decel (locked, best) over surface B's Y decel
   circle:gravel:lat_g     car_pace.analyse_circle's lateral g on the RSF 345 r40 circle (ramp 0.4 m/s per s; on an
-                          11.9° slope, notes/tyre-model.md "Car-level grip in the same terms")
+                          11.9° slope, notes/tyre-evidence.md "Car-level grip in the same terms")
   circle:SURFACE:KEY      car_grip.py's r40 circle on a flat SURFACE (gravel-flat, snow: pad-gravel, pad-snow with
                           the gravel / snow tyre, ramp 0.4; tarmac: pad-tarmac, ramp 0.5): kin_g
                           (v²/R, the circle row's), glat_g (the body-axis specific force over the same 1 s), path_g
-  thermal:KEY             a temperature number of the rbr-tyre-lab `ngp_transient` example (`--thermal-keys`: NGP's
-                          whole tyre step on the tarmac probe's wheel, imaged at its step, with the physics' tyre
-                          model): surface_rise_30_1s, surface_tau_after_slide, tread_rise_6deg_20s, tread_limit_600s,
-                          wet_cooling_80 (the example's docs)
+  thermal:KEY             a temperature number of the `physical_scorecard` example's `thermal` mode (Physical's
+                          tyre step on the tarmac probe's wheel, imaged at its step): surface_rise_30_1s,
+                          surface_tau_after_slide, tread_rise_6deg_20s, tread_limit_600s, wet_cooling_80 (the
+                          example's docs)
   coast:SURFACE:KEY       coast_test.py's declutched coast from 60 km/h to 10 km/h: crr (the rolling coefficient with
                           the car file's drag held), crr_free (the free fit's); tarmac RSF 568, gravel RSF 345, snow
                           map 10, ice pad-116 with `--surface tarmac` (the whole run on ice, run-up included)
@@ -48,8 +51,11 @@ The car is the Fiesta Rally2 (`--rsf-car Ford_Fiesta_Rally2_ngp7`). --quick keep
 rows on gravel and tarmac, with three slip targets. --json writes the values per id and physics, the raw measurements,
 the commit, the settings and the bands; --compare prints the changes between two such files, each scored on its own
 bands (a changed band is flagged). Runs go to --work (default /tmp/tyre-scorecard/<physics>/).
-target/release/rbr-standalone and the lab examples must be built (`cargo build --release -p rbr-standalone`, `cargo
-build --release -p rbr-tyre-lab --example scorecard --example ngp_transient`; the thermal rows take about 5 min); RBR_DATA, RBR_RSF and RBR_NGP_PHYSICS come from dev.env."""
+target/release/rbr-standalone and the physical_scorecard example must be built (`cargo build --release -p
+rbr-standalone --example physical_scorecard`; the thermal rows take about 5 min); RBR_DATA, RBR_RSF and
+RBR_NGP_PHYSICS come from dev.env. The bench rows (tyre:, tyre-ratio:, thermal:) are Physical's: NGP's own
+tyre numbers came from the deleted rbr-tyre-lab examples, so NGP reports n/a there; its brake, coast and
+circle rows still run through rbr-standalone."""
 import argparse
 import concurrent.futures
 import csv
@@ -71,12 +77,11 @@ import coast_test  # noqa: E402
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGETS = os.path.join(REPO, "data", "tyre-targets.csv")
 BIN = brake_test.BIN
-LAB = os.path.join(REPO, "target", "release", "examples", "scorecard")
-TRANSIENT = os.path.join(REPO, "target", "release", "examples", "ngp_transient")
+PHYSICAL = os.path.join(REPO, "target/release/examples/physical_scorecard")
 CAR = "Ford_Fiesta_Rally2_ngp7"
 G = brake_test.G
-# The rbr_tyre model each physics profile runs (rbr-standalone `profile.rs`, `Profile::tyre`).
-TYRE_MODEL = {"ngp": "ngp", "experimental-engine": "ngp", "experimental": "brush", "experimental-brush": "brush"}
+# The profiles: Physical's bench rows run on the catalogue tyre; NGP has no bench rows (see the docstring).
+TYRE_MODEL = {"physical": "catalogue", "ngp": "ngp"}
 # The probe runs: stage, steps, circle, the wheel and step the tyre numbers take.
 PROBES = {
     "tarmac": dict(stage=["--stage", "track-85_M"], steps=8000, circle=["--circle", "-260,120,40"], wheel=1, at=8000),
@@ -150,6 +155,12 @@ def bound(text):
 
 def run(cmd, log):
     """Runs `cmd`, then deletes its autopilot output (hundreds of MB a run, unused here)."""
+    # Drop stale probe files before a rerun.
+    for flag in ("--tyre-probe", "--trace-speed"):
+        if flag in cmd:
+            path = cmd[cmd.index(flag) + 1]
+            if os.path.exists(path):
+                os.remove(path)
     with open(log, "w") as f:
         code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT).returncode
     out = cmd[cmd.index("--autopilot") + 1]
@@ -169,6 +180,10 @@ class Plan:
         self.thermal = None  # the thermal keys' values once read; a thermal row images the tarmac probe
         for how in hows:
             kind, rest = how.split(":", 1)
+            if physics == "physical" and kind not in ("tyre", "tyre-ratio", "thermal"):
+                continue
+            if physics != "physical" and kind in ("tyre", "tyre-ratio", "thermal"):
+                continue  # the bench rows are Physical's (the lab examples are deleted)
             if kind == "tyre":
                 self.tyres.add(rest.split(":")[0])
             elif kind == "tyre-ratio":
@@ -194,6 +209,8 @@ class Plan:
             else:
                 sys.exit(f"unknown how {how}")
         self.probes.update(TYRE_SURFACES[s][0] for s in self.tyres)
+        if physics == "physical":
+            self.probes.clear()
         self.tyre, self.brake, self.coast, self.lat_g, self.circle_of = {}, {}, {}, None, {}
 
     def env_args(self):
@@ -205,8 +222,6 @@ class Plan:
         cmd = [BIN, "--autopilot", name + ".out", "--boot", *p["stage"], "--rsf-car", CAR, "--physics", self.physics,
                "--steps", str(p["steps"]), "--top-speed", "60", *p["circle"], "--tyre-probe", name + ".probe",
                "--trace-speed", name + ".trace", *self.env_args()]
-        if surface == "tarmac" and self.thermal is not None:
-            cmd += ["--tyre-image", name + ".img", "--tyre-image-step", str(p["at"])]
         return cmd, name + ".log"
 
     def brake_jobs(self, surface, kmh):
@@ -262,12 +277,16 @@ class Plan:
 
     def tyre_job(self, surface):
         probe, extra = TYRE_SURFACES[surface]
-        p = PROBES[probe]
-        return [LAB, "--probe", os.path.join(self.work, f"probe-{probe}.probe"), "--step", str(p["at"]),
-                "--wheel", str(p["wheel"]), "--model", TYRE_MODEL[self.physics], *extra]
+        if "--friction-scale" in extra:
+            # The catalogue applies its own wet slope to the damp/wet material.
+            extra = extra[:extra.index("--friction-scale")] + ["--tag", "38" if "damp" in surface else "39"]
+        return [PHYSICAL, CAR, probe, *extra]
 
     def read_tyre(self, surface):
         cmd = self.tyre_job(surface)
+        if self.physics == "physical" and "--tread" in cmd:
+            self.tyre[surface] = {"error": "catalogue has no initial tread setting"}
+            return
         done = subprocess.run(cmd, capture_output=True, text=True)
         if done.returncode != 0:
             self.tyre[surface] = {"error": done.stderr.strip().splitlines()[-1:]}
@@ -282,9 +301,7 @@ class Plan:
         self.tyre[surface] = values
 
     def read_thermal(self):
-        p = PROBES["tarmac"]
-        cmd = [TRANSIENT, "--image", os.path.join(self.work, "probe-tarmac.img"), "--wheel", str(p["wheel"]),
-               "--model", TYRE_MODEL[self.physics], "--thermal-keys"]
+        cmd = [PHYSICAL, CAR, "thermal"]
         done = subprocess.run(cmd, capture_output=True, text=True)
         if done.returncode != 0:
             self.thermal = {"error": done.stderr.strip().splitlines()[-1:]}
@@ -336,6 +353,10 @@ class Plan:
     def value(self, how):
         """The measured value of `how`, or raise LookupError with the reason."""
         kind, rest = how.split(":", 1)
+        if self.physics == "physical" and kind not in ("tyre", "tyre-ratio", "thermal"):
+            raise LookupError("stage autopilot unavailable, see vehicle scorecard for pad tests")
+        if self.physics != "physical" and kind in ("tyre", "tyre-ratio", "thermal"):
+            raise LookupError("the bench rows are Physical's now (the lab examples are deleted)")
         if kind == "tyre":
             surface, key = rest.split(":")
             t = self.tyre[surface]
@@ -409,11 +430,15 @@ def commit():
 
 
 def score(args):
-    for path, build in ((BIN, "cargo build --release -p rbr-standalone"),
-                        (LAB, "cargo build --release -p rbr-tyre-lab --example scorecard"),
-                        (TRANSIENT, "cargo build --release -p rbr-tyre-lab --example ngp_transient")):
+    physics = args.physics.split(",")
+    builds = {}
+    if "physical" in physics:
+        builds[PHYSICAL] = "rbr-standalone --example physical_scorecard"
+    if any(p != "physical" for p in physics):
+        builds[BIN] = "rbr-standalone"
+    for path, build in builds.items():
         if not os.path.exists(path):
-            sys.exit(f"{path}: build it first ({build})")
+            sys.exit(f"{path}: build it first (cargo build --release -p {build})")
     rows = [r for r in load_targets() if r["how"] != "none"]
     if args.only:
         rows = [r for r in rows if re.search(args.only, r["id"]) or re.search(args.only, r["how"])]
@@ -421,7 +446,6 @@ def score(args):
         rows = [r for r in rows if quick_row(r)]
     if not rows:
         sys.exit("no rows selected")
-    physics = args.physics.split(",")
     for p in physics:
         if p not in TYRE_MODEL:
             sys.exit(f"--physics {p}: one of {', '.join(TYRE_MODEL)}")
@@ -435,10 +459,12 @@ def score(args):
     print(f"{len(rows)} rows, {len(jobs)} runs, {args.jobs} jobs", file=sys.stderr)
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         list(pool.map(lambda j: run(*j), jobs))
-        list(pool.map(lambda plan: plan.read_thermal(), [p for p in plans.values() if p.thermal is not None]))
+        probes = [(plan, surface) for plan in plans.values() for surface in sorted(plan.tyres)]
+        futures = [pool.submit(p.read_thermal) for p in plans.values() if p.thermal is not None]
+        futures.extend(pool.submit(p.read_tyre, s) for p, s in probes)
+        for task in futures:
+            task.result()
     for plan in plans.values():
-        for surface in sorted(plan.tyres):
-            plan.read_tyre(surface)
         plan.read_brakes()
         plan.read_coasts()
         if plan.circle:
@@ -465,7 +491,8 @@ def score(args):
     counts = {p: sum(1 for r in scored if values[r["id"]][p] is not None and
                      verdict(values[r["id"]][p], bound(r["low"]), bound(r["high"]))[0] == "PASS") for p in plans}
     for p in plans:
-        print(f"{p}: {counts[p]}/{len(scored)} PASS")
+        measured = sum(values[r["id"]][p] is not None for r in scored)
+        print(f"{p}: {counts[p]}/{measured} PASS, {len(scored) - measured} n/a")
     if args.json:
         out = {"commit": commit(),
                "settings": {"physics": physics, "car": CAR, "quick": args.quick, "only": args.only, "slips": slips,
@@ -518,7 +545,7 @@ def compare(a_path, b_path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--physics", default="ngp,experimental-brush")
+    parser.add_argument("--physics", default="ngp,physical")
     parser.add_argument("--only", help="regex over the ids and hows")
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))

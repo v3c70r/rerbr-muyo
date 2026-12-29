@@ -140,6 +140,10 @@ pub struct Material {
     /// and sun highlight at this roughness, `[roughness, strength]`: the strength the share of the way from the diffuse
     /// to it, [`LEGACY_SHEEN_STRENGTH`] where the key has none. Only with `ReRbrEffect`.
     pub sheen: Option<[f32; 2]>,
+    /// ReRBR's `ReRbrWater=<u>,<v>`: the mesh is flowing water, the original stages' (`water_flowing` in `water.wgsl`)
+    /// whatever the section's textures are, which an older ReRBR draws. The scroll of UV set 0, coordinates a second; UV
+    /// set 2's u is 0 at the shore and 1 in open water ([`Mesh::uvs`]). Zeros are still water.
+    pub water: Option<[f32; 2]>,
     /// ReRBR's `ReRbrGrass`: what the stage's grass ([`Scene::grass`]) does on this material (converted stages).
     pub grass: Grass,
     /// ReRBR's `ReRbrLayer*` keys: the material is a multilayer sum the renderer works out per pixel. Only with
@@ -313,7 +317,7 @@ impl Scene {
                 mesh_files.push(&object.file);
                 mesh_files.len() - 1
             });
-            let bytes = read_entry(&mut zip, &format!("Objects/{}.xform", object.xform))?;
+            let bytes = rbz::read(&mut zip, &format!("Objects/{}.xform", object.xform))?;
             let placements = xform::parse(&bytes).map_err(|e| format!("{}.xform: {e}", object.xform))?;
             placed.push(Object {
                 mesh,
@@ -370,15 +374,14 @@ impl TextureFiles {
 
     /// The archive's bytes of `file`, as stored.
     pub fn bytes(&self, file: &str) -> Option<Vec<u8>> {
-        read_entry(&mut rbz::open(&self.0).ok()?, &format!("Textures/{file}")).ok()
+        rbz::read(&mut rbz::open(&self.0).ok()?, &format!("Textures/{file}")).ok()
     }
 
     /// The texture file (a name from a [`Material`]) as a `.dds` file: the archive's own (plain-texel layouts converted
     /// to RGBA), or its `.jpg`, `.png` or `.bmp` decoded to a `.dds` of plain texels (a third of the install's textures
     /// are JPEGs; Crastazza's ground is a BMP). `None` if it is missing or does not decode.
     pub fn read(&self, file: &str) -> Option<Vec<u8>> {
-        let mut zip = rbz::open(&self.0).ok()?;
-        let bytes = read_entry(&mut zip, &format!("Textures/{file}")).ok()?;
+        let bytes = self.bytes(file)?;
         if bytes.starts_with(b"DDS ") {
             return Some(dds::to_rgba8(&bytes).unwrap_or(bytes));
         }
@@ -484,15 +487,6 @@ pub fn has_entry<R: Read + std::io::Seek>(zip: &mut rbz::ZipArchive<R>, name: &s
     rbz::by_name(zip, name).is_ok()
 }
 
-pub fn read_entry<R: Read + std::io::Seek>(zip: &mut rbz::ZipArchive<R>, name: &str) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    rbz::by_name(zip, name)
-        .map_err(|e| format!("{name}: {e}"))?
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{name}: {e}"))?;
-    Ok(bytes)
-}
-
 /// The names `Textures.zip` holds, by lower-case file name.
 struct Textures(HashMap<String, String>);
 
@@ -563,6 +557,10 @@ fn material(m: &track::Material, textures: &Textures) -> Material {
         light,
         bump_uv: own.is_some() && m.entry("ReRbrBumpUv").and_then(track::decimal_float) == Some(1.0),
         sheen: own.and_then(|_| m.entry("ReRbrSheen")).and_then(sheen),
+        water: match m.entry("ReRbrWater").map(track::decimal_floats).as_deref() {
+            Some(&[u, v]) if u.is_finite() && v.is_finite() => Some([u as f32, v as f32]),
+            _ => None,
+        },
         grass: match m.entry("ReRbrGrass") {
             Some("1") => Grass::Grows(m.entry("ReRbrGrassProfile").and_then(|p| p.trim().parse().ok()).unwrap_or(0)),
             Some("hide") => Grass::Hides,
@@ -621,7 +619,7 @@ fn parse_meshes<R: Read + std::io::Seek>(
 ) -> Result<Vec<Mesh>, String> {
     let threads = std::thread::available_parallelism().map_or(4, usize::from).min(files.len()).max(1);
     let parse = |zip: &mut rbz::ZipArchive<R>, file: &str| {
-        mesh_of_x(file, &read_entry(zip, &format!("Objects/{file}.x"))?, materials)
+        mesh_of_x(file, &rbz::read(zip, &format!("Objects/{file}.x"))?, materials)
     };
     let mut parsed: Vec<(usize, Result<Mesh, String>)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
@@ -743,6 +741,27 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn damaged_files_never_panic() {
+        let mesh = crate::xwrite::write(&crate::xwrite::XMesh {
+            positions: &[[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]],
+            normals: &[[0., 1., 0.]; 3],
+            uvs: &[[0., 1.]; 3],
+            triangles: &[[0, 2, 1]],
+            material: "road",
+        });
+        let materials = HashMap::from([("road".to_owned(), 0)]);
+        assert_eq!(mesh_of_x("road", &mesh, &materials).unwrap().indices.len(), 3);
+        rbr_formats::damage::never_panics(&mesh, &[0, 0x7f, 0xff], |b| drop(mesh_of_x("road", b, &materials)));
+        for encode in [rbr_image::encode, rbr_image::encode_bc7] {
+            let texture = encode(true, 4, 4, [200, 100, 50, 128].repeat(16));
+            rbr_formats::damage::never_panics(&texture, &[0, 0x7f, 0xff], |b| {
+                alpha(b);
+            });
+        }
+        rbr_formats::damage::never_panics(&[0; 128], &[0x7f, 0xff], |b| drop(crate::xform::parse(b)));
+    }
+
+    #[test]
     fn a_bc7_texture_is_classed_by_its_decoded_alpha() {
         let image = |texel_alpha: fn(usize) -> u8| {
             let rgba = (0..64 * 64).flat_map(|i| [90, 120, 60, texel_alpha(i)]).collect();
@@ -799,6 +818,25 @@ mod tests {
         assert_eq!(light(&[]), [1.0; 2]);
         assert_eq!(light(&[("ReRbrLight", "0.5,1.5")]), [0.5, 1.5]);
         assert_eq!(light(&[("ReRbrLight", "0.5")]), [1.0; 2]);
+    }
+
+    #[test]
+    fn a_material_is_water_by_its_scroll() {
+        let read = |value: &str| {
+            let section = track::Material {
+                name: "brook".into(),
+                effect: Some("BTB_Diffuse".into()),
+                technique: Some("Transparent".into()),
+                ambient: Vec::new(),
+                specular_power: None,
+                specular_color: Vec::new(),
+                entries: vec![("ReRbrWater".into(), value.into())],
+            };
+            material(&section, &Textures(Default::default())).water
+        };
+        assert_eq!(read("0.16,-0.5"), Some([0.16, -0.5]));
+        assert_eq!(read("0.0,0.0"), Some([0.0; 2]));
+        assert_eq!((read("1.0"), read("still")), (None, None));
     }
 
     #[test]

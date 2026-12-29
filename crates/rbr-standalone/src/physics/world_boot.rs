@@ -1,12 +1,8 @@
 //! A stage booted without a car answers the world's queries as the boot with NGP's car does.
-use std::path::PathBuf;
-
-use rbr_formats::car_pack;
-use rbr_physics::step::read::StageWorld;
+use rbr_world::StageWorld;
 use rerbr_car_contract::WorldQuery;
 
-use super::on_big_stack;
-use crate::stage::stage_data;
+use crate::test_boots::{on_rsf, Ready, FIESTA};
 
 /// RSF 504, 345 and 615 booted both ways: the ground under a grid of rays round the start (the points, normals, tags,
 /// blends, wetness and soil depth), the scenery's objects and the surfaces' values are equal, the stage's start is the
@@ -20,31 +16,13 @@ fn a_stage_without_a_car_answers_as_the_boot_with_one() {
 }
 
 fn stage_both_ways(rsf_stage: u32) {
-    let (Some(_), Some(root), Some(ngp)) = (
-        rbr_formats::data::Data::from_env().filter(|d| d.patch().is_some()),
-        std::env::var_os("RBR_RSF").map(PathBuf::from),
-        std::env::var_os("RBR_NGP_PHYSICS").map(PathBuf::from),
-    ) else {
-        eprintln!("skipping: RBR_DATA, RBR_PATCH, RBR_RSF or RBR_NGP_PHYSICS not set");
-        return;
-    };
-    let argv = format!(
-        "--autopilot /tmp/x --boot --rsf-stage {rsf_stage} --rsf-car Ford_Fiesta_Rally2_ngp7 --physics physical --ngp-physics {}",
-        ngp.display()
-    );
-    let env = |name| std::env::var_os(name).map(PathBuf::from);
-    let mut args = crate::args::parse(argv.split(' ').map(str::to_owned), env("RBR_DATA"), Some(root)).unwrap();
-    on_big_stack(move || {
-        let data = rbr_formats::data::Data::new(args.data.clone(), env("RBR_PATCH"));
-        let rsf = args.rsf.clone().unwrap();
-        let (_, weather) = crate::race::race_weather(&args, rsf.id).unwrap();
-        args.stage = rsf.stage(weather.letter_char());
-        let stage = stage_data(&data, &args.stage, car_pack::SLOT).unwrap();
-        let (data, race) = crate::race::race(&args, data, &stage, car_pack::SLOT).unwrap();
-        let (held, _) = crate::physics::boot_playback(&data, &stage, &args.stage, &race, false).unwrap();
-        let (unheld, image) = crate::physics::boot_world(&data, &stage, &args.stage, &race).unwrap();
-        let (a, b) = (StageWorld::new(&held.runner), StageWorld::new(&unheld.runner));
-        let pose = rbr_physics::step::read::car_pose(&held.runner);
+    let args = format!("--autopilot /tmp/x --boot --rsf-stage {rsf_stage} --physics physical");
+    on_rsf(FIESTA, &args, |Ready { data, name, stage, race }| {
+        let (held, _) = crate::physics::boot_playback(&data, &stage, &name, &race, false).unwrap();
+        let (handle, image) = crate::physics::boot_world(&data, &stage, &name, &race).unwrap();
+        let held_handle = held.runner.world_handle();
+        let (a, b) = (StageWorld::new(&held_handle), StageWorld::new(&handle));
+        let pose = held_handle.car_pose.expect("the held boot's car pose");
         // The car's boot position is the start location's, until its settle moves it a few centimetres.
         assert!(
             (0..3).all(|k| (pose.position[k] - image.start.0[k]).abs() < 0.2),
@@ -66,8 +44,7 @@ fn stage_both_ways(rsf_stage: u32) {
         }
         assert!(hits > 1000, "{hits} rays hit the ground");
         assert!(differ.is_empty(), "{} of {hits} rays differ, the first: {}", differ.len(), differ[0]);
-        let (held_objects, objects) =
-            (rbr_physics::step::read::scenery(&held.runner), rbr_physics::step::read::scenery(&unheld.runner));
+        let (held_objects, objects) = (held_handle.scenery(), handle.scenery());
         assert!(held_objects.len() > 1000, "{} objects", held_objects.len());
         assert_eq!(held_objects, objects);
         for tag in 0..=255u32 {
@@ -77,8 +54,8 @@ fn stage_both_ways(rsf_stage: u32) {
         let (mut last, mut points, mut triangles) = (None, 0, (Vec::new(), Vec::new()));
         for k in 0..2500 {
             let at = k as f32 * 20.0;
-            let p = rbr_physics::step::read::drive_line_point(&held.runner, at);
-            assert_eq!(p, rbr_physics::step::read::drive_line_point(&unheld.runner, at), "{rsf_stage}: line at {at} m");
+            let p = held_handle.drive_line_point(at);
+            assert_eq!(p, handle.drive_line_point(at), "{rsf_stage}: line at {at} m");
             if last == Some(p) {
                 break;
             }
@@ -103,6 +80,5 @@ fn stage_both_ways(rsf_stage: u32) {
             assert_eq!(triangles.0, triangles.1, "{rsf_stage}: ground triangles at {p:?}");
         }
         assert!(points > 100, "{rsf_stage}: {points} drive line points");
-    })
-    .unwrap();
+    });
 }

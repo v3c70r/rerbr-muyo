@@ -22,21 +22,21 @@
 use std::path::{Path, PathBuf};
 
 use rbr_formats::ai_ini::{Master, Roster};
-use rbr_formats::data::Data;
-use rbr_formats::saves::{is_file_name_part, SaveDir};
+use rbr_formats::saves::{is_file_name_part, write_atomic, SaveDir};
 use rbr_formats::strings::Strings;
 use rbr_gameplay::car_damage::{CarriedDamage, Rules};
 use rbr_gameplay::crt::CrtRand;
-use rbr_gameplay::flow::{EndCause, EndRace, StageEnd};
+use rbr_gameplay::flow::EndCause;
 use rbr_gameplay::setup::SeasonSetup;
 use rbr_recording::physics::PhysicsId;
 use rbr_season::config::{Damage, EventConfig, Length, Preset, StageRef, Surface};
 use rbr_season::event::{Conditions, Event, ItineraryStage, PlayerResult, Turn};
 use rbr_season::pace;
-use rbr_season::rally::{tyre_choices, StageReport};
+use rbr_season::rally::{self, tyre_choices, StageReport};
 use rbr_season::service::{ParkState, ServiceKind, ServicePark};
 
 use crate::catalog::Car;
+use crate::settings::TyreStart;
 
 pub(crate) mod common;
 pub mod fixture;
@@ -114,6 +114,8 @@ pub struct Run {
     pub penalty: f32,
     /// The tyre on the car.
     pub tyre: u32,
+    /// The shares of its treads worn off (LF, RF, LR, RR), the physical car's; the next service's tyres are new.
+    pub tyre_wear: [f32; 4],
 }
 
 /// The 1.02 AI's tables the field runs on: `ai.ini` and `aidrv.ini`.
@@ -146,6 +148,8 @@ pub struct ChampionshipPage {
     rand: CrtRand,
     /// The tyre and setup picked for the next stage.
     tyre: Option<u32>,
+    /// The next stage's air and road temperatures, °C, on the physical car (`Form::championship_temperatures`).
+    temperatures: Option<[i32; 2]>,
     setup: SeasonSetup,
     /// A stage is being driven.
     driving: bool,
@@ -187,6 +191,7 @@ impl ChampionshipPage {
             strings: Some(rbr_formats::strings::english()),
             rand: CrtRand(1),
             tyre: None,
+            temperatures: None,
             setup: SeasonSetup::Current,
             driving: false,
             practice: false,
@@ -237,7 +242,8 @@ impl ChampionshipPage {
     /// `--screenshot`: `play` under way, unsaved.
     pub fn screenshot_event(&mut self, event: Event) {
         let tyre = 3;
-        self.run = Some(Run { event, damage: None, penalty: 0.0, tyre });
+        let tyre_wear = [0.17, 0.17, 0.13, 0.13];
+        self.run = Some(Run { event, damage: None, penalty: 0.0, tyre, tyre_wear });
         (self.view, self.park, self.tyre, self.driving, self.shown) = (View::Running, None, None, false, None);
     }
 
@@ -314,7 +320,7 @@ impl ChampionshipPage {
                 event.physics = physics;
                 // Each model as quick as its physics, within the class.
                 event.set_car_factors(&car_pace::factors(&cache, class, &field, cars, archive));
-                self.run_on(Run { event, damage: None, penalty: 0.0, tyre: 3 });
+                self.run_on(Run { event, damage: None, penalty: 0.0, tyre: 3, tyre_wear: [0.0; 4] });
                 self.save(here, profile);
             }
             Err(e) => self.status = format!("The championship cannot be built: {e}"),
@@ -345,10 +351,12 @@ impl ChampionshipPage {
                 let damage = std::fs::read(&dmg).ok().and_then(|b| CarriedDamage::from_bytes(&b));
                 let state = std::fs::read_to_string(&state).unwrap_or_default();
                 let value = |key: &str| {
-                    state.lines().find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim().parse().ok())
+                    state.lines().find_map(|l| Some(l.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim()))
                 };
-                let (penalty, tyre) = (value("penalty").unwrap_or(0.0), value("tyre").map_or(3, |t: f32| t as u32));
-                self.run_on(Run { event, damage, penalty, tyre });
+                let penalty = value("penalty").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let tyre = value("tyre").and_then(|v| v.parse().ok()).unwrap_or(3);
+                let tyre_wear = value("wear").map_or([0.0; 4], rally::tyre_wear);
+                self.run_on(Run { event, damage, penalty, tyre, tyre_wear });
             }
             Err(e) => self.status = format!("The saved championship does not read: {e}"),
         }
@@ -360,12 +368,15 @@ impl ChampionshipPage {
         let (save, dmg, state) = Self::files(here, profile);
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(save.parent().unwrap_or(here))?;
-            std::fs::write(&save, run.event.save())?;
+            write_atomic(&save, run.event.save().as_bytes())?;
             match &run.damage {
-                Some(damage) => std::fs::write(&dmg, damage.to_bytes())?,
+                Some(damage) => write_atomic(&dmg, &damage.to_bytes())?,
                 None => _ = std::fs::remove_file(&dmg),
             }
-            std::fs::write(&state, format!("penalty = {}\ntyre = {}\n", run.penalty, run.tyre))
+            let [lf, rf, lr, rr] = run.tyre_wear;
+            let (penalty, tyre) = (run.penalty, run.tyre);
+            let text = format!("penalty = {penalty}\ntyre = {tyre}\nwear = {lf},{rf},{lr},{rr}\n");
+            write_atomic(&state, text.as_bytes())
         };
         if let Err(e) = write() {
             self.status = format!("{}: {e}", save.display());
@@ -394,6 +405,12 @@ impl ChampionshipPage {
         stage == 0 || run.event.rallies[rally].stages.get(stage - 1).is_some_and(|s| s.service_after.is_some())
     }
 
+    /// The wear the next stage starts its tyres with: the car's, none where they are fitted new ([`Self::choice_before`]).
+    pub fn next_wear(&self) -> [f32; 4] {
+        let kept = self.next_stage().is_some_and(|(rally, stage, _)| !self.choice_before(rally, stage));
+        self.run.as_ref().filter(|_| kept).map_or([0.0; 4], |r| r.tyre_wear)
+    }
+
     /// The tyre the next stage runs on: the pick (the road's by default) when it can change, else the car's.
     pub fn next_tyre(&self) -> u32 {
         let Some((rally, stage, next)) = self.next_stage() else { return 3 };
@@ -404,6 +421,12 @@ impl ChampionshipPage {
         let kind = surface_kind(next.stage.surface);
         let choices = tyre_choices(kind);
         let road = rbr_gameplay::weather::tyre_kind(kind, wetness(next.conditions).1);
+        // The physical car's by the temperatures, as the Drive page's Auto picks it.
+        let road = road.map(|tyre| {
+            self.temperatures.map_or(tyre, |[air, road]| {
+                crate::command::tyre_by_temperature(tyre, TyreStart::default().celsius(air), road)
+            })
+        });
         self.tyre.or(road).filter(|t| choices.contains(t)).unwrap_or(choices[0])
     }
 
@@ -420,6 +443,7 @@ impl ChampionshipPage {
             Some(_) => "service",
             None => "stage",
         };
+        self.status.clear();
         let (carried, out, result) = Self::stage_files(here);
         let dir = carried.parent().unwrap_or(here);
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -438,8 +462,13 @@ impl ChampionshipPage {
         .map(str::to_owned)
         .to_vec();
         if let Some(damage) = &run.damage {
-            std::fs::write(&carried, damage.to_bytes()).map_err(|e| format!("{}: {e}", carried.display()))?;
+            write_atomic(&carried, &damage.to_bytes()).map_err(|e| format!("{}: {e}", carried.display()))?;
             args.extend(["--damage-in".to_owned(), path(&carried)]);
+        }
+        // NGP's tyre wear is in the damage: the physical car alone reports one.
+        let wear = self.next_wear();
+        if wear != [0.0; 4] {
+            args.extend(["--tyre-wear".to_owned(), wear.map(|w| w.to_string()).join(",")]);
         }
         args.extend(["--damage-out".to_owned(), path(&out), "--result-out".to_owned(), path(&result)]);
         args.extend(["--start-time".to_owned(), clock_hm(next.clock)]);
@@ -479,10 +508,12 @@ impl ChampionshipPage {
         Ok(StageStart { map, conditions, clock, tyre, setup: SeasonSetup::Current, damage, args: Vec::new() })
     }
 
-    /// The viewer closed: the stage's result and damage from `rbr-standalone`'s files (a stage left before the
-    /// finish, or a run without the files, is a retire), with the service's penalty, against the stage's reference;
-    /// a car retired under Super Rally rebuilt; the championship saved.
-    pub fn stage_closed(&mut self, here: &Path, profile: &str) {
+    /// The viewer closed, `failed` when it ended with an error: the stage's result and damage from `rbr-standalone`'s
+    /// files (a stage left before the finish is a retire), with the service's penalty, against the stage's reference;
+    /// a car retired under Super Rally rebuilt; the championship saved. A stage without a result never started (its load
+    /// failed or was left), and one an error broke off before the finish is not the player's retire: either is still to
+    /// drive.
+    pub fn stage_closed(&mut self, here: &Path, profile: &str, failed: bool) {
         if !std::mem::take(&mut self.driving) || std::mem::take(&mut self.practice) {
             return;
         }
@@ -492,12 +523,16 @@ impl ChampionshipPage {
         let tyre = self.next_tyre();
         let Some(run) = self.run.as_mut() else { return };
         let (_, out, result) = Self::stage_files(here);
-        let left = StageEnd { cause: EndCause::Left, end_race: EndRace { time: 0.0, splits: [0.0; 2], retired: true } };
-        let report = std::fs::read_to_string(&result)
-            .map_or(StageReport { end: left, drivable: true, false_start: false }, |t| StageReport::parse(&t));
+        let report = std::fs::read_to_string(&result).ok().map(|text| StageReport::parse(&text));
+        let broke_off = |r: &StageReport| failed && r.end.cause == EndCause::Left && !r.end.finished();
+        let Some(report) = report.filter(|r| !broke_off(r)) else {
+            let why = if failed { "The drive stopped with an error" } else { "The stage was left before its start" };
+            self.status = format!("{why}: it is still to drive.");
+            return;
+        };
         let damage = std::fs::read(&out).ok().and_then(|b| CarriedDamage::from_bytes(&b));
         run.damage = damage.or(run.damage.take());
-        run.tyre = tyre;
+        (run.tyre, run.tyre_wear) = (tyre, report.tyre_wear);
         let race = report.end.end_race;
         let player =
             PlayerResult { time: race.time, penalties: run.penalty, retired: race.retired || !report.drivable };
@@ -539,25 +574,22 @@ impl ChampionshipPage {
     }
 
     /// Opens the park for the service up next, `minutes` long, on the car's repair tree.
-    pub fn open_park(&mut self, data: &Data, car: &Car, ngp: Option<&Path>, minutes: u32) {
-        let (parts, mut rules) = common::repair_tree(data, car, ngp);
+    pub fn open_park(&mut self, car: &Car, ngp: &Path, minutes: u32) {
+        let (parts, problem) = common::repair_tree(car, ngp);
+        if let Some(problem) = problem {
+            self.status = format!("The car's repair list does not read ({problem}); the standard one is used.");
+        }
         // Our physical car's service also mends a worn-out gearbox's factor ([`Rules::Physical`]).
-        if rules == Rules::Ngp && self.run.as_ref().is_some_and(|r| r.event.physics.profile == "physical") {
-            rules = Rules::Physical;
+        let physical = self.run.as_ref().is_some_and(|r| rbr_recording::physics::is_physical(&r.event.physics.profile));
+        let rules = if physical { Rules::Physical } else { Rules::Ngp };
+        let damage = self.run.as_ref().and_then(|r| r.damage.clone()).unwrap_or_default();
+        let kind = if minutes >= 40 { ServiceKind::Long } else { ServiceKind::Short };
+        let crew = self.run.as_ref().map_or_else(Default::default, |r| r.event.crew());
+        let mut park = ServicePark::open(kind, &parts, crew, rules, &mut self.rand, damage);
+        if park.state == ParkState::Choosing {
+            park.time_left = minutes as f32 * 60.0;
         }
-        match parts {
-            Ok(parts) => {
-                let damage = self.run.as_ref().and_then(|r| r.damage.clone()).unwrap_or_default();
-                let kind = if minutes >= 40 { ServiceKind::Long } else { ServiceKind::Short };
-                let crew = self.run.as_ref().map_or_else(Default::default, |r| r.event.crew());
-                let mut park = ServicePark::open(kind, &parts, crew, rules, &mut self.rand, damage);
-                if park.state == ParkState::Choosing {
-                    park.time_left = minutes as f32 * 60.0;
-                }
-                self.park = Some(park);
-            }
-            Err(e) => self.status = format!("repairs: {e}"),
-        }
+        self.park = Some(park);
     }
 
     /// The championship is at a service (the park's sound plays).

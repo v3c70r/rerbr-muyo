@@ -3,8 +3,7 @@
 //! `<player>/sources/<name>/`, laid out as an installed game: the installer's `Root` files at the top (but its
 //! programs and the retail `physics.rbz`: NGP is its own source) and the content groups ([`CONTENT`]: the stages and
 //! the school's maps, the cars, the HUD bank and stage pictures, the characters, the car shaders) under their own
-//! names. `audio.dat` holds the retail sounds (its co-driver voice is not offered:
-//! dropped). Folder names are unshield's (spaces and
+//! names. Only rally school speech uses `audio.dat` in the game. Folder names are unshield's (spaces and
 //! `<>[]` as `_`). The image is only read, and not needed afterwards.
 //!
 //! Everything is written into a temp folder in `<player>/sources/` and renamed into place at the end; the temp folder
@@ -379,9 +378,7 @@ fn patch_exe(path: &Path) -> Result<Vec<u8>, Fail> {
     let [exe] = &exes[..] else {
         return Err(format!("{} should hold one .exe, the patch; it holds {exes:?}", path.display()));
     };
-    let mut bytes = Vec::new();
-    zip.by_name(exe).and_then(|mut f| Ok(f.read_to_end(&mut bytes)?)).map_err(with_path(path))?;
-    Ok(bytes)
+    rbz::read(&mut zip, exe).map_err(with_path(path))
 }
 
 /// The patch's cabinets, inside its `.exe`'s overlay.

@@ -82,34 +82,13 @@ impl Texture {
 
     /// A DDS file of every level held.
     pub fn dds(&self) -> Vec<u8> {
-        let mut out = b"DDS ".to_vec();
-        let mips = self.levels > 1;
-        let fourcc: &[u8; 4] = match self.format {
-            Format::Dxt1 => b"DXT1",
-            Format::Bc7 => b"DX10",
-            _ => b"DXT5",
+        let fourcc = match self.format {
+            Format::Dxt1 => *b"DXT1",
+            Format::Dxt5 => *b"DXT5",
+            Format::Bc7 => *b"DX10",
         };
-        let flags = 0x1 | 0x2 | 0x4 | 0x1000 | 0x8_0000 | if mips { 0x2_0000 } else { 0 };
-        let caps = 0x1000 | if mips { 0x8 | 0x40_0000 } else { 0 };
-        let head: [u32; 31] = {
-            let mut h = [0; 31];
-            h[0] = 124;
-            h[1] = flags;
-            h[2] = self.height;
-            h[3] = self.width;
-            h[4] = self.format.level_bytes(self.width, self.height) as u32;
-            h[6] = self.levels;
-            h[18] = 32;
-            h[19] = 0x4;
-            h[20] = u32::from_le_bytes(*fourcc);
-            h[26] = caps;
-            h
-        };
-        out.extend(head.iter().flat_map(|v| v.to_le_bytes()));
-        if self.format == Format::Bc7 {
-            // DXGI_FORMAT_BC7_UNORM, a 2D texture, no flags, one in the array, alpha mode unknown.
-            out.extend([98u32, 3, 0, 1, 0].iter().flat_map(|v| v.to_le_bytes()));
-        }
+        let first = self.format.level_bytes(self.width, self.height);
+        let mut out = rbr_image::dds_header(fourcc, self.width, self.height, first, self.levels, self.levels > 1);
         out.extend(&self.data);
         out
     }
@@ -200,12 +179,6 @@ pub(crate) fn shift_wrap(pixels: &[u8], width: usize, height: usize, shift: [f32
         }
     }
     out
-}
-
-/// The slices of the texture array `name` of the file (DiRT Rally 2.0's `terrain_array.fx` ground), each as a texture.
-pub fn read_array(pssg: &Pssg, name: &str) -> Vec<Texture> {
-    let Some(node) = pssg.find("TEXTURE").find(|n| n.id() == Some(name)) else { return Vec::new() };
-    (0..node.u32("arraySize").unwrap_or(1) as usize).map_while(|k| Texture::from_slice(node, k)).collect()
 }
 
 /// Every texture of the file (copies its data; a [`Library`] decodes one at a time).

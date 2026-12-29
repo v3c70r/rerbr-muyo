@@ -1,7 +1,7 @@
 //! The engineering figures of a built car at rest (`notes/physical-setup.md`, gap 6): what a setup page shows beside
 //! its values, read from the model's own built values (the corners, kinematics, bars, brakes and gears the physics
 //! runs), not from the spec's raw numbers, so a figure is what the car will do. [`figures`] stands the car on a flat
-//! plane ([`support::settle`]) and reads it; nothing is fitted and nothing steps the car after the settle.
+//! plane ([`support::settle_rolled`]) and reads it; nothing is fitted and nothing steps the car after the settle.
 //!
 //! Left and right of an axle are averaged where the car differs by side (the loads differ a little with the rest
 //! attitude; the springs, bars and tracks are the same by build). Textbook relations: wheel rate `k / J^2` through the
@@ -28,19 +28,23 @@
 //!   brake_max_torque`, the pressure, area, radius and friction the spec states); the disc's temperature fade is not in it.
 //! - The ideal share is the static load share plus the transfer `a h / L` for a deceleration of `a` g (which takes a
 //!   tyre friction of `a`); it neglects aero lift, rolling resistance, the tyres' load sensitivity and anti-dive.
+//! - The wheels' angles are to the road and the car's heading, with the body's rest attitude in them. The travel left is
+//!   the element's, through its slope at rest (`J`): the linkage's curve over the travel is not followed.
 
 use crate::car::Car;
 use crate::defaults::GRAVITY;
 use crate::support::{self, FlatPlane};
+use glam::Vec3;
 use rbr_car_spec::Layout;
-use rerbr_car_contract::CarPhysics;
+use rerbr_car_contract::{CarPhysics, CarPose};
 use std::f32::consts::TAU;
 
 /// The decelerations the ideal brake split is given at, in g.
 pub const BRAKE_DECELERATIONS_G: [f32; 3] = [0.6, 0.8, 1.0];
 
-/// Seconds the car settles on the plane for before the read.
-const SETTLE_SECONDS: f32 = 3.0;
+/// Seconds the car settles on the plane for before the read, and the parts it does so in.
+const SETTLE_SECONDS: f32 = 4.0;
+const SETTLE_RELEASES: usize = 16;
 
 /// Half the central difference over the element's travel for the spring's slope, m.
 const SLOPE_H: f32 = 1.0e-3;
@@ -64,7 +68,8 @@ pub struct AxleFigures {
     pub ride_rate: f32,
     /// The ride frequency, Hz: `sqrt(ride_rate / sprung_mass) / 2 pi`.
     pub ride_frequency: f32,
-    /// The springs' roll stiffness, N·m/rad: `wheel_rate * track^2 / 2`.
+    /// The springs' roll stiffness, N·m/rad: `wheel_rate * track^2 / 2`, on a live axle over the springs' spacing instead of
+    /// the track.
     pub roll_stiffness_springs: f32,
     /// The anti-roll bar's roll stiffness at the wheels, N·m/rad: the bar's wheel rate (the element rate over `J^2`)
     /// times `track^2`; with the twist beam's, where the axle has one.
@@ -77,6 +82,25 @@ pub struct AxleFigures {
     pub brake_torque: f32,
 }
 
+/// One wheel's stance at rest, angles in radians.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WheelFigures {
+    /// The camber to the road, negative with the top leaning in.
+    pub camber: f32,
+    /// The toe to the car's heading, positive toe-in.
+    pub toe_in: f32,
+    /// The steering axis' lean back, seen from the side (a front wheel's figure; so are the next two).
+    pub caster: f32,
+    /// The steering axis' lean in, seen from the front.
+    pub kingpin: f32,
+    /// The mechanical trail, m: how far ahead of the wheel's centre the steering axis meets the road.
+    pub trail: f32,
+    /// The wheel's travel up to the bump rubber, m; 0 on it.
+    pub bump_travel: f32,
+    /// The wheel's travel down to full extension, m.
+    pub droop_travel: f32,
+}
+
 /// The car's figures at rest.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Figures {
@@ -84,6 +108,8 @@ pub struct Figures {
     pub static_load: [f32; 4],
     /// The front axle's share of the total weight.
     pub front_weight_share: f32,
+    /// Each wheel's stance, in the order of `static_load`.
+    pub wheels: [WheelFigures; 4],
     /// The axles, `[front, rear]`.
     pub axles: [AxleFigures; 2],
     /// The front's share of the total roll stiffness.
@@ -100,6 +126,8 @@ pub struct Figures {
     pub ideal_brake_front_share: [f32; 3],
     /// The road speed at the rev limit in each forward gear, km/h, first gear first.
     pub gear_speed_at_limit_kmh: Vec<f32>,
+    /// What of the suspension the car does not run as its spec states ([`Car::unlike_stated`]).
+    pub unlike_stated: Vec<String>,
 }
 
 impl Figures {
@@ -136,13 +164,14 @@ pub fn of_spec(
 /// The figures of `car`: placed on the flat plane and settled at rest ([`SETTLE_SECONDS`]), then read. The car is left
 /// at rest on the plane (its state changes: place it again after).
 pub fn figures(car: &mut Car) -> Figures {
-    let rest = support::settle(car, &mut FlatPlane, SETTLE_SECONDS);
+    let rest = support::settle_rolled(car, &mut FlatPlane, SETTLE_SECONDS, SETTLE_RELEASES);
     let wheels = car.wheels();
     let static_load: [f32; 4] = std::array::from_fn(|i| wheels[i].load);
     let weight: f32 = static_load.iter().sum();
     let front_weight_share = (static_load[0] + static_load[1]) / weight;
 
     let poses: [_; 4] = std::array::from_fn(|i| car.corner_pose(i));
+    let stance = std::array::from_fn(|i| wheel(car, i, &poses[i]));
     let wheelbase = 0.5 * (poses[0].centre.x + poses[1].centre.x - poses[2].centre.x - poses[3].centre.x);
     let axles: [AxleFigures; 2] = std::array::from_fn(|a| axle(car, a, &static_load, &poses));
     let roll = axles[0].roll_stiffness + axles[1].roll_stiffness;
@@ -151,13 +180,13 @@ pub fn figures(car: &mut Car) -> Figures {
     let brake_total = axles[0].brake_torque + axles[1].brake_torque;
     let ideal_brake_front_share = BRAKE_DECELERATIONS_G.map(|a| front_weight_share + a * rest.cg_height / wheelbase);
 
-    // The driven wheels' mean unloaded radius (the radius the wheel speed is read at).
+    // The driven wheels' mean rolling radius.
     let driven: &[usize] = match car.layout() {
         Layout::Fwd => &[0, 1],
         Layout::Rwd => &[2, 3],
         Layout::Awd => &[0, 1, 2, 3],
     };
-    let radius = driven.iter().map(|&i| car.corner(i).radius).sum::<f32>() / driven.len() as f32;
+    let radius = driven.iter().map(|&i| car.rolling_radius(i)).sum::<f32>() / driven.len() as f32;
     let rev_limit = car.drive().rev_limit;
     let gear_speed_at_limit_kmh =
         (1..=car.top_gear()).map(|g| rev_limit / car.gear_ratio(g).abs() * radius * 3.6).collect();
@@ -165,6 +194,7 @@ pub fn figures(car: &mut Car) -> Figures {
     Figures {
         static_load,
         front_weight_share,
+        wheels: stance,
         axles,
         front_roll_share: axles[0].roll_stiffness / roll,
         cg_height: rest.cg_height,
@@ -173,7 +203,34 @@ pub fn figures(car: &mut Car) -> Figures {
         brake_front_share: axles[0].brake_torque / brake_total,
         ideal_brake_front_share,
         gear_speed_at_limit_kmh,
+        unlike_stated: car.unlike_stated().to_vec(),
     }
+}
+
+/// The stance of wheel `i` on the flat plane, from its pose in the car's ISO frame.
+fn wheel(car: &Car, i: usize, pose: &crate::kinematics::Pose) -> WheelFigures {
+    let body = car.pose();
+    let (up, height) = (road_up(&body), body.position[2]);
+    let outward = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+    let forward = (Vec3::X - up * up.x).normalize();
+    let out = up.cross(forward) * outward;
+    let (spin, axis) = (pose.spin_axis, pose.steer_axis);
+    let at_road = pose.steer_point - axis * ((height + pose.steer_point.dot(up)) / axis.dot(up));
+    let (corner, q, jz) = (car.corner(i), car.corner_travel(i), pose.j.z);
+    WheelFigures {
+        camber: -libm::asinf(spin.dot(up).clamp(-1.0, 1.0)),
+        toe_in: libm::atan2f(spin.dot(forward), spin.dot(out)),
+        caster: libm::atan2f(-axis.dot(forward), axis.dot(up)),
+        kingpin: libm::atan2f(-axis.dot(out), axis.dot(up)),
+        trail: (at_road - pose.centre).dot(forward),
+        bump_travel: ((-corner.bump_stop_rel_rest - q) * jz).max(0.0),
+        droop_travel: ((q + corner.droop_stop_rel_rest) * jz).max(0.0),
+    }
+}
+
+/// The road's normal in the car's ISO frame (the contract's body frame is x left, y back, z up).
+fn road_up(body: &CarPose) -> Vec3 {
+    Vec3::new(body.rotate([0.0, -1.0, 0.0])[2], body.rotate([1.0, 0.0, 0.0])[2], body.rotate([0.0, 0.0, 1.0])[2])
 }
 
 /// The wheel rate of corner `i` at its rest travel, N/m, and whether the helper and the bump rubber are in it.
@@ -193,7 +250,7 @@ fn axle(car: &Car, a: usize, load: &[f32; 4], poses: &[crate::kinematics::Pose; 
     let tyre_rate = mean(&|i| car.tyre_vertical_stiffness(i, load[i]));
     let ride_rate = wheel_rate * tyre_rate / (wheel_rate + tyre_rate);
     let jz = mean(&|i| poses[i].j.z);
-    let roll_stiffness_springs = 0.5 * wheel_rate * track * track;
+    let roll_stiffness_springs = 0.5 * wheel_rate * (track * car.corner(sides[0]).spring_base).powi(2);
     let roll_stiffness_bar = car.anti_roll_bar(a) / (jz * jz) * track * track;
     AxleFigures {
         track,

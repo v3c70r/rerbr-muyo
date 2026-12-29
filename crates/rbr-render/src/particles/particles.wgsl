@@ -15,12 +15,6 @@ struct Frame {
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 
-// The target holds linear colour, which the post pass tone-maps, so display colour is linearised as `graded` in
-// `shader.wgsl` does.
-fn linear(colour: vec3<f32>) -> vec3<f32> {
-    return pow(max(colour, vec3<f32>(0.0)), vec3<f32>(2.2));
-}
-
 // The display brightness of the background `blended_alpha` assumes.
 const BACKGROUND: f32 = 0.25;
 
@@ -28,7 +22,7 @@ const BACKGROUND: f32 = 0.25;
 // background shows about three times as strongly, and its soft edges grow. The alpha that changes a `BACKGROUND`
 // pixel as blending `rgb` (display) at `alpha` in display colour would, for small alpha.
 fn blended_alpha(rgb: vec3<f32>, alpha: f32) -> f32 {
-    let y = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let y = dot(rgb, LUMA_601);
     let b = BACKGROUND;
     if (abs(y - b) < 1e-3) {
         return alpha;
@@ -72,7 +66,7 @@ const SATURATION: f32 = 1.08;
 // The particles' own tone curve, applied to their colour before it is linearised.
 fn graded(colour: vec3<f32>) -> vec3<f32> {
     let c = pow((1.0 - exp(-TONE_CURVE * max(colour, vec3<f32>(0.0)))) / (1.0 - exp(-TONE_CURVE)), vec3<f32>(TOE));
-    let grey = dot(c, vec3<f32>(0.299, 0.587, 0.114));
+    let grey = dot(c, LUMA_601);
     return clamp(mix(vec3<f32>(grey), c, SATURATION), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
@@ -151,50 +145,6 @@ const DUST_BOUNCE: f32 = 0.8;
 const NEGLIGIBLE: f32 = 0.001;
 // The share of the lamps' glow a wisp takes: its great size would hold the tail lamps' red as a blot.
 const WISP_LAMPS: f32 = 0.2;
-const PARTICLE_PI: f32 = 3.14159265;
-
-// A lattice point's value, 0 to 1, the same on every GPU: "Hash without Sine" (`hash13`), Copyright (c) 2014 David
-// Hoskins, MIT (`notes/references/hash-without-sine/LicenseText.txt`; `hash` in `shader.wgsl`).
-fn soft_hash(p: vec3<f32>) -> f32 {
-    var p3 = fract(p * 0.1031);
-    p3 += dot(p3, p3.zyx + 31.32);
-    return fract((p3.x + p3.y) * p3.z);
-}
-
-fn soft_noise(p: vec3<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let u = f * f * (3.0 - 2.0 * f);
-    let a = mix(mix(soft_hash(i), soft_hash(i + vec3<f32>(1.0, 0.0, 0.0)), u.x),
-        mix(soft_hash(i + vec3<f32>(0.0, 1.0, 0.0)), soft_hash(i + vec3<f32>(1.0, 1.0, 0.0)), u.x), u.y);
-    let b = mix(mix(soft_hash(i + vec3<f32>(0.0, 0.0, 1.0)), soft_hash(i + vec3<f32>(1.0, 0.0, 1.0)), u.x),
-        mix(soft_hash(i + vec3<f32>(0.0, 1.0, 1.0)), soft_hash(i + vec3<f32>(1.0, 1.0, 1.0)), u.x), u.y);
-    return mix(a, b, u.z);
-}
-
-// The signed distance from `p` to the box `lo`..`hi`.
-fn box_distance(p: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
-    let q = abs(p - (lo + hi) * 0.5) - (hi - lo) * 0.5;
-    return length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
-}
-
-// The in-car views draw nothing inside the car's body or cabin (`particles::cabin::CabinMask::shown`, `CABIN_EDGE` its
-// `EDGE`): the wheels' spray would show through the interior's gaps, while outside the doors and over the bonnet it
-// is what a driver sees. Without the car's shape, nothing within the cabin's reach of the eye (as the rain in
-// `rain.wgsl`).
-const CABIN_EDGE: f32 = 0.15;
-fn cabin_shown(world: vec3<f32>) -> f32 {
-    if (effects.ambient.w <= 0.0) {
-        return 1.0;
-    }
-    if (effects.cabin_box[0].w <= 0.0) {
-        return smoothstep(effects.ambient.w, effects.ambient.w + 0.5, distance(world, effects.eye.xyz));
-    }
-    let p = (effects.cabin_from_stage * vec4<f32>(world, 1.0)).xyz;
-    let body = box_distance(p, effects.cabin_box[0].xyz, effects.cabin_box[1].xyz);
-    let room = box_distance(p, effects.cabin_box[2].xyz, effects.cabin_box[3].xyz);
-    return smoothstep(0.0, CABIN_EDGE, min(body, room));
-}
 
 @fragment
 fn fs_soft(in: Out) -> @location(0) vec4<f32> {
@@ -265,7 +215,7 @@ fn fs_soft(in: Out) -> @location(0) vec4<f32> {
     }
     if (in.additive > 0.5) {
         let rgb = graded(texel.rgb * in.color.rgb * frame.light.rgb);
-        return vec4<f32>(linear(rgb) * alpha * (1.0 - in.haze), 0.0);
+        return vec4<f32>(to_linear(rgb) * alpha * (1.0 - in.haze), 0.0);
     }
     let p = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
     let facing = sqrt(max(1.0 - dot(p, p), 0.0));
@@ -293,29 +243,15 @@ fn fs_soft(in: Out) -> @location(0) vec4<f32> {
         // By day with the sky's tables, lit as the stage is (`own_light` in `shader.wgsl`): the linear albedo times
         // the day's light, so dust under an overcast or a fog is as bright against the ground as the ground's light
         // makes it, not the game's ambient through the particles' tone curve.
-        let albedo = linear(texel.rgb * in.color.rgb);
-        let e = effects.day_sky.rgb * sky + effects.day_sun.rgb * sun + lamps * effects.day_sun.w / PARTICLE_PI;
+        let albedo = to_linear(texel.rgb * in.color.rgb);
+        let e = particle_daylight(sky, sun, lamps);
         rgb = pow(albedo * e, vec3<f32>(1.0 / 2.2));
     } else {
         rgb = graded(texel.rgb * in.color.rgb * (effects.ambient.rgb * sky + effects.sun_colour.rgb * sun + lamps));
     }
     rgb = volume_lit_rgb(in.world, rgb);
     let blended = blended_alpha(rgb, alpha);
-    return vec4<f32>(linear(rgb) * blended, blended);
-}
-
-// The volume's slice coordinate (a fraction of the slices) of a view distance `d` from the effects' eye: the
-// light pass's unjittered slices (the jitter averages out in the history and is below the fog's frequency here).
-fn volume_slice(d: f32) -> f32 {
-    let span = log(VOLUME_FAR / VOLUME_NEAR);
-    return clamp(log(max(d, VOLUME_NEAR) / VOLUME_NEAR) / span, 0.0, 1.0);
-}
-
-// The lit map's depth coordinate of the slice coordinate `s`: the air's half or the volume's own (`volume_half` in
-// `volume.wgsl`).
-fn volume_half(s: f32, own: bool) -> f32 {
-    let c = clamp(s * f32(VOLUME_SLICES), 0.5, f32(VOLUME_SLICES) - 0.5) / f32(VOLUME_SLICES);
-    return 0.5 * (c + select(0.0, 1.0, own));
+    return vec4<f32>(to_linear(rgb) * blended, blended);
 }
 
 // A march's result (`Fog` in `post.wgsl`): the in-scattered light (linear) and the transmittance.
@@ -355,5 +291,5 @@ fn volume_march(world: vec3<f32>) -> VolumeFog {
 // `post.wgsl`), over the frame, at half size laid over it, or in the upscaling's frame alike.
 fn volume_lit_rgb(world: vec3<f32>, rgb: vec3<f32>) -> vec3<f32> {
     let marched = volume_march(world);
-    return pow(linear(rgb) * marched.transmittance + marched.light, vec3<f32>(1.0 / 2.2));
+    return pow(to_linear(rgb) * marched.transmittance + marched.light, vec3<f32>(1.0 / 2.2));
 }

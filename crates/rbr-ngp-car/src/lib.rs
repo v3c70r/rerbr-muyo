@@ -13,11 +13,13 @@
 
 pub mod coverage;
 mod derive;
+mod figures;
 pub mod fill;
 pub mod gears;
 pub mod geometry;
 pub mod linkage;
 pub mod lsp_patch;
+pub mod own;
 pub mod player;
 pub mod scan;
 pub mod slots;
@@ -26,7 +28,8 @@ pub mod tree;
 
 use rbr_car_spec::car::{Axis, Car, Corner, Curve, Namespace, NsFile, Setup, Source, Variant};
 use rbr_car_spec::parts::DiffKind;
-use scan::{atof, Entry};
+use rbr_formats::lsp::atof;
+use scan::Entry;
 use slots::{file_rank, file_role, Conv, Role, Slot, Val};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -61,6 +64,43 @@ pub fn read_dir(dir: &Path) -> Result<Vec<PackFile>, String> {
     walk(dir, "", &mut out)?;
     out.sort_by(|a, b| (file_rank(&a.name), &a.name).cmp(&(file_rank(&b.name), &b.name)));
     Ok(out)
+}
+
+/// The files of a retail slot car's physics folder `dir` (`Physics/s_i2003/`, the exe's table) in NGP's `physics.rbz` at
+/// `archive`, named inside the folder (separators and case as the archive stores them), in name order.
+pub fn retail_files(archive: &Path, dir: &str) -> Result<Vec<PackFile>, String> {
+    use std::io::Read;
+    let mut zip = rbr_formats::rbz::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
+    let prefix = dir.replace('\\', "/").to_ascii_lowercase();
+    let mut files = Vec::new();
+    for k in 0..zip.len() {
+        let mut entry = zip.by_index(k).map_err(|e| format!("{}: {e}", archive.display()))?;
+        let name = entry.name().map_err(|e| format!("{}: {e}", archive.display()))?.replace('\\', "/");
+        let Some(rest) = name.to_ascii_lowercase().strip_prefix(&prefix).map(|_| name[prefix.len()..].to_owned())
+        else {
+            continue;
+        };
+        if rest.is_empty() || rest.ends_with('/') {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).map_err(|e| format!("{}/{name}: {e}", archive.display()))?;
+        files.push(PackFile { name: rest, bytes });
+    }
+    if files.is_empty() {
+        return Err(format!("{}: no files under {dir}", archive.display()));
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
+}
+
+/// A retail slot car as a spec: its files ([`retail_files`]) imported as a pack's ([`import`]): the physical car loads a
+/// retail slot car through it.
+pub fn import_retail(archive: &Path, dir: &str) -> Result<rbr_car_spec::car::Car, String> {
+    let files = retail_files(archive, dir)?;
+    let folder = dir.replace('\\', "/").to_ascii_lowercase();
+    let name = folder.trim_end_matches('/').rsplit('/').next().unwrap_or(&folder).to_owned();
+    Ok(import(&name, &files).map_err(|e| format!("{}/{dir}: {e}", archive.display()))?.car)
 }
 
 /// Writes a pack's files under `dir`.
@@ -278,6 +318,17 @@ fn claim_sites(
     let mut claimed = Vec::new();
     for (i, h) in hits.iter().enumerate() {
         let v = core(h);
+        // Both wheels can share one axle field. The first site in this file sets
+        // its value, even if it matches the base. Claim the other wheel only
+        // when it agrees, so an asymmetric pack still exports losslessly.
+        if patch && sites.len() > 1 {
+            if let Some(first) = hits[..i].iter().find(|other| other.file == h.file) {
+                if core(first) == v {
+                    claimed.push(i);
+                }
+                continue;
+            }
+        }
         let val = if n == 3 { Val::V(v.clone()) } else { Val::N(v[0]) };
         if v == base {
             claimed.push(i);
@@ -312,6 +363,21 @@ fn claim_sites(
 
 /// Reads a pack's files into a car.
 pub fn import(name: &str, pack: &[PackFile]) -> Result<Imported, String> {
+    import_with(name, pack, true)
+}
+
+/// Read a generated pack or an edited export. A frozen namespace holds NGP values directly.
+/// Older editable namespaces wrote lock values without converting them and lack the unit marker.
+pub fn import_like(car: &Car, files: &[PackFile]) -> Result<Imported, String> {
+    let ngp_locks = car.namespaces.get(NAMESPACE).is_some_and(|ns| {
+        let contains = |text: &str| ns.files.iter().any(|f| f.lines.iter().any(|l| l.contains(text)));
+        !contains("{{") || contains(slots::NGP_LOCK)
+    });
+    import_with(&car.name, files, ngp_locks)
+}
+
+/// `ngp_locks`: the torque-biasing diffs' locks are NGP's, converted to the core's meaning ([`Conv::Lock`]).
+fn import_with(name: &str, pack: &[PackFile], ngp_locks: bool) -> Result<Imported, String> {
     let mut decoded = Vec::new();
     for f in pack {
         let (text, encoding) = decode(&f.bytes);
@@ -345,7 +411,13 @@ pub fn import(name: &str, pack: &[PackFile]) -> Result<Imported, String> {
             holes[h.file].push((span, id.to_owned()));
         }
     };
-    for slot in slots::slots() {
+    let kinds = diff_kinds(&car);
+    let ngp_lock = |g: Option<usize>| ngp_locks && g.is_some_and(|g| kinds[g] == Some(DiffKind::TorqueBiasing));
+    for mut slot in slots::slots() {
+        if ngp_lock(slot.bind.lock_of()) {
+            slot.id.push_str(slots::NGP_LOCK);
+            slot.conv = slot.conv.of_ngp_lock();
+        }
         // The top mounts are claimed in order, each after the one before it.
         if let slots::Bind::TopMount(w, k) = slot.bind {
             if car.suspension[w].top_mounts.len() != k {
@@ -372,7 +444,7 @@ pub fn import(name: &str, pack: &[PackFile]) -> Result<Imported, String> {
         }
     }
     claim_torque(&files, &mut car, &mut holes, &mut report);
-    claim_params(&files, &mut car, &mut holes, &mut report);
+    claim_params(&files, &mut car, &mut holes, &mut report, &ngp_lock);
     claim_strut_terms(&files, &mut car, &mut holes, &mut report);
     claim_bump_stops(&files, &mut car, &mut holes, &mut report);
     claim_fast_rebound(&files, &mut car, &mut holes, &mut report);
@@ -502,6 +574,26 @@ pub fn wheel_centres_at_init(pack: &[PackFile]) -> Vec<Option<[f64; 3]>> {
     (0..4).map(|w| derive::pose_parts(&view, w, 0.3, None).map(|p| p.centre)).collect()
 }
 
+/// Each wheel's rest pose and motion ratio on `surface`, from the pack's files, as the JSON a car has them in.
+fn surface_poses(pack: &[PackFile], surface: &str, radius: f64) -> Result<serde_json::Value, String> {
+    let files = Files {
+        names: pack.iter().map(|f| f.name.as_str()).collect(),
+        texts: pack.iter().map(|f| decode(&f.bytes).0).collect(),
+        entries: pack
+            .iter()
+            .map(|f| if file_role(&f.name).is_some() { scan::entries(&decode(&f.bytes).0) } else { Ok(vec![]) })
+            .collect::<Result<_, _>>()?,
+    };
+    let view = derive::View { surface: Some(surface), ..files_view(&files) };
+    let wheels = (0..4).map(|w| {
+        serde_json::json!({
+            "at_init": derive::pose(&view, w, radius, None),
+            "motion_ratio_at_init": derive::centre_motion_ratio(&view, w),
+        })
+    });
+    Ok(serde_json::json!({ "suspension": wheels.collect::<Vec<_>>() }))
+}
+
 fn files_view<'a>(f: &'a Files) -> derive::View<'a> {
     derive::View { names: &f.names, texts: &f.texts, entries: &f.entries, surface: None }
 }
@@ -513,7 +605,13 @@ fn diff_kinds(car: &Car) -> [Option<DiffKind>; 3] {
     [car.driveline.diffs.centre.kind, car.driveline.diffs.front.kind, car.driveline.diffs.rear.kind]
 }
 
-fn claim_params(files: &Files, car: &mut Car, holes: &mut [Vec<(scan::Span, String)>], report: &mut Report) {
+fn claim_params(
+    files: &Files,
+    car: &mut Car,
+    holes: &mut [Vec<(scan::Span, String)>],
+    report: &mut Report,
+    ngp_lock: &dyn Fn(Option<usize>) -> bool,
+) {
     let mut found: BTreeMap<(String, String, &'static str), String> = BTreeMap::new();
     for (f, name) in files.names.iter().enumerate() {
         if file_role(name).map(|r| r.0) != Some(Role::Options) {
@@ -526,8 +624,12 @@ fn claim_params(files: &Files, car: &mut Car, holes: &mut [Vec<(scan::Span, Stri
     }
     for ((group, stem, part), key) in found {
         let site = slots::Site { role: Role::Options, under: vec![group.clone()], key };
-        let (field, conv) = slots::param_field(&group, &stem, &diff_kinds(car));
-        let id = format!("setup:{group}.{stem}.{part}");
+        let (field, mut conv) = slots::param_field(&group, &stem, &diff_kinds(car));
+        let mut id = format!("setup:{group}.{stem}.{part}");
+        if ngp_lock(slots::lock_range_of(&stem)) {
+            id.push_str(slots::NGP_LOCK);
+            conv = conv.of_ngp_lock();
+        }
         match claim_sites(&[site], conv, files, true, true) {
             Ok(Some((base_val, claimed, hits, patches))) => {
                 let value = match base_val {
@@ -1355,6 +1457,8 @@ fn fill_atoms(
     id: &str,
     surface: Option<&str>,
 ) -> Result<Vec<String>, String> {
+    let (id, ngp_lock) = id.strip_suffix(slots::NGP_LOCK).map_or((id, false), |id| (id, true));
+    let written = |conv: Conv| if ngp_lock { conv.of_ngp_lock() } else { conv };
     if id.starts_with("torque.") {
         let curve = car.engine.torque.as_ref().ok_or("no torque curve")?;
         return Ok(vec![torque_text(curve, id).ok_or_else(|| format!("hole {id}"))?]);
@@ -1370,14 +1474,14 @@ fn fill_atoms(
             _ => param.step,
         };
         let val = value.map(Val::N).ok_or_else(|| format!("hole {id}: no value on {surface:?}"))?;
-        return Ok(site_text(conv, &val));
+        return Ok(site_text(written(conv), &val));
     }
     if let Some(v) = custom_value(car, id, surface)? {
         return Ok(vec![format_value(v)]);
     }
     let slot = slots.get(id).ok_or_else(|| format!("no field for hole {id}"))?;
     let val = slot.bind.get(car).ok_or_else(|| format!("hole {id}: the core has no {}", slot.bind.field()))?;
-    Ok(site_text(slot.conv, &val))
+    Ok(site_text(written(slot.conv), &val))
 }
 
 fn fill(car: &Car, slots: &BTreeMap<String, Slot>, id: &str, surface: Option<&str>) -> Result<String, String> {
@@ -1409,7 +1513,7 @@ fn resolved_for(car: &Car, filename: &str) -> Result<Car, String> {
 /// a value) and each hole atom is replaced by the number atoms the core field gives through its slot's inverse
 /// conversion — the same `slots` table `import` and `export` use, so a key's meaning and conversion are defined
 /// once. Nothing unclaimed is touched: it stays exactly as the namespace parses. No text is rendered for the
-/// init; the boot's loader takes these trees as it took the pack's parsed files.
+/// init; the boot's loader takes these trees as it takes a pack's parsed files, for a car that has no pack.
 pub fn init_nodes(car: &Car, surface: &str) -> Result<BTreeMap<String, Vec<rbr_formats::lsp::Node>>, String> {
     use rbr_formats::lsp::Node;
     if !SURFACES.contains(&surface) {
@@ -1471,48 +1575,43 @@ pub fn key_value(car: &Car, key: &str) -> Option<f64> {
     })
 }
 
-/// A car from its JSON, any version. A version 4 or older car with an `ngp` namespace holds its strut rates in the
-/// old meaning (`rbr_car_spec::car::VERSION_5`); its pack (the namespace's text with the core's values, written as
-/// it stands) gives the exact factors, so it is converted in place: a rate from AC (provenance `ac`, the wheel's rate
-/// that `fill` wrote verbatim) becomes the strut's element rate (times the ratio squared, as `fill` now gives), any
-/// other an NGP figure (times the factor, as the import now gives). The derived views the old version lacked (the
-/// knuckle points, the ratio at the wheel centre, and the hub offset, which the old namespace keeps as its own
-/// text) come from the pack's import. Every other car reads as [`Car::from_json`] reads it.
+/// A car from its JSON ([`Car::from_json`]) with what a file may leave to its pack: a double wishbone axle whose hardpoints
+/// are not placed in the car's frame gets them placed ([`geometry::place_hardpoints`]), and a garage range kept in NGP's
+/// name whose value has a core field is that field's ([`rename_ranges`]).
 pub fn upgrade(text: &str) -> Result<Car, String> {
-    let (mut car, ngp_rates) = Car::from_json_keeping_strut_rates(text)?;
-    if !ngp_rates {
-        return Ok(car);
-    }
-    let pack = export_as_is(&car)?;
-    let fresh = import(&car.name, &pack)?.car;
-    // AC states a corner's figures per axle (`fill` marks them, not always on both corners): a figure is AC's where
-    // either corner of its axle has it from AC.
-    let from_ac = |field: &str| {
-        let partner = ["LF", "RF", "LR", "RR"].iter().position(|w| field.contains(&format!(".{w}."))).map(|w| {
-            let other = ["LF", "RF", "LR", "RR"][w ^ 1];
-            field.replacen(&format!(".{}.", ["LF", "RF", "LR", "RR"][w]), &format!(".{other}."), 1)
-        });
-        std::iter::once(field.to_owned()).chain(partner).any(|f| car.provenance.get(&f) == Some(&Source::Ac))
+    let mut car = Car::from_json(text)?;
+    rename_ranges(&mut car);
+    geometry::place_hardpoints(&mut car)?;
+    Ok(car)
+}
+
+/// The garage ranges a car keeps in NGP's names (`ngp:TyreOptionsLF.Pressure`) for a value that has a core field,
+/// under that field, where the pack's holes and the setup page look for them. The figures stay: a range is stored in the
+/// unit its key converts to, with a field or without. A range the field already has wins.
+fn rename_ranges(car: &mut Car) {
+    let kinds = diff_kinds(car);
+    let renamed = |name: &str| {
+        let (group, stem) = name.strip_prefix("ngp:")?.split_once('.')?;
+        Some(slots::param_field(group, stem, &kinds).0).filter(|field| field != name)
     };
-    let ac: Vec<String> = strut_rates::FIELDS.iter().map(|f| f.to_string()).filter(|f| from_ac(f)).collect();
-    strut_rates::convert_fields(&mut car, &strut_rates::factors(&pack), true, &|f| !ac.iter().any(|a| a == f))?;
-    strut_rates::wheel_rates_on_the_strut(&mut car, &pack, &|f| ac.iter().any(|a| a == f))?;
-    for (t, f) in car.tyres.iter_mut().zip(&fresh.tyres) {
-        t.hub_offset = t.hub_offset.or(f.hub_offset);
+    for (name, range) in std::mem::take(&mut car.setup) {
+        match renamed(&name) {
+            Some(field) => drop(car.setup.entry(field).or_insert(range)),
+            None => drop(car.setup.insert(name, range)),
+        }
     }
-    for (s, f) in car.suspension.iter_mut().zip(&fresh.suspension) {
-        s.at_init = f.at_init.clone();
-        s.motion_ratio_at_init = f.motion_ratio_at_init;
-    }
-    for name in ["LF", "RF", "LR", "RR"] {
-        for field in ["at_init", "motion_ratio_at_init"] {
-            let key = format!("suspension.{name}.{field}");
-            if let Some(source) = fresh.provenance.get(&key) {
-                car.provenance.insert(key, source.clone());
+    for variant in car.variants.values_mut() {
+        for (path, value) in std::mem::take(&mut variant.patch) {
+            let field = path
+                .strip_prefix("setup.")
+                .and_then(|p| p.rsplit_once('.'))
+                .and_then(|(name, part)| Some(format!("setup.{}.{part}", renamed(name)?)));
+            match field {
+                Some(field) => drop(variant.patch.entry(field).or_insert(value)),
+                None => drop(variant.patch.insert(path, value)),
             }
         }
     }
-    Ok(car)
 }
 
 /// [`upgrade`] from a file.
@@ -1521,22 +1620,33 @@ pub fn read_car(path: &Path) -> Result<Car, String> {
     upgrade(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The car with a twist-beam axle's beam written as the roll bar NGP's pack has (it has no beam): the beam's torsional
-/// stiffness at the wheels, `K_t / track^2 x MR^2` as the physical car reads it (`rerbr-car-physics`' `build.rs`, `MR` the
-/// spec's motion ratio at init), added to a separate bar's rate. The core itself keeps the beam and the bar apart.
+/// The car with what its rear axle has and NGP's wheels, each on its own spring, have not, written as the roll bar NGP's
+/// pack has, added to a separate bar's rate; the core itself keeps them apart. `MR` is the spec's motion ratio at init.
+/// - A twist beam: its torsional stiffness at the wheels, `K_t / track^2 x MR^2` as the physical car reads it
+///   (`rerbr-car-physics`' `build.rs`).
+/// - A live axle's springs: closer together than the wheels they hold less against roll than as much spring at the wheels,
+///   so the bar is less by `k (1 - (spring base / track)^2) / 2`, and may come out under 0.
 pub fn beam_as_bar(car: &Car) -> Car {
+    use rbr_car_spec::parts::SuspensionKind::{LiveAxle, TwistBeam};
     let mut out = car.clone();
     for a in 0..2 {
         let g = &car.axle_geometry[a];
-        if let (Some(rbr_car_spec::parts::SuspensionKind::TwistBeam), Some(k), Some(track)) =
-            (g.kind, g.beam_torsional_stiffness, g.track)
-        {
-            let ratios: Vec<f64> =
-                car.suspension[2 * a..2 * a + 2].iter().filter_map(|s| s.motion_ratio_at_init).collect();
-            let mr = if ratios.is_empty() { 1.0 } else { ratios.iter().sum::<f64>() / ratios.len() as f64 };
-            out.axles[a].anti_roll_bar =
-                Some(car.axles[a].anti_roll_bar.unwrap_or(0.0) + k / (track * track) * mr * mr);
-        }
+        let of_both = |values: [Option<f64>; 2]| {
+            let known: Vec<f64> = values.into_iter().flatten().collect();
+            (!known.is_empty()).then(|| known.iter().sum::<f64>() / known.len() as f64)
+        };
+        let bar = match (g.kind, g.beam_torsional_stiffness, g.spring_base, g.track) {
+            (Some(TwistBeam), Some(k), _, Some(track)) => {
+                let mr = of_both([2 * a, 2 * a + 1].map(|i| car.suspension[i].motion_ratio_at_init)).unwrap_or(1.0);
+                k / (track * track) * mr * mr
+            }
+            (Some(LiveAxle), _, Some(base), Some(track)) => {
+                let Some(k) = of_both([2 * a, 2 * a + 1].map(|i| car.corners[i].spring_rate)) else { continue };
+                -0.5 * k * (1.0 - (base / track).powi(2))
+            }
+            _ => continue,
+        };
+        out.axles[a].anti_roll_bar = Some(car.axles[a].anti_roll_bar.unwrap_or(0.0) + bar);
     }
     out
 }

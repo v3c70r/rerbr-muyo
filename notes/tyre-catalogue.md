@@ -2,19 +2,19 @@
 
 One tyre catalogue for the physical car: a few types (rally tarmac dry and wet, gravel, snow; road and rallycross later) that
 grip the same on every car, sized by the car's stated tyre (width, radius, rim) and nothing else. Replaces the per-car
-tyre fitted to NGP's tables (`car_tests::prepare_tyres` `brush-ngp`, `rbr_tyre::pack::wheel_from_tables`), which stays only
-as a closeness-test option. NGP's own physics and the `experimental`/`ngp-brush` profiles are unchanged. Grades: **D** published or derived from published, **G** guess.
+tyre fitted to NGP's tables (`car_tests::prepare_tyres` `brush-ngp`, `rbr_tyre::pack::wheel_from_tables`), removed with the
+experimental profiles (2026-12-22). NGP's own physics is unchanged. Grades: **D** published or derived from published, **G** guess.
 Sources are in `~/rerbr-dev/references/sources/` (not in git); `tn:` marks one gathered by the tyre research.
 
 **Built (v1, 2026-12-16, `physics/tyre-catalogue`):** the data is `data/tyres/*.json` with `data/tyres/SOURCES.md`
 (per value, grade, what was carried from NGP-fitted brush values), the code `rerbr-tyre-model/src/catalogue.rs`
 (`Type::build(Size)` → `BrushCompound` + loose tyre; the data is built into the binary), the physical car's default
 (`physics/physical/build.rs` `build`, `car_tests::catalogue_tyres`), `--ct-tyre catalogue` for the closeness runs
-(`brush-ngp` stays the closeness default). "Built" below the decisions list; the sections after are the design.
+(`catalogue` is the closeness default; `brush-ngp` was removed 2026-12-22). "Built" below the decisions list; the sections after are the design.
 
-## Today: the brush ignores size (2026-12-16)
+## Before the catalogue — the brush ignored size (2026-12-16)
 
-`crates/rerbr-tyre-model/tests/size_response.rs` (ignored, print-only; `cargo test -p rerbr-tyre-model --test size_response -- --ignored --nocapture`):
+`crates/rerbr-tyre-model/tests/size_response.rs` (ignored, print-only; `cargo test -p rerbr-tyre-model --test all size_response -- --ignored --nocapture`):
 default compound, 15 m/s, dry tarmac, widths 0.16/0.20/0.25 m, radii 0.28/0.31 m. Every column but trail is identical
 across all six size pairs at a load:
 
@@ -28,7 +28,7 @@ Grip and slip stiffness depend only on `Fz / fz0` of the compound (`brush::stiff
 kinematics and the loaded radius; width scales only the half length (`wheel.rs` `width_scale`), which only the trail reads.
 That scaling points the wrong way: at a fixed load a wider patch is shorter (below). Loose-v1 ignores both as well.
 NGP's per-car tyre scales only with the car's mass (its load axis and stiffness tables by `0.000714/InverseMass`, and
-`Performance_NGP`, 0.95-1.0 in the 102 packs); the packs' widths and radii do nothing there (`tyre-model.md` brake test).
+`Performance_NGP`, 0.95-1.0 in the 102 packs); the packs' widths and radii do nothing there (`tyre-evidence.md` brake test).
 
 ## (a) The size law
 
@@ -47,11 +47,11 @@ correlate (97 packs: ln mass against ln V slope 0.65, r 0.66) but not tightly.
 | Rated load | L_max = 79.4 kN · V^0.8 (V in m³) | D | ETRTO's load formula: capacity ∝ volume^0.8, pressure term linear (`etrto-2015-malinverni-standardisation` §8); constant from 205/60R15 LI 91 = 615 kg (`chrono-2023-tmeasy-guess-pars` table; LI 91 per `tn:pacejka-book` Table 9.4). Check: 225/50R18 set's Fz0 6762 N against 6675 (+1.3 %) |
 | Competition capacity | L_max × c_comp, c_comp ≥ 1 for rally and race tyres | G | the road law rates 235/40R18 at 5.8 kN and a 20/65-18 at 5.2 kN, under a rally car's 3.4 kN static and 5-6 kN cornering; no rated load published for competition tyres (the Michelin and Hankook rally sheets state none). Open question 1 |
 | Reference point | brush `fz0` = 0.5 L_max (TMeasy's P_N). MF sets put Fz0 at 0.66 (205/60R15) and 0.69 (255/55R20) of the law's L_max, Continental 225/50R18 at 1.01: authors differ, so the type states its curves over x, not over one convention | D | `tn:tno-205-60r15`, `tn:mf61-example`, `tn:continental-225-50r18`, TMeasy |
-| Peak μ, load sensitivity | μ(x) a type value, size-neutral; load sensitivity is the brush's `(Fz/fz0)^(n−1)`, so a bigger tyre at the same Fz sits lower in x and grips slightly more | D | TMeasy (forces ∝ P_N); the three sets over x 0.25 → 1: μ_y −8 / −21 / −13 % (brush n 0.87: −17 %). No set varies width at one compound; tyre-width tests searched for, none open |
-| Slip stiffness | Cα = c_α · Fz^0.6 · fz0^0.4, i.e. Cα(fz0) = c_α0 · fz0 with c_α0 a type value; Cx = type ratio × Cα | D scaling, G level | TMeasy dFy0 16.0 P_N, dFx0 18.4 P_N; the three sets at x 0.5: Cα/Fz 15.0 / 21.5 / 21.7 per rad (scatter is aspect ratio, construction and compound; R888R 22, slick 27: `tyre-model.md` stiffness against the library). No correction for profile h/W: G |
+| Peak μ, load sensitivity | μ(x) a type value, size-neutral; load sensitivity is the brush's `(Fz/fz0)^(n−1)`, straight on below fz0 (`load_factor`), so a bigger tyre at the same Fz sits lower in x and grips slightly more | D | TMeasy (forces ∝ P_N); the three sets over x 0.25 → 1: μ_y −8 / −21 / −13 % (brush n 0.87: −17 %). No set varies width at one compound; tyre-width tests searched for, none open |
+| Slip stiffness | Cα = c_α · Fz^0.6 · fz0^0.4, i.e. Cα(fz0) = c_α0 · fz0 with c_α0 a type value; Cx = type ratio × Cα | D scaling, G level | TMeasy dFy0 16.0 P_N, dFx0 18.4 P_N; the three sets at x 0.5: Cα/Fz 15.0 / 21.5 / 21.7 per rad (scatter is aspect ratio, construction and compound; R888R 22, slick 27: `tyre-evidence.md` stiffness against the library). No correction for profile h/W: G |
 | Vertical stiffness | k_z = 4.3 · L_max / h, a linear spring at the working pressure; the spec's `tyres[a].vertical_stiffness` where stated (no pack states one) | D | the three sets: k_z·h/L_max 4.3 / 4.2 / 4.5 (deflection at L_max = 0.23 h); Hoosier 23.0x9.5R15 slick 221-251 N/mm against 241; rallycross 240/640R17 320 N/mm against 260 (−19 %). TMeasy uses 0.16 h (6.25 L/h, 45 % stiffer than the sets). Pressure: +0.71 kN/m per kPa on a 225/45R17 (`lee-yoon-kim-2021-tire-stiffness-pressure`) |
-| Half length (trail only) | a(Fz) = a0 sqrt(Fz/fz0), a0 = fz0 / (2 · w_tread · f · p), f ≈ 0.65 | D form, G f | pressure balance (contact pressure ∝ p) and Pacejka's sqrt; f from the default 0.07 m at 4 kN, 0.20 m, 2.2 bar (not measured). Gives a0 nearly width-free (V^0.8 / W ∝ W^−0.2) and growing with diameter. Brush theory t0 = a/3 stays |
-| Lateral carcass stiffness | c_y = Cα(fz0) / σ, σ = R at fz0 | D rule, G factor | Pacejka's σ ≈ R at nominal load; MF-Swift sets σ/R0 1.0-1.8 (`tyre-model.md` relaxation row) |
+| Half length (trail, twist and heat) | a(Fz) = a0 (Fz/fz0)^0.6 (sqrt until 0.1.46, and not applied), a0 = fz0 / (2 · w_tread · f · p), f ≈ 0.65 | D form, G f | pressure balance (contact pressure ∝ p) and Pacejka's sqrt; f from the default 0.07 m at 4 kN, 0.20 m, 2.2 bar (not measured). Gives a0 nearly width-free (V^0.8 / W ∝ W^−0.2) and growing with diameter. Brush theory t0 = a/3 stays |
+| Lateral carcass stiffness | c_y = Cα(fz0) / σ, σ = R at fz0 | D rule, G factor | Pacejka's σ ≈ R at nominal load; MF-Swift sets σ/R0 1.0-1.8 (`tyre-evidence.md` relaxation row) |
 | Relaxation, thermal, rolling resistance | brush's own; not size dependent in v1 | G | |
 | Loose surfaces | width acts through load per width (Fz/W) on soil: narrower sinks and cuts, wider floats | G | direction only (Wong Bekker sinkage, `tn:wong-theory-ground-vehicles`); loose-v1 has no width term now |
 
@@ -69,20 +69,20 @@ gravel dry/damp/wet, 6 snow; default tarmac 0, gravel 4, snow 6):
 
 | Type | Takes kinds | Brush | Loose-v1 | Sourcing |
 | --- | --- | --- | --- | --- |
-| `rally-tarmac-dry` | 0, 1 (damp tyre dropped, `tyre-model.md` 2026-12-13) | yes | no | D: tarmac targets, stage telemetry, implied grip (`tyre-model.md` "Racing and rally targets", "Implied grip") |
+| `rally-tarmac-dry` | 0, 1 (damp tyre dropped, `tyre-evidence.md` 2026-12-13) | yes | no | D: tarmac targets, stage telemetry, implied grip (`tyre-evidence.md` "Racing and rally targets", "Implied grip") |
 | `rally-tarmac-wet` | 2 | yes, design wetness | no | D: TRL, Veith, wet stage data |
-| `rally-gravel` | 3, 4, 5 (one type, wetness from the surface) | yes | gravel | D: Coutermarsh, WRC gravel telemetry (`tyre-model.md` "Loose surfaces: loose-v1") |
+| `rally-gravel` | 3, 4, 5 (one type, wetness from the surface) | yes | gravel | D: Coutermarsh, WRC gravel telemetry (`tyre-evidence.md` "Loose surfaces: loose-v1") |
 | `rally-snow` | 6 (studded a flag of the type) | yes | snow | D weak: WRC snow telemetry, Svendenius |
 | `road-*`, `rallycross-*` | later | | | MF 6.1 and 5.2 road sets; the rallycross slick has a measured k_z |
 
 Each type states, over x = Fz/L_max: peak μ_y and μ_x per surface class and their static/kinetic ratios, Stribeck and
 speed terms (the brush's constants), c_α0, Kx/Ky, load exponents, thin-film wet loss and design wetness, rolling
 resistance per class, a reference pressure and vertical-stiffness slope, and the loose-v1 levels. No width, radius or
-mass. Existing brush constants (`N_MU_*`, `M_CY`, `CORNERING_OVER_NGP`) were fitted to NGP in part (`tyre-model.md`); a type
+mass. Existing brush constants (`N_MU_*`, `M_CY`, `CORNERING_OVER_NGP`) were fitted to NGP in part (`tyre-evidence.md`); a type
 takes only the values that have a source and re-states the rest as G, with the `CORNERING_OVER_NGP` 1.3 dropped for the
 published Cα/Fz (open question 6).
 
-Home: `data/tyres/<type>.json` with `data/tyres/SOURCES.md`, as `data/cars/` has its sources file; our own values, no NGP
+Home: `data/tyres/<type>.json` with `data/tyres/SOURCES.md`, as rerbr-cars' `cars/` has its sources file; our own values, no NGP
 numbers. Loader and size law in `rerbr-tyre-model` (`catalogue.rs`: pure, `Type` + `Size` → compound and loose tyre),
 not in `rbr-tyre`.
 
@@ -91,7 +91,12 @@ not in `rbr-tyre`.
 1. The type from the race's kind by the table above (`physics/physical/build.rs` `build`, today `race.tyre` into
    `prepare_tyres`); a `--tyre-type` override later.
 2. The size per axle from the spec: `tyres[a]` width, radius, rim_radius, tread_width (fall back to width), and
-   `vertical_stiffness` where stated.
+   `vertical_stiffness` where stated. For NGP packs, use the fitted surface tyre and infer section width
+   from tread width and the type's tread ratio. On gravel and snow with a missing rim, scale the
+   reference rim by outer tyre diameter and round to whole inches. Round the minimum up to clear the
+   larger disc on the axle by 15 mm radially (**G**, barrel and caliper allowance). The disc uses the
+   brake model's stated radius or effective pad radius divided by 0.83. This keeps the rim independent
+   of studded tread width (`rerbr-car-physics/src/catalogue.rs`).
 3. `Type::compound(size)`: L_max, `fz0` = 0.5 L_max, `cy0` = c_α0·fz0, `cx0`, `half_length`, `carcass_y`, `Vertical::spring`
    from the law above; the loose tyre likewise. Rear and front axles can differ.
 4. A car with no spec size runs the default size of the type (no `Prepared::Default` split).
@@ -110,7 +115,7 @@ not in `rbr-tyre`.
   hook given a compound, not a `Wheel` from tables) so the chassis difference reads without the tyre: not built, needs a
   hook that takes a `BrushCompound` directly.
 - Tyre-only checks need no car: sweeps of the catalogue brush against NGP's curves at the car's own Fz0 and size
-  (`rbr-tyre-lab`), reported as a new row group "tyre", not as chassis rows.
+  (the `physical_scorecard` example), reported as a new row group "tyre", not as chassis rows.
 - Report catalogue rows with their own floors; do not move existing bands until (3) is run.
 
 ## (e) Decisions (user, 2026-12-16) and what was built
@@ -120,8 +125,8 @@ not in `rbr-tyre`.
    `fz0 = fz0_ref (V/V_ref)^0.8`, then `Cα(fz0) = c_α · fz0`, `k_z = 4.3 · 2 fz0 / h`, `a0 = fz0 / (2 w f p)`, `c_y = Cα(fz0) / (1.5 R)`.
 2. Gravel is two types, `rally-gravel-hard` (kind 3) and `rally-gravel-soft` (4, 5), the same tread; the compound differs
    by design wetness (0 / 0.6) and a −0.04 wet slope: hard is 2.4 % ahead on dry gravel, soft 1.6-2.4 % on damp and wet,
-   crossing at wetness 0.3. Wear is not in the physical car's tyre, so nothing makes soft lose on abrasive
-   stages; the temperature window is ("Tyre temperature" below), where soft's window is 20-60 °C and hard's 50-100 °C.
+   crossing at wetness 0.3. Changed with the wear in 0.1.33 (owner, 2026-12-24): alike on dry gravel when new, the soft ahead
+   in the wet, and its faster wear costs it the dry ("Tyre wear" below). The temperature window is ("Tyre temperature" below), where soft's window is 20-60 °C and hard's 50-100 °C.
 3. Tarmac `rally-tarmac-dry` (0, 1), `rally-tarmac-wet` (2); `rally-snow` (6), studded on the ice under snow stages (`notes/physical-car.md` "Snow").
 4. Pressure is a type value (220 / 200 / 220 / 220 / 230 kPa, G; gravel inside the real hot range and at the NGP packs' median, snow a studded tyre's hot pressure): the reference at which the type's data hold. A running pressure moves the built tyre (`Type::build_at`, "Pressure" below); the spec's per-wheel `tyre_pressure` and the setup's keys feed it.
 5. `Performance_NGP` is not used: every car grips the same.
@@ -129,8 +134,8 @@ not in `rbr-tyre`.
 7. The brush's NGP-fitted constants (`N_MU_*`, `M_CY`, the default compound's levels, loose-v1's levels from today's
    calibration) are carried unchanged and graded G (NGP-fit) in `SOURCES.md`; `CORNERING_OVER_NGP` does not enter (the
    types take the default compound's `c_α` 21.25). The only intended behaviour change is the size law, plus what the
-   types state (dry and wet tarmac thin-film loss and class factors; a tarmac type has no loose tyre, so soil on a tarmac
-   stage runs the flat brush).
+   types state (dry and wet tarmac thin-film loss and grip per ground; a tarmac type has no loose tyre, so soil on a tarmac
+   stage runs the flat brush; since 0.1.44 it has the gravel types' loose tyre, `notes/tyre-realism.md`).
 8. `BrushCompound.half_length_width` (0 for catalogue tyres): the input width no longer rescales the half length (the
    old scaling went the wrong way, a wider patch longer at a fixed load).
 9. A `--car-spec` car now drives gravel (`physical::drivable`): the catalogue covers it.
@@ -165,10 +170,57 @@ above, floor 0.6. Values, sources, grades and the NGP cross-check per value: `da
 temperature". `Brush::with_thermal` (the catalogue's `Built.thermal`), `Tyre::tread_report`, `Car::tread_reports`; the
 physical autopilot prints the range.
 
-Not in it: wear (a separate model, "Tyre wear" below); the stiffness's temperature factor (`bulk_temp` stays at the calibration point: the
-brush's −0.45 %/K is a passenger tyre's, and normalised to a 100 °C window it would stiffen a cold hard compound 1.9
-times; if it is fed later, the types' `c_alpha` stands for 75 °C, MegaRide's R888R fit, so `t_cal` is 348 K there); the carcass hysteresis beyond the rolling resistance (West & Limebeer's fitted deflection term p2 is 0.006, 0, 0.0125 and 0 for their four tyres, so none is added); NGP's air temperature
-and weather (20 °C, as the brakes). Starting temperature: preheated to the type's reference (above; was air + 10 K).
+Not in it: wear (a separate model, "Tyre wear" below); a stiffness factor by temperature (the
+published −0.45 %/K is a passenger tyre's, and normalised to a 100 °C window it would stiffen a cold hard compound 1.9
+times; the types' `c_alpha` stands for 75 °C, MegaRide's R888R fit); the carcass hysteresis beyond the rolling resistance (West & Limebeer's fitted deflection term p2 is 0.006, 0, 0.0125 and 0 for their four tyres, so none is added); NGP's air temperature
+and weather (ours: "Stage temperatures" below, with the start's).
+
+### Stage temperatures (0.1.33)
+
+`--air-temp`, `--road-temp` and `--tyre-temp` (`boot::Race`; 20, air + 10 and 35 °C unless given) reach the tyres
+(`tread::Params::on_stage`), the brakes and the engine's cooling (`Car::set_air`), and since 0.1.48 the engine's power and
+the aero; the closeness tests keep 20 °C and tyres at their type's reference.
+
+- **Start** (user, 2026-12-23): 35 °C, the WRC's limit (2026 Sporting Regulations 13.1.3, heating devices above 35 °C
+  prohibited); the launcher's Tyre warmers row also has 60 °C and Cold (the air's). Never under the air's. A championship, a
+  lesson and the setup page's test drive start at 35.
+- **Air** (`rbr-launcher` `air.rs`): the climate of the stage's nearest rally region (NASA POWER normals 2001-2025, a yearly
+  cosine within 2.5 °C of every month but Mexico's), by the date and hour the sun is drawn at; heavy cloud or a damp road
+  halves the day's range (G); a snow stage -2 °C at most (G). Or set by hand on the Drive page.
+- **Road**: over the air's by 24.4 °C times the sine of the sun's height, SHRP's clear-day pavement model (Huber 1994, in
+  FHWA/TX-02/1710-1 eq. 1; 22 °C at latitude 45 in June), a quarter of it under heavy cloud (Kasten & Czeplak 1980). The road is the
+  tread's main heat path. Not in it: the road's heat after sunset, shade, a wet road's evaporation.
+
+### Two dry tarmac tyres (0.1.33)
+
+Soft (`rally-tarmac-soft`, kind 1: Pirelli's RA9, 20-60 °C) and medium (`rally-tarmac-dry`, kind 0: the RA7, 50-90 °C), alike but
+for the window. The WRC allows two dry compounds too (13.2.2). Fiesta Rally2, autopilot plan 10,8, RSF 179, mean grip factor:
+
+| Air / road, °C | Start | Distance | Soft | Medium |
+|---|---|---|---|---|
+| 5 / 15 | 35 | 5.2 km | 1.000 | 0.942 |
+| 15 / 33 | 35 | 5.2 km | 1.000 | 0.963 |
+| 32 / 54 | 35 | 5.2 km | 0.999 | 0.982 |
+| 15 / 33 | 35 | 9.0 km | 0.997 | 0.974 |
+| 32 / 54 | 35 | 9.0 km | 0.988 (fronts 0.92 at the end) | 0.990 |
+| 5 / 15 | 60 | 5.2 km | 1.000 | 0.999 |
+| 15 / 33 | 60 | 5.2 km | 0.996 | 1.000 |
+| 32 / 54 | 60 | 5.2 km | 0.981 | 1.000 |
+
+So the soft is the tyre of cool roads and cold starts, the medium of hot roads, long stages and preheated tyres. Auto takes the soft
+where start + road is under 90 °C (`command::soft_grips`) and on a damp road. Pirelli's own chart has the RA9 at -5 to 10 °C of air and
+the RA7 at 10 to 20: from a 35 °C start ours favours the soft in warmer air than that. The chart also weighs wear;
+Auto does not (over 60 km at a person's twice plan 10,8's work it costs the soft 0.3 % more grip than the medium on the mean and 1.0 % at the
+end at 15 / 33 °C, 0.5 and 1.4 % at 32 / 54).
+
+**Auto on dry gravel** (0.1.44): the same limit takes the soft (kind 4) in place of the hard (3), which works from 50 °C.
+Fiesta Rally2, autopilot plan 9,7, RSF 158 from 35 °C, hard's mean grip factor with the soft's at 1.000: 0.984 at 5 / 15 °C of
+air / road, 0.975 at 15 / 33 (the first 14 600 steps: both stick there), 0.995 at 32 / 54. RSF 524's hard reads
+0.993-1.000. The soft's 1.5 times the wear costs under 0.1 % over a stage (about 2 % worn on 524).
+
+**No hard tyre** (RA5, 70-110 °C): with equal peak grip it never wins (tread 87 °C at the most above). Wear does not change that: from
+35 °C on the hottest stage it would lose about 5 % over 9 km warming to 70 (estimated from the medium's 1 % to 50), and wear at two thirds
+of the medium's would give back under 0.5 % at the end of a 60 km loop.
 
 ### Heat budget (`physics/tyre-heat`, 2026-12-16)
 
@@ -183,7 +235,7 @@ autopilot prints the budget; before = `physics/tyre-temp`):
 | Friction in (0.5 of slip power) | 528 W (of 1055: 802 longitudinal, 253 lateral) | share 0.5 (Kobayashi), West & Limebeer's fits 0.51-0.73, Persson's effusivity split of an interface at one temperature 0.38 (rubber 794, asphalt about 1300 W s^½/(m² K), asphalt textbook, G) | kept; the autopilot rounds corners with little slip (lateral 253 W of 1055) |
 | Rolling resistance in | 746 W | the wheel's own coefficient × Fz × v | kept; West thesis fits the carcass deflection term p2 at 0.006 / 0 / 0.0125 / 0 (Table B.5), so no hysteresis beyond it is added |
 | Brake disc into rim, carcass, gas | none | Pirelli's cold 1.6 to hot 2.0-2.3 bar on a tarmac stage is a gas at 66-97 °C (`pirelli-ra-asphalt-pdf`); 160-1000 W of radiation per disc | **added**: the disc's radiation onto the rim, `Tyre::rim_heat` |
-| Road conduction out | 381 W, the biggest sink of the skin | 12 kW/(m²·K) over 0.55 of the patch is 185 W/K; first principles, contact of two half-spaces over the 7 ms dwell, e_eff 490: 47 J/(m²·K) a pass, 190 W/K over a revolution | kept (two routes agree); it holds the skin near the road's temperature, and the skin's coupling to the tread was the error below |
+| Road conduction out | 381 W, the biggest sink of the skin | 12 kW/(m²·K) over 0.55 of the patch is 185 W/K; first principles, contact of two half-spaces over the 7 ms dwell, e_eff 490: 47 J/(m²·K) a pass, 190 W/K over a revolution | kept (two routes agree), though a real track car's surface runs 40 K hotter than the skin ([gt86-replay.md](gt86-replay.md)); it holds the skin near the road's temperature, and the skin's coupling to the tread was the error below |
 | Skin to tread | 203 W/K (k A / 0.5 mm) | the nodes' centres are half the tread's depth apart, 4 mm | **fixed** to k A / (depth / 2), 25 W/K: the tread no longer rides the skin |
 | Tread to carcass | 13 W/K (k A / depth) | West & Limebeer's fitted `p3` 252.5 / 263.5 / 174.9 / 181.4 W/(m²·K) over the tread's area | **taken**: 218.1 W/(m²·K), 88 W/K here |
 | Air convection out (tread, sidewalls) | 329 + 304 W | West & Limebeer eq. 10 and Farroni eq. 13 (open wheel; the same correlation); Harsh & Shyrokau's FSAE tread loss 2 V + 10 = 50 W/K at 20 m/s against 26 W/K here | kept; a wheel arch's shielding has no published factor, left at 1 |
@@ -284,26 +336,113 @@ resistance only. A real tyre's tread and carcass also take the flexing carcass's
 brake discs' radiation and the gas's warming, none of which has a published coefficient to take. The level of grip on
 tarmac with this tyre is therefore a lower bound set by what is modelled; a stage's finish time is within the 4003 m
 stuck spot's variance (43 482 steps without the temperature, 46 944 with start +10 K, 43 331 with +30 K).
-Cross-check: NGP's tyre on the same stage, tread 46-61 °C, surface mean 48 °C (`tyre-model.md` "Tyre temperatures").
+Cross-check: NGP's tyre on the same stage, tread 46-61 °C, surface mean 48 °C (`tyre-evidence.md` "Tyre temperatures").
+
+### Thermal audit (0.1.21, `physical/tyre-energy`)
+
+- Energy: conserved by construction and by the budget (`tread::tests::the_energy_balances`); the slip power in
+  `wheel.rs` is |F| × slip velocity per axis on the dynamic forces, the deformation heat capped at the slip power,
+  the remainder split surface/road, so nothing is counted twice (rolling once, as moment power into heat). At the
+  scorecard's limit point (7°, 21.7 m/s, 4 kN, first minute): slip 12.9 kW, kept deformation 3.0 kW, surface friction
+  to the tyre 5.0 kW, road 4.9 kW, rolling 0.8 kW: 61 % of the slip power to the tyre, inside West & Limebeer's fitted
+  p1 0.49-0.68 (thesis 0.51-0.73), against Persson's 0.38 effusivity split for interface heat alone (D, diagnostic).
+- The 600 s limit point (bulk 112 °C, skin 56 °C, carcass 95 °C, grip 0.934, still rising ~0.7 K/min) is past the
+  RA7 window 50-90 °C and at the RA5 hard compound's top (70-110 °C, Pirelli sheet): a tyre held at 1.2 g for ten
+  minutes is beyond stage duty, and no measured rally equilibrium at that duty exists. Kept constants: the generation
+  path is what warms a stage tyre into its window (above), and the road's sink acts on the skin, so the bulk runs
+  hotter than the skin at the limit (a lumped-node artefact of the profile, not of the total; the grip reads the
+  probe/bulk temperature as Pirelli measures it).
+- Stage duty (autopilot, 0.1.21): RSF 504 tarmac tread 62-75 °C, wet 53-75 °C, grip 1.000 (RA7 50-90 °C, in window);
+  RSF 345 gravel soft: Fiesta fronts to 82 °C (grip mean 0.977), Lancer fronts to 89 °C (0.974), above the soft
+  window's top 60 °C on a long stage (K6 20-60 °C, Pirelli gravel sheet): the compound choice's direction, kept.
+- Wet cooling: the lab rig now runs 1800 s (equilibrium), reading 6.0 K on Physical (was 8.3 K at 600 s from the
+  preheated start, still cooling faster wet than dry); Ejsmont's 6-7 K is the equilibrium difference. The road
+  conduction on soil keeps the asphalt value (12 kW/m²K): unverified, no published gravel contact conductance found;
+  on RSF 345 it holds the skin near 37 °C while the bulk reaches 82 °C.
+- Loose-surface heat partition (0.1.21 gravel-heat follow-up): on soil the shear plane is in the soil (Janosi's law
+  is the force law's own), so the surface friction's return to the tyre scales with the rubber-contact share
+  (`tread::Input::surface_share`, 0 at full gravel/snow share; the blocks' kept deformation heat stays, the force
+  still passes through the blocks) and the rolling power enters at its hysteresis share (the hard coefficient over
+  the loose surface's own: gravel 0.0095/0.018, the rest is soil compaction work, Wong). RSF 345 budgets: surface
+  friction to the tyre 662→3 W and rolling 757→397 W on the Fiesta; front tread ends 81→71 °C (Lancer 89→78 °C).
+- Loose-surface temperature grip: `grip_factor` now applies only to the rubber share (`wheel.rs`: the loose call's
+  `temp_grip` blended by 1−gravel−snow shares), not to the soil shear strength or the berm, which do not read the
+  rubber's temperature (Janosi τmax = c+σtanφ; `gravel_drag` already unscaled). On a full gravel share the force is
+  temperature-independent (test: a 110 °C tread keeps its gravel force, loses tarmac force by the grip factor);
+  pad ramp peak g fresh against dutied (300 s, 93 °C) converges: Fiesta 0.864/0.820 → 0.908/0.908, Lancer
+  0.854/0.800 → 0.890/0.890. Compound choice on gravel is durability- and cold-grip-led where the rubber share is
+  real (Pirelli: hard = durability, soft = grip in cool/damp; Hankook via DirtFish: windows overlap widely,
+  compounds diverge at temperature extremes), which the share blend keeps.
 
 ## Tyre wear (2026-12-17, `physics/tyre-wear`)
 
 Per wheel, kept with the thermal state (`tread::Tread::worn`, m of depth; `Tyre::tread_report().worn`, the share of the type's
 tread depth, 0 new to 1): abrasion in the Archard / Schallamach form, the volume worn proportional to the frictional work of
 the patch (Grosch: abrasion per distance a power law of the dissipated energy, taken at exponent 1; Heinz & Grosch, Rubber
-Chem. Technol. 80 (2007) 580, `heinz-grosch-2007-rct`), spread evenly over the tread band: `d(worn) = ABRASION · P_slip · dt / (π D W)`,
+Chem. Technol. 80 (2007) 580, `heinz-grosch-2007-rct`), spread evenly over the tread band: `d(worn) = abrasion · P_slip · dt / (π D W)`,
 P_slip the slip power the heat budget already has (force times slip velocity, both axes; on soil loose-v1's own force
 times the same slip velocity, so its berm and shear work wear too). Free rolling has no slip power, so no wear. The tread
-stays at its depth for the heat capacities (no feedback) and, by default, for the grip.
+stays at its depth for the heat capacities.
 
-- **Coefficient** `tread::ABRASION` 1.9e-10 m³/J, **set to match a published figure**: Hankook's WRC tyre chief on Rally
-  Italia Sardegna's abrasive gravel, "tire wear is usually around 13 to 14 percent per stage" (Steven Cho, Messe Frankfurt
-  Automotive 2025; tread height 8 mm, groove 13 mm), Sardinia 2025's stages averaging 20.0 km (320.24 km in 16 stages,
-  Wikipedia): 13.5 % of the tread per 20 km. Our car's mean of its four tyres on RSF 345 (19.2 km, hard gravel, the physical
-  autopilot's 0.5 g plan) is 13.5 % per 20 km (front 14.5, rear 12.5). One value for all surfaces and types (G): the world
-  has no abrasivity, and Pirelli and Michelin rate surfaces only smooth / medium / abrasive. Not found: any per-stage wear
-  figure for tarmac, or a measured rally tyre's abrasion coefficient.
-- **Results**, Fiesta Rally2 on the physical autopilot (`--physics physical`), per tyre front left / right, rear left / right,
+- **Coefficient** `thermal.abrasion` of each type (0.1.38, owner 2026-12-24): 0.6e-10 m³/J, **set to match a published figure**: Hankook's WRC tyre
+  chief on Rally Italia Sardegna's abrasive gravel, "tire wear is usually around 13 to 14 percent per stage" (Steven Cho, Messe
+  Frankfurt Automotive 2025), Sardinia 2025's stages averaging 20.0 km (320.24 km in 16 stages, Wikipedia): 13.5 % of the tread
+  per 20 km, the mean of four tyres under the owner's gravel drives in 4WD rally cars ("A person's drives" below), taken to work the tyres as
+  a crew does (G). It was 1.9e-10 until 0.1.32 and 1.2e-10 until 0.1.37, matched under the autopilot (0.5 g plan, then 8,6), which slides
+  far less. No surface's abrasivity is in it: the world has none.
+- **Compounds**: the soft types and the wet one wear 1.5 times as fast (0.9e-10; G, no figure found).
+- **Heat** (0.1.34, owner 2026-12-24): 2 % more per °C of tread over the window's top (`tread::HOT_WEAR`), so an overheated soft wears
+  out in a loop and the hard types, which stay inside their windows, keep the rate above. About 2 %/°C of rubber temperature is
+  quoted, with other studies' least wear at a middle temperature (search excerpts of the same Tribology International paper; G), hence
+  none below the top. Hankook on Paraguay 2026's softs in heat: "all worn down and there wasn't anything left"
+  (https://sports.yahoo.com/articles/high-tyre-wear-blamed-wrc-235526511.html).
+- **Wet road**: 30 % less at wetness 1 (`tread::WET_WEAR_RELIEF`, G: a search excerpt of Tribology International S0301679X25002476
+  quotes it, not read whole; Persson, arXiv 2503.19494: friction lost in a lubricant film wears little). Without it wet gravel wore more than
+  dry, by the longer slides.
+- **Grip** (0.1.33, user 2026-12-24; G): times `1 - 0.10 worn²` (`tread::wear_grip`), on every surface: 0.2 % off after a stage, 2 % at
+  45 % worn, a tenth worn out. The shape stands for a tyre that holds and then goes off. The published evidence is of road and semi-slick
+  tyres, whose dry grip rises a little as they wear (`notes/physical-damage.md` "Phase 5", 3), so the brush has no dry or stiffness term
+  for wear. Its wet term does follow the wear (`EvalInput::groove_remaining`): nil in a film under half worn, more in standing water.
+- **Gravel soft against hard**: the soft's 2.4 % less on dry gravel stood for wear (a team's "too soft" in the dry), so it is gone (owner,
+  2026-12-24, over the 2026-12-16 decision): new, they grip alike in the dry and the soft is 1.2 / 2.4 % ahead at wetness 0.5 / 1 (`data/tyres/SOURCES.md`).
+- **Carried** between a championship's stages until a service, which fits new tyres (`notes/physical-damage.md` "Phase 5", 4).
+
+**A person's drives** (the owner's replays, each run on its own version and equal to the drive frame by frame), dry, per tyre and 20 km, front / rear;
+wear at 0.6e-10 and 0.9e-10. The 0.1.7-0.1.26 gravel work is 5-8 % under today's (the autopilot on two of the stages, both versions).
+
+| Drive | km | Work, MJ | Worn, % |
+|---|---|---|---|
+| GR Yaris Rally2, RSF 532, gravel, hard (0.1.14) | 5.3 | 8.1 / 7.4 | 12 / 11 |
+| Lancer Evo II, RSF 371, gravel, hard (0.1.7) | 5.5 | 9.4 / 8.4 | 15 / 13 |
+| Lancer Evo II, Playground, gravel, hard (0.1.26) | 9.3 | 9.4 / 5.7 | 18 / 11 |
+| Golf, RSF 547 and 644, gravel, hard (0.1.14, 0.1.16) | 4.4, 2.6 | 9.0 / 2.4, 10.1 / 2.9 | 20 / 5, 22 / 6 |
+| Fiat 131, Falstone and RSF 547, gravel, hard (0.1.7, 0.1.14) | 6.7, 4.3 | 4.6 / 8.4, 3.1 / 5.6 | 7 / 11, 5 / 7 |
+| Lancia 037, Joux Verte and RSF 402, tarmac, soft (0.1.37) | 20.2, 15.3 | 3.9 / 6.1, 2.9 / 5.5 | 13 / 15, 10 / 14 |
+| Alpine A110, RSF 427 and Theux, tarmac, soft (0.1.37) | 7.0, 9.4 | 2.1 / 3.1, 2.1 / 2.4 | 9 / 13, 8 / 10 |
+| Golf, RSF 427, tarmac, soft (0.1.37) | 2.8 | 6.5 / 1.4 | 22 / 5 |
+
+The autopilot at plan 8,6 does 3.7 MJ on RSF 371 against the Evo II's 8.9 there. The 28 tyres of a Rally1 car for Sardinia's 320 km (a search
+excerpt) ask at least 46 km of each: a third worn at this rate. No tarmac wear figure was found.
+
+The autopilot, Fiesta Rally2, % worn front / rear at the end of each stage, on the wear of the ones before and from 35 °C each time (driven at
+0.1.33 and 0.1.34's twice the coefficient, halved here):
+
+| Stages | Tyre | After each stage | Per 20 km |
+|---|---|---|---|
+| RSF 345 twice, dry gravel, 15 / 25 °C, plan 8,6 | hard | 7 / 6, 14 / 11 | 7.5 / 5.9 |
+| | soft (tread to 79 °C) | 13 / 9, 26 / 17 | 13.3 / 8.9 |
+| RSF 345 three times, 32 / 54 °C (the second taken as the first) | soft (to 101 °C) | 16 / 10, 32 / 20, 49 / 30 | 16.7 / 10.2 |
+| the same, once | hard (to 101 °C) | 7 / 6 | 7.5 / 5.9 |
+| RSF 345 once, wet gravel, plan 8,6 | hard | 8 / 7 | 8.5 / 7.5 |
+| | soft | 12 / 10 | 12.2 / 10.4 |
+| RSF 179, 504, 179 (23.5 km), tarmac, 32 / 54 °C, plan 10,8 | medium | 2.5 / 1.4, 4 / 2, 6 / 3 | 5.4 / 3.0 |
+| RSF 179 once, 15 / 33 °C | soft (to 73 °C) | 4 / 2 | 8.8 / 4.5 |
+| RSF 179 once, 32 / 54 °C | soft (to 87 °C) | 4.5 / 2 | 9.9 / 4.6 |
+
+A person at twice the autopilot's work: over 60 km without a service a front tyre is about 45 % worn on the hard gravel type, 80 % on the soft
+and on a hot day all of it: 2, 6 and 10 % of its grip (estimated from both tables).
+
+- **Results to 0.1.32** (1.9e-10 on every type), Fiesta Rally2 on the physical autopilot (`--physics physical`), per tyre front left / right, rear left / right,
   % of the tread worn, and its tread °C at the end; NGP's at its own finish beside it as a cross-check only:
 
 | Run | Distance | Ours worn % (per 20 km) | Ours tread °C | NGP worn % (tread °C) |
@@ -317,44 +456,38 @@ stays at its depth for the heat capacities (no feedback) and, by default, for th
   the wear is set by the gravel and the tarmac follows from the same coefficient: about 5 % per 20 km at 0.5 g, 8-15 % at a
   person's pace, against 13.5 % on Sardinia's gravel: the right order, not validated (no tarmac figure). NGP's wear is a
   third of a percent to three quarters over a stage (its own scale, no source): the cross-check says nothing about ours.
-  Wet-road and snow wear are the same law (not run; the lower friction lowers the slip power).
 - **Not counting twice**: the catalogue's levels and stiffnesses stand for a new tread (`SOURCES.md`: "wear: none, a new
-  tread"), so the tyre starts at depth 1 and a new tyre (restart, service: `Tyre::renew`, from `Physical::place`) is exactly
+  tread"), so the tyre starts at depth 1 and a new tyre (a service, a quick rally) is exactly
   the catalogue's.
-- **HUD** (TYR1, `Physical::tyres`, `tyre_views`): the HUD's tyres part read the parked NGP car's record, so it never changed.
-  It now reads ours. NGP's displayed temperature is the one its grip follows (0.6 of the contact sector's surface and 0.4 of
+- **HUD** (CAR1's `car::Tyre`, from `Car::tread_reports`): NGP's displayed temperature is the one its grip follows (0.6 of the contact sector's surface and 0.4 of
   the tread, its tyre step's weights; its sector surface ends within 2 K of its tread on RSF 345 and 504, above).
   Ours follows the tread node alone (`Tread::grip_temperature`, the makers' windows are tread probe readings), so both
   record temperatures carry the tread's: the HUD shows what the grip reads. The skin would swing 30 to 150 °C in
   a stage and sit at 32 °C at a finish after a braking zone. The record's grip is our factor, its optimum the middle of the
-  compound's window (the HUD's cold / hot side), its wear the share worn. Options for the feed: (a) fill NGP's tyre layout
-  in the memory image (nothing of ours there, `layout.rs` is NGP's), (b) a new record, (c) fill the existing TYR1 record from
-  our tyre: (c) chosen, as the physical car already replaces the other records (`Picture::with_physical`); no HUD, record or
-  viewer change.
-- **Grip effect of wear: none** (the switch `tread::GRIP_FROM_WEAR` is removed, 2026-12-18; audit and evidence in `notes/physical-damage.md` "Phase 5"). The
-  brush's wear terms (slip stiffness 2.6/(d + 1.6), the dry gain +10 % peak μ at 60 % worn, the wet partial hydroplaning) are a passenger summer tyre's
-  rig table plus TRR 621; on a rally tyre the sign of the dry effect is not known and none is measured on loose ground, over a stage they are 2 % of
-  dry grip and 6 % of stiffness at most, and the wet term is nil under half worn. To put them back: `EvalInput::tread_remaining` takes `1 - worn_share`
-  in `wheel.rs`. Evidence needed first: a measured rally or race tyre's friction or stage time against tread depth or distance, per surface.
+  compound's window (the HUD's cold / hot side), its wear the share worn. It is filled in
+  `physical/state.rs`.
 
 ## Sliding level (2026-12-20)
 
-- Formula (`brush.rs` `mu_axis`, `friction_at`): μ(v_s) = [μ_k·kr + (μ_s·sr − μ_k·kr)·exp(−(v_s/7)^e)]·exp(−0.008 v_s)
-  · (Fz/Fz0)^(n−1), with sr = surface static / `surface_static`, kr = surface kinetic / `surface_kinetic` (times the
-  class factor, 1.0 on tarmac), e 3 (longitudinal) or 1.25 (lateral). A locked wheel slides at v_s = vehicle speed
-  (longitudinal e 3). The lateral full slide is μ_y(0) − 0.65 (μ_y(0) − μ_y(v_s)). A rolling tyre above 16.7 m/s takes
-  v_s scaled by 16.7 / v_r. The constants 7 m/s, 3, 0.8 (μ_C/μ_S) and 0.008 are fitted to TRL PPR496 in the brush, not
+- Formula (`brush.rs` `mu_axis`, `friction_at`): μ = [μ_k + (μ_s − μ_k)·s]·exp(−0.008 v_s)
+  · `load_factor` ((Fz/Fz0)^(n−1), straight on below Fz0): μ_s and μ_k are the grip row's `side` or `brake` and its `locked`, at the
+  material's friction. The static share s is exp(−(v_s/7)³) braking and, since 0.1.47,
+  exp(−(sin α / `slide_slip`)²) sideways (`lateral_static_share`; wet 0.6 of the lead). `slide_slip` is a dry and a
+  wet value: 0.3 and 0.5 on the two dry tarmac types, 0.2 and 0.5 on the others, 0.3 and 0.75 on the Classic set.
+  A locked wheel slides at v_s = vehicle speed; a rolling tyre above 16.7 m/s takes v_s scaled by 16.7 / v_r. The constants 7 m/s, 3, 0.8 (μ_C/μ_S) and 0.008 are fitted to TRL PPR496 in the brush, not
   to the catalogue.
+- `side` is above `brake` on tarmac (0.1.47) so the fall, which starts under the peak, leaves the dry side peak where it was;
+  one `locked` serves both axes, so a tyre slid sideways grips as a locked one.
 - Physical 0.1.16 uses `Tyre::kinetic_level` on hard ground. On pad tag 37 the tyre gets
   1.30 × 0.95 / 1.15 = 1.074 kinetic. The old diagnostic fed it the material's raw 1.04.
-  `cargo test -p rerbr-tyre-model --test sliding_level -- --ignored --nocapture` measures the reference
+  `cargo test -p rerbr-tyre-model --test all sliding_level -- --ignored --nocapture` measures the reference
   size at 4 kN and fixed reference temperature, with the same mapping as the car.
-- At 32 / 64 / 100 km/h the pad's locked μ_x is 1.027 / 0.932 / 0.860. Locked over peak is
-  0.797 / 0.729 / 0.674 vs [TRL PPR496](https://www.trl.co.uk/publications/ppr496) dry road-tyre
-  bands 0.73–0.82 / 0.66–0.76 / 0.59–0.67. The last is just above the band. At 15 m/s, lateral
-  force over peak at 10.5° and 30° rolling is 0.992 and 0.924, sideways locked 0.864.
-- Dry Fiesta probe (track 85, wheel 1, step 8000, static 1.290), physical reference size / NGP /
-  experimental. At 30° rolling and 15 m/s the ratios are 0.924 / 0.865 / 0.843. At 60 km/h
+- At 32 / 64 / 100 km/h the pad's locked μ_x is 1.132 / 1.029 / 0.950. Locked over peak is
+  0.807 / 0.741 / 0.685 vs [TRL PPR496](https://www.trl.co.uk/publications/ppr496) dry road-tyre
+  bands 0.73–0.82 / 0.66–0.76 / 0.59–0.67. The last is 0.015 above the band. At 15 m/s, lateral
+  force over peak at 10.5° and 30° rolling is 0.978 and 0.831, sideways locked 0.772.
+- Dry Fiesta probe (0.1.16, track 85, wheel 1, step 8000, static 1.290), physical reference size / NGP /
+  experimental. At 60 km/h
   and 4.8 kN, 6 / 1 / 9 of the ten `tarmac-brake-in-turn-*` and `tarmac-slide-direction-*` bands
   in `data/tyre-targets.csv` hold (5 / 1 / 9 at the scorecard's 15 m/s). At 5° and half peak
   straight braking the tyres retain 94 / 83 / 91% of their lateral force vs 89 ± 3% measured.
@@ -362,13 +495,52 @@ stays at its depth for the heat capacities (no feedback) and, by default, for th
   The ratios constrain the shape, with no direct rally calibration. See
   [the car comparison](physical-car-validation.md#dry-tyre-force-direction-under-braking-0116).
 
+## The Classic set (2026-12-26)
+
+The table records the initial comparison, before the snow change in 0.1.49.
+See [locked outcomes](../data/physics-outcomes.csv) for the current peaks.
+
+A second set of tyres beside today's (Pro), like the rally tyres of the 1970s and 80s, for any car (`Type::set`, `catalogue::of`).
+Each is its Pro tyre with less grip, softer and gentler past the peak; one compound a surface, so kinds 0 and 1, and 3 to 5, run one tyre.
+
+| Type | Kinds | Grip over the Pro tyre's | Peak side grip |
+| --- | --- | --- | --- |
+| `classic-tarmac` | 0, 1 | 0.85 | 1.16 dry, 0.85 wet |
+| `classic-wet` | 2 | 0.90 | 0.99 wet |
+| `classic-gravel` | 3, 4, 5 | 0.90 | 0.89 firm, 0.87 deepest, 0.73 wet |
+| `classic-snow` (rally studs) | 6 | 0.95 | 0.70 packed snow, 0.72 ice |
+
+- The levels are the owner's (2026-12-26). **No period rally tyre has a published grip test.** Dry tarmac rests on two
+  semi-slick tests on different cars, 1.11 g (2005) against 1.30 (2026); two 1960s race cars' logs, at the same slip
+  angle, put it right for one and about 15 % high for the other ([gt86-replay.md](gt86-replay.md)); the rest are estimates. Values and grades:
+  `data/tyres/SOURCES.md` "The Classic set".
+- Check: `the_classic_tyres_hold_their_share_of_the_pro_ones` (`rerbr-car-physics`, `tyre_ranges.rs`).
+- A profile of its own (`--physics physical-classic`, `PHYSICAL_CLASSIC`) on the physical car's version, so records, ghosts, times,
+  replays and championships are kept apart with nothing else to tell them. The launcher's Tyre set picks it for the car and keeps
+  a pick that differs from the car's own (`classic_cars`, `pro_cars`); a season keeps the set it started on, and the school always drives Pro. Championship rivals' pace takes no account of it.
+
+- **A car's own set** (owner, 2026-12-26) is `car.json`'s `tyre_set`, Pro without one: the period's tyres for an old car, by hand, not by its
+  year (the Volvo 242 of the Volvo Original Cup is an 80s car whose class runs today). Classic: the Alpine A110, Lancia 037, Peugeot
+  205 T16 E2 and Golf II GTI 16V. Every installed car is on Pro.
+
+Pads, warm tyres, Pro → Classic (`--car-tests --ct-tyre catalogue|classic`):
+
+| Fiesta Rally2 | Tarmac | Gravel | Snow |
+| --- | --- | --- | --- |
+| Threshold stop from 100 km/h | 29.4 → 33.9 m | 46.9 → 51.8 m | 56.8 → 60.8 m |
+| Steering ramp peak | 1.27 → 1.10 g | 0.83 → 0.76 g | 0.66 → 0.63 g |
+| Body slip at the peak | 2.3 → 3.0° | 3.2 → 3.9° | 5.0 → 6.7° |
+
+The cars that tip over on Pro's tarmac ramp stay flat: Escort Mk II Grp4 1.07 g, Trabant P 800 RS 1.05, Wartburg 353 1.05,
+and none lifts both inside wheels (nor does the Lada VFTS, 1.05, which does on Pro).
+
 ## Slip stiffness and relaxation (2026-12-16)
 
 The catalogue's turn-in values come from published data, not from NGP (`crates/rerbr-tyre-model/tests/slip_stiffness.rs` prints them).
 
 | Quantity | Value | Evidence | Grade |
 |---|---|---|---|
-| Cα/Fz at fz0 (nominal `c_alpha`) | 22.9 per rad (was 21.25); at 4 kN the secant at 1° reads 20.3 (was 19.0) | `tyre-model.md` "Racing slick on a car: lateral" (front 30-32 /rad) and the radial rows (34, slicks 31-39); a treaded rally tyre sits between, so the brush's earlier 22.9 stands | G (bracketed by published rows, no measured rally tyre) |
+| Cα/Fz at fz0 (nominal `c_alpha`) | 22.9 per rad (was 21.25); at 4 kN the secant at 1° reads 20.3 (was 19.0) | `tyre-evidence.md` "Racing slick on a car: lateral" (front 30-32 /rad) and the radial rows (34, slicks 31-39); a treaded rally tyre sits between, so the brush's earlier 22.9 stands | G (bracketed by published rows, no measured rally tyre) |
 | Cα load exponent | 0.6 kept (`M_CY`) | Goodyear sets 0.47 and 0.69; the slick's front axle 0.9 is confounded with speed; sources leave it open | G |
 | Cx/Cy at fz0 | 1.4 (was 1.54), `catalogue::CX_OVER_CY` | mean of the MF and TMeasy sets' 1.62 and 1.15; gives Kx/Fz 32 at Cα/Fz 22.9, inside the slick's 29-36 | D |
 | σ/R | 1.5 kept (σ = 0.48 m nominal; carcass stiffness follows Cα, so σ does not move with it); measured settling 0.38 m at 4 kN, 15 m/s | MF sets 1.01 / 1.84 (mean 1.43); car tyre bench 0.3-0.9 m | G, inside the band |
@@ -379,7 +551,11 @@ Left open: the bench's speed dependence, σ_y = -0.14 + 0.021 V + 1.9e-4 Fz - 1.
 
 ## Pressure (2026-12-17, `phys-tyre-pressure`)
 
-`Type::build_at(size, Some(p_kpa))` moves a type's tyre to a running pressure (a setup's value as NGP reads it: no gas law, no rise with temperature); `build` and `None` are the type's reference, bit-identical to before (test). MF 6.1 example set's pressure terms (`crates/rerbr-tyre-model/src/pressure.rs`, values, cross-check sets and grades per term in `data/tyres/SOURCES.md` "Running pressure"): half length ∝ 1/p, k_z `1 + 0.88 dpi`, Cα the load-dependent PPY1/PPY2 form read at the brush's fz0, Kx `1 - 0.87 dpi + 0.70 dpi²`, c_y `1 + 0.70 dpi`, the peak frictions held (the three sets disagree in sign; Goodyear no clear trend); `dpi` held to ±0.5. Tarmac dry, 4 kN, 1.6 → 2.8 bar (lab: `cargo test -p rerbr-tyre-model --test pressure -- --ignored --nocapture lab_sweep`): Cα/Fz 23.9 → 17.9, Kx/Fz 36.3 → 24.0, peak μ_y 1.120 → 1.108 (the patch alone), half length 96 → 55 mm, k_z 278 → 454 kN/m, σ_y 0.72 → 0.35 m. +0.5 bar from 2.2: Cα -10 %, Kx -16 %, c_y +16 %, σ -22 %, peak μ_y -0.5 %, k_z +20 %, half length -18 %. Soil: the loose tyre keeps its slip stiffnesses and levels (no pressure data on soil; the vertical and lateral carcass stiffness move). Not in: the longitudinal carcass (`brush::carcass_x` is a constant, +4.2 % per PCFX3 would need a compound field), the Goodyear rise of Cα past ~150 % of nominal load. Wired (2026-12-18): the spec's `corners.<w>.tyre_pressure` (Pa) reaches `build_at` per wheel in `car_tests::catalogue_tyres` and the handling probe, and NGP's `Tyre<w> Pressure` keys fill it (`notes/physical-setup.md` gap 2); the gravel and snow types' reference pressures are 220 / 220 / 230 kPa (G: gravel inside the real hot range and at the packs' median, snow a studded tyre's hot pressure, the packs' 280 above it; a gravel patch at the reference is 27 % shorter than at the old 160, a snow patch 48 % shorter than at 120), tarmac 220 / 200 stay.
+`Type::build_at(size, Some(p_kpa))` moves a type's tyre to a running pressure (a setup's value as NGP reads it: no gas law, no rise with temperature); `build` and `None` are the type's reference, bit-identical to before (test). MF 6.1 example set's pressure terms (`crates/rerbr-tyre-model/src/pressure.rs`, values, cross-check sets and grades per term in `data/tyres/SOURCES.md` "Running pressure"): half length ∝ 1/p, k_z `1 + 0.88 dpi`, Cα the load-dependent PPY1/PPY2 form read at the brush's fz0, Kx `1 - 0.87 dpi + 0.70 dpi²`, c_y `1 + 0.70 dpi`, the peak frictions held (the three sets disagree in sign; Goodyear no clear trend); `dpi` held to ±0.5. Tarmac dry, 4 kN, 1.6 → 2.8 bar (lab: `cargo test -p rerbr-tyre-model --test all pressure -- --ignored --nocapture lab_sweep`): Cα/Fz 23.9 → 17.9, Kx/Fz 36.3 → 24.0, peak μ_y 1.120 → 1.108 (the patch alone), half length 96 → 55 mm, k_z 278 → 454 kN/m, σ_y 0.72 → 0.35 m. +0.5 bar from 2.2: Cα -10 %, Kx -16 %, c_y +16 %, σ -22 %, peak μ_y -0.5 %, k_z +20 %, half length -18 %. Soil: the loose tyre keeps its slip stiffnesses and levels (no pressure data on soil; the vertical and lateral carcass stiffness move). Not in: the longitudinal carcass (`brush::carcass_x` is a constant, +4.2 % per PCFX3 would need a compound field), the Goodyear rise of Cα past ~150 % of nominal load. Wired (2026-12-18): the spec's `corners.<w>.tyre_pressure` (Pa) reaches `build_at` per wheel in `car_tests::catalogue_tyres` and the handling probe, and NGP's `Tyre<w> Pressure` keys fill it (`notes/physical-setup.md` gap 2); the gravel and snow types' reference pressures are 220 / 220 / 230 kPa (G: gravel inside the real hot range and at the packs' median, snow a studded tyre's hot pressure, the packs' 280 above it; a gravel patch at the reference is 27 % shorter than at the old 160, a snow patch 48 % shorter than at 120), tarmac 220 / 200 stay.
+
+- Since 0.1.47 the cornering stiffness's factor is read at the wheel's load (`pressure::cornering_at_load`), not at `fz0` alone: 150
+  against 220 kPa gives 1.25 / 1.12 / 0.99 at 4 / 6 / 8 kN, so a soft tyre no longer turns in sharper under a loaded
+  outer wheel. The rolling resistance follows MF's `(p/p0)^-0.4`: +17 % at 150 kPa.
 
 ## Open
 
@@ -389,6 +565,13 @@ Left open: the bench's speed dependence, σ_y = -0.14 + 0.021 V + 1.9e-4 Fz - 1.
   9.3 m/s², 33.3 against 41.4 m). The default compound's kinetic level is 0.95 over a 0.95 calibration surface, so
   a locked or slipping tread keeps the surface's whole kinetic level (1.04 on the pad); `brush-ngp`'s solved kinetic
   level is 0.81 of it (0.84). Carried unchanged (decision 7), not fitted to NGP.
+- Gravel grip after minutes of driving (0.1.21): resolved in the thermal follow-up — the temperature factor
+  applied to the whole loose force including soil shear; it now applies only to the rubber share, and the
+  surface/rolling heat inputs take the soil's share out, so the ramp peak no longer fades with tread temperature
+  (Fiesta 0.908, Lancer 0.890 fresh or dutied; `notes/physical-car-validation.md` "Gravel heating and temperature
+  grip (0.1.21 follow-up)"). Pirelli's K6/K4 windows are tread-probe temperatures (the sheet's "Tread
+  temperatures" heading), so the type windows stand; the soft-on-dry design-wetness −2.4 % was a grade-G user
+  decision (direction sourced, magnitude not); gone in 0.1.33 with the wear ("Tyre wear" above).
 - Road and rallycross types are later (snow and the studded tyre on ice: `notes/physical-car.md` "Snow").
 
 ## Sources

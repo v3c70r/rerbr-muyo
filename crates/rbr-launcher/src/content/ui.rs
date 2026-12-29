@@ -8,6 +8,7 @@ use egui::{Align, Color32, Layout, RichText};
 use super::kind::{skin, Known};
 use super::{Goto, Outcome, Refresh};
 use crate::car_skins;
+use crate::car_sounds::{self, SoundFile};
 use crate::catalog::Origin;
 use crate::job::{self, Job};
 use crate::kit;
@@ -29,6 +30,12 @@ pub struct Add {
     pub toast: Option<Toast>,
     /// The owned voice packs when the run started: a new one becomes the co-driver in use.
     voices_before: Vec<String>,
+    /// The sounds whose car the player is asked for, the first one's dialog open, and the cars picked so far.
+    asking: Vec<SoundFile>,
+    picked: Vec<(SoundFile, car_sounds::Target)>,
+    search: String,
+    /// Outcomes of the import that asked, shown again with the picked sounds'.
+    kept: Vec<Outcome>,
 }
 
 impl Add {
@@ -50,7 +57,7 @@ impl Form {
         }
         let home = self.here();
         let numbers = self.catalog.maps.iter().chain(&self.catalog.unlisted).map(|m| m.number).collect();
-        let known = Known { numbers, cars: self.skin_targets(), packs: self.pack_folders() };
+        let known = Known { numbers, cars: self.skin_targets(), sounds: self.sound_targets() };
         self.start_run(move |report, cancel| super::run(&home, &known, &paths, report, cancel));
     }
 
@@ -73,26 +80,14 @@ impl Form {
         self.content.job = Some(Job::start(move |report, cancel| Ok(work(report, cancel))));
     }
 
-    /// Makes `outcomes` the last import; on any page but Import, a toast says them too.
+    /// Makes `outcomes` the last import; on any page but Import, a toast says them too. The first start's steps show what
+    /// was added themselves: there it says only what was not, and has no link away.
     fn show_import(&mut self, outcomes: Vec<Outcome>) {
-        self.content.toast = (self.page != Page::Import)
-            .then(|| Toast { lines: outcomes.iter().map(|o| (o.ok(), o.line())).collect(), import: true });
+        let first = self.page.first_start();
+        let lines: Vec<_> = outcomes.iter().filter(|o| !(first && o.ok())).map(|o| (o.ok(), o.line())).collect();
+        self.content.toast =
+            (self.page != Page::Import && !lines.is_empty()).then_some(Toast { lines, import: !first });
         self.content.notice = outcomes;
-    }
-
-    /// The folders of the NGP physics packs listed (RallySimFans' and the added cars'): what an Assetto Corsa car's
-    /// physics is learnt from.
-    fn pack_folders(&self) -> Vec<PathBuf> {
-        let mut folders: Vec<PathBuf> = Vec::new();
-        for car in &self.catalog.cars {
-            if let crate::catalog::Physics::Pack(path) = &car.physics {
-                let folder = path.parent().map(PathBuf::from).unwrap_or_default();
-                if !folders.contains(&folder) {
-                    folders.push(folder);
-                }
-            }
-        }
-        folders
     }
 
     /// The cars a skin can dress, one per key.
@@ -116,6 +111,80 @@ impl Form {
         targets
     }
 
+    /// The cars a sound can be for, one per key.
+    fn sound_targets(&self) -> Vec<car_sounds::Target> {
+        let mut targets: Vec<car_sounds::Target> = Vec::new();
+        for target in self.catalog.cars.iter().filter_map(car_sounds::Target::of) {
+            if !targets.iter().any(|t| t.key == target.key) {
+                targets.push(target);
+            }
+        }
+        targets
+    }
+
+    /// The dialog that asks which car each sound of [`Add::asking`] is for, the likeliest cars first; when all are
+    /// answered, the picked ones are imported.
+    fn sound_car_modal(&mut self, ctx: &egui::Context) {
+        let Some(sound) = self.content.asking.first().cloned() else { return };
+        let mut targets = self.sound_targets();
+        car_sounds::likeliest(&sound, &mut targets);
+        let left = self.content.asking.len();
+        let title = match left {
+            1 => "Which car is this sound for?".to_owned(),
+            n => format!("Which car is this sound for? ({n} left)"),
+        };
+        let query = self.content.search.to_lowercase();
+        let (mut car, mut skip) = (None, false);
+        let search = &mut self.content.search;
+        let closed = kit::modal(
+            ctx,
+            "sound car",
+            &title,
+            Some(&format!("{}. It becomes the car's default sound.", sound.name())),
+            |ui| {
+                let edit = egui::TextEdit::singleline(search).hint_text("Search car");
+                ui.add_sized([210.0, 28.0], edit.margin(egui::Margin::symmetric(11, 6)));
+                ui.add_space(10.0);
+                let title = |t: &car_sounds::Target| t.title.to_lowercase();
+                targets.retain(|t| query.split_whitespace().all(|w| title(t).contains(w)));
+                if targets.is_empty() {
+                    ui.label(RichText::new("No car matches.").color(TEXT_2));
+                    return;
+                }
+                kit::panel(ui, |rows| {
+                    for target in &targets {
+                        if rows.row(&target.title, |ui| ui.button("Use for this car").clicked()) {
+                            car = Some(target.clone());
+                        }
+                    }
+                });
+            },
+            |ui| skip = ui.button("Skip").clicked(),
+        )
+        .closed();
+        if car.is_some() || skip || closed {
+            self.sound_answered(sound, car, closed);
+        }
+    }
+
+    /// Takes the answer for the first sound asked about (none: skipped; `closed`: the rest too) and imports the picked
+    /// ones after the last.
+    fn sound_answered(&mut self, sound: SoundFile, car: Option<car_sounds::Target>, closed: bool) {
+        self.content.search.clear();
+        // Closing answers none of the rest; their notices still offer the choice.
+        let answered = if closed { self.content.asking.len() } else { 1 };
+        self.content.asking.drain(..answered);
+        self.content.picked.extend(car.map(|car| (sound, car)));
+        if self.content.asking.is_empty() && !self.content.picked.is_empty() {
+            let picked = std::mem::take(&mut self.content.picked);
+            let mut kept = std::mem::take(&mut self.content.notice);
+            kept.retain(|o| !matches!(&o.goto, Some(Goto::Sound(s)) if picked.iter().any(|(p, _)| p == s)));
+            let home = self.here();
+            self.start_run(move |report, cancel| car_sounds::import_picked(&home, &picked, report, cancel));
+            self.content.kept = kept;
+        }
+    }
+
     /// Reads again what a finished run changed.
     fn content_done(&mut self, outcomes: Vec<Outcome>) {
         let touched = |r: Refresh| outcomes.iter().any(|o| o.refresh == r);
@@ -126,7 +195,7 @@ impl Form {
             let voices = std::mem::take(&mut self.content.voices_before);
             let new = self.owned_voices.iter().find(|p| p.problem.is_none() && !voices.contains(&p.name));
             if let Some(name) = new.map(|p| p.name.clone()).filter(|_| added(Refresh::Codriver)) {
-                (self.codriver, self.codriver_pack, self.codriver_voice) = (true, Some(name), None);
+                (self.codriver.on, self.codriver.pack, self.codriver.voice) = (true, Some(name), None);
             }
         }
         if touched(Refresh::Cars) {
@@ -148,7 +217,9 @@ impl Form {
             let to = self.here().join(crate::ngp_install::KEPT);
             self.ngp_dll.path = to.join("NGP.dll").display().to_string();
             self.ngp_physics = to.join("physics.rbz").display().to_string();
-            self.save();
+            self.reload = true;
+        }
+        if added(Refresh::Packs) {
             self.reload = true;
         }
         let disc = outcomes.iter().find_map(|o| match &o.goto {
@@ -159,7 +230,13 @@ impl Form {
             self.sources_ui.offer(disc);
             self.page = Page::Settings;
         }
-        self.show_import(outcomes);
+        let sounds = outcomes.iter().filter_map(|o| match &o.goto {
+            Some(Goto::Sound(sound)) => Some(sound.clone()),
+            _ => None,
+        });
+        self.content.asking = sounds.collect();
+        let kept = std::mem::take(&mut self.content.kept);
+        self.show_import(kept.into_iter().chain(outcomes).collect());
     }
 
     /// Takes an Open link's way.
@@ -186,6 +263,7 @@ impl Form {
                     );
                 }
             }
+            Goto::Sound(sound) => self.content.asking = vec![sound.clone()],
             Goto::Disc(disc) => {
                 self.sources_ui.offer(disc.clone());
                 self.page = Page::Settings;
@@ -230,10 +308,12 @@ impl Form {
                     });
             });
         }
+        self.sound_car_modal(ctx);
         if self.page == Page::Import {
             self.content.toast = None;
         }
-        let Some(toast) = &self.content.toast else { return };
+        // Not over the dialog that asks the same.
+        let Some(toast) = self.content.toast.as_ref().filter(|_| self.content.asking.is_empty()) else { return };
         let mut to_import = false;
         let closed = kit::toast(ctx, "content toast", |ui| {
             for (ok, text) in toast.lines.iter().take(TOAST_LINES) {
@@ -275,7 +355,8 @@ impl Form {
         let title = if drop { "Drop files or folders here" } else { "Add files or folders" };
         zone.label(RichText::new(title).size(15.0).family(semibold()).color(TEXT));
         zone.add_space(2.0);
-        let what = "Stages, Assetto Corsa tracks, cars, skins, co-drivers, pace notes, NGP or the game disc";
+        let what =
+            "Stages, Assetto Corsa tracks, cars, car sounds, skins, co-drivers, pace notes, NGP or the game disc";
         zone.label(RichText::new(what).color(TEXT_2));
         zone.add_space(2.0);
         zone.label(RichText::new("As .zip, .7z, .rar, folders or RBR Czech .exe installers").size(12.0).color(TEXT_3));
@@ -299,7 +380,7 @@ impl Form {
                 .add_enabled(idle, button("Choose files…").min_size(size))
                 .on_hover_text(
                     "Choose downloads: stages (BTB, classic, RBR Czech .exe installers), Assetto Corsa tracks, NGP \
-                     car packs, car skins, co-drivers, pace notes or NGP. ReRBR works out what each is and adds \
+                     car packs, car sounds, car skins, co-drivers, pace notes or NGP. ReRBR works out what each is and adds \
                      it; the downloads are not changed.",
                 )
                 .clicked();
@@ -330,8 +411,7 @@ impl Form {
     pub fn supported_ui(&self, ui: &mut egui::Ui) {
         kit::group_label(ui, "What you can add", None);
         kit::panel(ui, |rows| {
-            let ac_cars = super::kind::ac_car::enabled();
-            for (kind, what) in super::SUPPORTED.iter().filter(|(k, _)| ac_cars || *k != "Assetto Corsa cars") {
+            for (kind, what) in super::SUPPORTED {
                 rows.sized(32.0, |ui| {
                     // The kinds in a column of their own, the same width on every row.
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(160.0, 18.0), egui::Sense::hover());
@@ -428,7 +508,7 @@ mod tests {
         let added = form.catalog.maps.last().and_then(|m| m.btb()).map(|b| b.name.clone());
         assert_eq!(added.as_deref(), Some("Autio I Gravel"));
         assert!(form.owned_voices.iter().any(|p| p.name == "Janne Laahanen V3"));
-        assert_eq!(form.codriver_pack.as_deref(), Some("Janne Laahanen V3"));
+        assert_eq!(form.codriver.pack.as_deref(), Some("Janne Laahanen V3"));
         // The stage is Stages': Open goes to it.
         form.content_goto(&Goto::Stage("Autio I Gravel".into()));
         assert_eq!(form.page, Page::Stages);
@@ -475,7 +555,7 @@ mod tests {
             Outcome::failed(
                 "Ford Fiesta - Model.7z",
                 "NGP car",
-                "this is a car model/sound; add it together with its NGP Physics zip",
+                "this is a car model; add it together with its NGP Physics zip",
             ),
         ];
         crate::capture::shot(&shots.join("notice.png"), |ctx| settings_page(ctx, &mut form)).unwrap();
@@ -519,6 +599,69 @@ mod tests {
         let goto = form.content.notice[0].goto.clone().unwrap();
         form.content_goto(&goto);
         assert_eq!((form.page, form.cars_page.browser.highlighted()), (Page::Cars, Some(at)));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Sound downloads (`RBR_FMOD_BANKS`, a folder of them) dropped on a loaded launcher ask for their cars, one dialog
+    /// each, drawn to `RBR_SCREENSHOTS/sounds`; the one picked is what its car launches with, the one skipped still
+    /// offers the choice. Needs `RBR_DATA`, `RBR_PATCH` and `RBR_NGP_PHYSICS`.
+    #[test]
+    fn a_dropped_sound_asks_for_its_car() {
+        let Some(sounds) = env("RBR_FMOD_BANKS") else {
+            eprintln!("skipping: RBR_FMOD_BANKS not set");
+            return;
+        };
+        let root = crate::test_dir("content-sound-form");
+        let home = root.join("home");
+        let Some(mut form) = launcher(&home, None) else { return };
+        let pack = |name: &str| crate::catalog::Car {
+            name: name.into(),
+            physics: crate::catalog::Physics::Pack(name.into()),
+            key: crate::catalog::pack_key(name),
+            ..Default::default()
+        };
+        let cars = ["Skoda Fabia S2000", "Mitsubishi Lancer Evo II Group A", "Hyundai Coupe Kit", "BMW 2002"];
+        form.catalog.cars.extend(cars.map(pack));
+        let mut items: Vec<PathBuf> = fs::read_dir(sounds).unwrap().map(|e| e.unwrap().path()).collect();
+        items.sort();
+        form.add_content(items.into_iter().filter(|p| p.to_string_lossy().contains('_')).take(2).collect());
+        finish(&mut form);
+        assert_eq!(form.content.asking.len(), 2, "{:?}", form.content.notice);
+        let modal = |form: &mut Form, name: &str| {
+            let Some(shots) = env("RBR_SCREENSHOTS") else { return };
+            crate::capture::draw(|ctx| form.content_notice(ctx)).unwrap();
+            let shot = Path::new(&shots).join("sounds").join(name);
+            crate::capture::shot(&shot, |ctx| {
+                crate::theme::apply(ctx);
+                form.content_notice(ctx)
+            })
+            .unwrap();
+        };
+        modal(&mut form, "which-car.png");
+        let (first, second) = (form.content.asking[0].clone(), form.content.asking[1].clone());
+        let target = form.sound_targets().into_iter().find(|t| t.title == "BMW 2002").unwrap();
+        form.sound_answered(first.clone(), Some(target), false);
+        assert!(!form.content.busy(), "the second is still asked");
+        form.sound_answered(second.clone(), None, false);
+        finish(&mut form);
+        let lines: Vec<String> = form.content.notice.iter().map(Outcome::line).collect();
+        assert_eq!(
+            lines,
+            [
+                format!("Choose the car that {} is for", second.name()),
+                format!("Added {} (car sound): the BMW 2002 plays it now", first.name()),
+            ]
+        );
+        assert!(form.content.asking.is_empty());
+        let sound = |name: &str| crate::catalog::with_player_sound(pack(name), &home, Path::new("")).car.bank;
+        assert!(sound("BMW 2002").is_some_and(|b| b.file_stem().is_some_and(|n| n.to_str() == Some(first.name()))));
+        assert_eq!(sound("Hyundai Coupe Kit"), None);
+        // The notice asks again, and closing answers nothing.
+        let goto = form.content.notice[0].goto.clone().unwrap();
+        form.content_goto(&goto);
+        assert_eq!(form.content.asking, std::slice::from_ref(&second));
+        form.sound_answered(second, None, true);
+        assert!(form.content.asking.is_empty() && !form.content.busy());
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -6,15 +6,42 @@
 
 use super::{bite_fraction, Step};
 use crate::brakes::wheel_brake_torque;
-use crate::driveline::axle_weights;
+use crate::defaults;
+use crate::driveline::carrier_speed;
 use crate::driveline::diff::Coupling;
+use rbr_car_spec::Layout;
+
+/// The torque a wheel folded into its arch rubs with, N m (G: about half of what its tyre can turn it with on tarmac, so the
+/// car limps on; on a loose surface or with little load on it the wheel stands).
+const ARCH_RUB: f32 = 500.0;
+
+/// The crank before the clutch takes its impulse: the speed its engine leaves it at, rad/s, and the torque that only
+/// resists its turning, N·m (a dead engine's: [`super::DriveState::step`]), which holds it where it stands.
+#[derive(Clone, Copy)]
+pub(super) struct Crank {
+    pub speed: f32,
+    pub drag: f32,
+}
 
 pub(super) struct Solution {
     pub spins: [f32; 4],
+    /// The speeds of the axle differentials' ends: the wheels', or a broken driveshaft's stub's.
+    pub ends: [f32; 4],
+    /// The crank's speed, rad/s, negative where the wheels turn it backwards.
     pub engine: f32,
     pub torque: f32,
     /// The work the brakes dissipated this step, J per wheel.
     pub brake_work: [f32; 4],
+    /// The mean torque the brakes took from the wheels, N m, positive from one rolling forward: what the calipers put on
+    /// their knuckles.
+    pub brake_torque: [f32; 4],
+}
+
+/// What one brake did over the step: the momentum it took from its wheel, N m s, and the work it dissipated, J.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Brake {
+    impulse: f64,
+    work: f64,
 }
 
 /// A friction constraint takes the impulse that cancels relative speed, up
@@ -65,7 +92,7 @@ fn mean_abs(opening: f64, post: f64) -> f64 {
     }
 }
 
-/// The work that impulse dissipates: the momentum it actually removes (the
+/// That impulse and the work it dissipates: the momentum it actually removes (the
 /// solved brake impulse) times the integrated speed from the wheel's actual
 /// opening spin to the spin it leaves. A wheel held at rest under a torque
 /// turns through no angle, so its brake dissipates nothing however large the
@@ -73,8 +100,9 @@ fn mean_abs(opening: f64, post: f64) -> f64 {
 /// energy; at a steady spin the work is the brake torque times speed times
 /// dt. (For a brake that stops its wheel and leaves it there, the linear
 /// opening-to-final path is the step's own account of the travel.)
-fn braked_work(p: f64, brake: f64, opening: f64, post: f64) -> f64 {
-    p.clamp(-brake, brake).abs() * mean_abs(opening, post)
+fn brake_done(p: f64, brake: f64, opening: f64, post: f64) -> Brake {
+    let impulse = p.clamp(-brake, brake);
+    Brake { impulse, work: impulse.abs() * mean_abs(opening, post) }
 }
 
 struct Axle {
@@ -82,52 +110,45 @@ struct Axle {
     opening: [f64; 2],
     inertia: [f64; 2],
     brake: [f64; 2],
-    // Carrier speed and drive impulse use the same weights (virtual work).
-    weights: [f64; 2],
     diff: Coupling,
 }
 
 impl Axle {
-    fn new(momentum: [f64; 2], opening: [f64; 2], inertia: [f64; 2], brake: [f64; 2], mask: usize) -> Self {
-        let weights = axle_weights(mask);
-        Self { momentum, opening, inertia, brake, weights, diff: Coupling::default() }
+    fn new(momentum: [f64; 2], opening: [f64; 2], inertia: [f64; 2], brake: [f64; 2]) -> Self {
+        Self { momentum, opening, inertia, brake, diff: Coupling::default() }
     }
 
-    fn speed(&self, w: [f64; 2]) -> f64 {
-        self.weights[0] * w[0] + self.weights[1] * w[1]
-    }
-
-    fn solve(&self, drive: f64) -> ([f64; 2], [f64; 2]) {
-        let left = self.momentum[0] + self.weights[0] * drive;
-        let right = self.momentum[1] + self.weights[1] * drive;
+    fn solve(&self, drive: f64) -> ([f64; 2], [Brake; 2]) {
+        let left = self.momentum[0] + 0.5 * drive;
+        let right = self.momentum[1] + 0.5 * drive;
         let at = |j| {
             let p = [left - j, right + j];
             let w = [braked(p[0], self.brake[0], self.inertia[0]), braked(p[1], self.brake[1], self.inertia[1])];
-            let work = [
-                braked_work(p[0], self.brake[0], self.opening[0], w[0]),
-                braked_work(p[1], self.brake[1], self.opening[1], w[1]),
+            let brakes = [
+                brake_done(p[0], self.brake[0], self.opening[0], w[0]),
+                brake_done(p[1], self.brake[1], self.opening[1], w[1]),
             ];
-            (w, work)
+            (w, brakes)
         };
         if self.diff.is_viscous() {
             // At this impulse both momenta have opposite signs or a brake holds them.
             let bound = left.abs().max(right.abs());
             return constrain(bound, |j| {
-                let (w, work) = at(j);
-                (w[0] - w[1] - self.diff.slip(j), (w, work))
+                let (w, brakes) = at(j);
+                (w[0] - w[1] - self.diff.slip(j), (w, brakes))
             })
             .1;
         }
         let limit = self.diff.limit(drive);
         if limit.is_finite() {
-            let (free, free_work) = at(0.0);
+            let (free, free_brakes) = at(0.0);
             let delta = free[0] - free[1];
             if limit == 0.0 || delta == 0.0 {
-                return (free, free_work);
+                return (free, free_brakes);
             }
-            let (sliding, sliding_work) = at(limit.copysign(delta));
+            let (sliding, sliding_brakes) = at(limit.copysign(delta));
             if (sliding[0] - sliding[1]) * delta > 0.0 {
-                return (sliding, sliding_work);
+                return (sliding, sliding_brakes);
             }
         }
         // The lock can equalise the speeds. Its internal impulse cancels in
@@ -137,13 +158,16 @@ impl Axle {
         // speed from its opening spin to the common spin.
         let (p, brake, inertia) = (left + right, self.brake[0] + self.brake[1], self.inertia[0] + self.inertia[1]);
         let post = braked(p, brake, inertia);
-        let applied = p.clamp(-brake, brake).abs();
-        let work = if brake > 0.0 {
-            std::array::from_fn(|i| applied * self.brake[i] / brake * mean_abs(self.opening[i], post))
+        let applied = p.clamp(-brake, brake);
+        let brakes = if brake > 0.0 {
+            std::array::from_fn(|i| {
+                let impulse = applied * self.brake[i] / brake;
+                Brake { impulse, work: impulse.abs() * mean_abs(self.opening[i], post) }
+            })
         } else {
-            [0.0; 2]
+            [Brake::default(); 2]
         };
-        ([post; 2], work)
+        ([post; 2], brakes)
     }
 }
 
@@ -156,14 +180,13 @@ struct Wheels {
 }
 
 impl Wheels {
-    fn new(p: [f64; 4], opening: [f64; 4], inertia: [f64; 4], brake: [f64; 4], mask: usize) -> Self {
+    fn new(p: [f64; 4], opening: [f64; 4], inertia: [f64; 4], brake: [f64; 4]) -> Self {
         let axle = |i: usize| {
             Axle::new(
                 [p[i], p[i + 1]],
                 [opening[i], opening[i + 1]],
                 [inertia[i], inertia[i + 1]],
                 [brake[i], brake[i + 1]],
-                mask >> i,
             )
         };
         Self {
@@ -174,22 +197,18 @@ impl Wheels {
         }
     }
 
-    fn solve(&self, shaft: f64, rear_share: f64) -> ([f64; 4], [f64; 4]) {
+    fn solve(&self, shaft: f64, rear_share: f64) -> ([f64; 4], [Brake; 4]) {
         let front = shaft * (1.0 - rear_share);
         let rear = shaft * rear_share;
-        let limit = if self.front.weights == [0.0; 2] || self.rear.weights == [0.0; 2] {
-            0.0
-        } else {
-            self.centre.limit(shaft).min(self.bound + shaft.abs())
-        };
+        let limit = self.centre.limit(shaft).min(self.bound + shaft.abs());
         let (_, out) = constrain(limit, |transfer| {
             let f = front - transfer;
             let r = rear + transfer;
-            let (a, wa) = self.front.solve(f);
-            let (b, wb) = self.rear.solve(r);
+            let (a, front) = self.front.solve(f);
+            let (b, rear) = self.rear.solve(r);
             (
-                self.front.speed(a) - self.rear.speed(b) - self.centre.slip(transfer),
-                ([a[0], a[1], b[0], b[1]], [wa[0], wa[1], wb[0], wb[1]]),
+                (0.5 * a[0] + 0.5 * a[1]) - (0.5 * b[0] + 0.5 * b[1]) - self.centre.slip(transfer),
+                ([a[0], a[1], b[0], b[1]], [front[0], front[1], rear[0], rear[1]]),
             )
         });
         out
@@ -197,64 +216,113 @@ impl Wheels {
 }
 
 impl Step<'_> {
-    fn wheels(&self) -> Wheels {
+    /// Wheel `i` before the drive: its momentum with the road's torque over the step, its inertia and the most impulse of
+    /// its brake.
+    fn wheel(&self, i: usize) -> [f64; 3] {
         let dt = f64::from(self.dt);
-        let inertia = self.wheel_inertias.map(f64::from);
-        let momentum = std::array::from_fn(|i| {
-            inertia[i] * f64::from(self.spins[i])
-                + dt * f64::from(self.rolling_moments[i] - self.radii[i] * self.forward_forces[i])
+        let inertia = f64::from(self.wheel_inertias[i]);
+        let momentum = inertia * f64::from(self.spins[i])
+            + dt * f64::from(self.rolling_moments[i] - self.radii[i] * self.forward_forces[i]);
+        let brake = wheel_brake_torque(i, self.pedals.brake, self.pedals.hand, self.brake_max[i], self.handbrake_rear);
+        [momentum, inertia, dt * f64::from(brake.max(if self.d.fx.rubs[i] { ARCH_RUB } else { 0.0 }))]
+    }
+
+    /// What the differentials turn: the wheels, or the stub of a broken driveshaft.
+    fn wheels(&self) -> Wheels {
+        let ends: [[f64; 3]; 4] = std::array::from_fn(|i| {
+            if self.d.stub(i) {
+                let inertia = f64::from(defaults::STUB_INERTIA + self.d.output_inertia());
+                [inertia * f64::from(self.ends[i]), inertia, 0.0]
+            } else {
+                self.wheel(i)
+            }
         });
-        let brake = std::array::from_fn(|i| {
-            dt * f64::from(
-                wheel_brake_torque(i, self.pedals.brake, self.pedals.hand, self.brake_max[i], self.handbrake_rear)
-                    .max(0.0),
-            )
-        });
-        let mask = self.path.mask;
-        let mut wheels = Wheels::new(momentum, self.spins.map(f64::from), inertia, brake, mask);
-        let live = self.d.live();
-        let speed = live.iter().map(|&i| (self.spins[i] * self.radii[i]).abs()).sum::<f32>() / live.len().max(1) as f32;
+        let [momentum, inertia, brake] = std::array::from_fn(|k| ends.map(|e| e[k]));
+        let mut wheels = Wheels::new(momentum, self.ends.map(f64::from), inertia, brake);
+        let live = self.d.live().count().max(1) as f32;
+        let speed = self.d.live().map(|i| (self.spins[i] * self.radii[i]).abs()).sum::<f32>() / live;
         let lock = |i| self.d.diff(i).coupling(self.pedals.throttle, self.pedals.brake, speed, self.dt);
-        if mask & 3 == 3 {
+        if self.d.layout != Layout::Rwd {
             wheels.front.diff = lock(1);
         }
-        if mask & 12 == 12 {
+        if self.d.layout != Layout::Fwd {
             wheels.rear.diff = lock(2);
         }
         let released = self.d.centre_release.is_some_and(|level| self.pedals.hand >= level);
-        if !released {
+        if self.d.layout == Layout::Awd && !released {
             wheels.centre = lock(0);
         }
         wheels
     }
 
-    pub(super) fn solve(&self, ratio: f32, engine_pred: f32, shift: f32) -> Solution {
+    /// The wheels under the clutch's impulse `j` through the gears, and the speed they turn the gearbox input at. The
+    /// gears lose torque on the side the power comes from: the wheels get the share `efficiency` of the crank's while
+    /// `j` drives the input the way it turns, and 1/`efficiency` of it where the wheels turn the input against it (the
+    /// overrun, a car rolling back on a slipping clutch). Between the two the gears' friction holds the input still.
+    fn geared(&self, wheels: &Wheels, ratio: f64, efficiency: f64, j: f64) -> (f64, ([f64; 4], [Brake; 4])) {
+        let at = |shaft: f64| {
+            let out = wheels.solve(shaft, self.rear);
+            (ratio * carrier_speed(self.rear, out.0), out)
+        };
+        let (driving, driven) = (j * ratio * efficiency, j * ratio / efficiency);
+        let opening = ratio * carrier_speed(self.rear, self.ends.map(f64::from));
+        // The side the opening speed says, first: it nearly always holds.
+        if j * opening < 0.0 {
+            let back = at(driven);
+            if j * back.0 <= 0.0 {
+                return back;
+            }
+        }
+        let forth = at(driving);
+        if j * forth.0 >= 0.0 {
+            return forth;
+        }
+        let back = at(driven);
+        if j * back.0 <= 0.0 {
+            return back;
+        }
+        constrain((driven - driving).abs(), |x| {
+            let held = at(driving + x * ratio.signum());
+            (-held.0, held)
+        })
+        .1
+    }
+
+    pub(super) fn solve(&self, ratio: f32, crank: Crank, shift: f32) -> Solution {
         let d = self.d;
         let wheels = self.wheels();
-        let engine = f64::from(engine_pred);
         let inv_engine = 1.0 / f64::from(d.engine_inertia);
+        let (free, drag) = (f64::from(crank.speed), f64::from(crank.drag) * f64::from(self.dt) * inv_engine);
+        // The crank after the clutch's impulse: its drag takes what speed is left, up to its own impulse.
+        let engine = |j: f64| {
+            let speed = free - j * inv_engine;
+            speed - speed.clamp(-drag, drag)
+        };
         let ratio = f64::from(ratio);
         let efficiency = f64::from(d.efficiency);
-        // A lost axle reduces the available torque. Normalise both the speed
-        // and impulse over the surviving paths, including on overrun.
         let capacity = if ratio == 0.0 || efficiency == 0.0 {
             0.0
         } else {
-            self.path.capacity
-                * f64::from(d.clutch_capacity * d.fx.clutch * shift * bite_fraction(self.control.clutch))
-                * f64::from(self.dt)
+            f64::from(d.clutch_capacity * d.fx.clutch * shift * bite_fraction(self.control.clutch)) * f64::from(self.dt)
         };
-        let (j, (spins, brake_work)) = constrain(capacity, |j| {
-            let shaft = if j < 0.0 { j * ratio / efficiency } else { j * ratio * efficiency };
-            let (w, work) = wheels.solve(shaft, self.path.rear);
-            let input = ratio * self.path.speed(w);
-            (engine - j * inv_engine - input, (w, work))
+        let (j, (ends, mut brakes)) = constrain(capacity, |j| {
+            let (input, out) = self.geared(&wheels, ratio, efficiency, j);
+            (engine(j) - input, out)
         });
+        // A wheel off its shaft turns under the road and its brake alone.
+        let mut spins = ends;
+        for i in (0..4).filter(|&i| d.stub(i)) {
+            let [momentum, inertia, brake] = self.wheel(i);
+            spins[i] = braked(momentum, brake, inertia);
+            brakes[i] = brake_done(momentum, brake, f64::from(self.spins[i]), spins[i]);
+        }
         Solution {
             spins: spins.map(|x| x as f32),
-            engine: (engine - j * inv_engine).max(0.0) as f32,
+            ends: ends.map(|x| x as f32),
+            engine: engine(j) as f32,
             torque: (j / f64::from(self.dt)) as f32,
-            brake_work: brake_work.map(|x| x.max(0.0) as f32),
+            brake_work: brakes.map(|b| b.work.max(0.0) as f32),
+            brake_torque: brakes.map(|b| (b.impulse / f64::from(self.dt)) as f32),
         }
     }
 }
@@ -268,7 +336,7 @@ mod tests {
     /// in one step (the equalising impulse is 5, the speeds' mean).
     fn coupled(d: &BuiltDiff, throttle: f32) -> [f32; 2] {
         // Offset the 7 N m s input in the opening momenta to isolate the coupling.
-        let mut axle = Axle::new([6.5, -3.5], [6.5, -3.5], [1.0; 2], [0.0; 2], 3);
+        let mut axle = Axle::new([6.5, -3.5], [6.5, -3.5], [1.0; 2], [0.0; 2]);
         axle.diff = d.coupling(throttle, 0.0, 0.0, 0.007);
         let (spins, _) = axle.solve(7.0);
         spins.map(|x| x as f32)
@@ -317,7 +385,7 @@ mod tests {
                 for dt in [1.0_f32 / 720.0, 0.007] {
                     let h = f64::from(dt);
                     let p = std::array::from_fn(|i| inertia[i] * opening[i] - h * load[i]);
-                    let mut wheels = Wheels::new(p, opening, inertia, [0.0; 4], 0b1111);
+                    let mut wheels = Wheels::new(p, opening, inertia, [0.0; 4]);
                     wheels.centre = centre.coupling(0.5, 0.0, 22.0, dt);
                     wheels.front.diff = front.coupling(0.5, 0.0, 22.0, dt);
                     wheels.rear.diff = rear.coupling(0.5, 0.0, 22.0, dt);
@@ -348,14 +416,15 @@ mod tests {
                 // closes the rear-to-front speed gap by j, hence the implicit solution.
                 let brake = 400.0 * dt64;
                 let gap = (w[2] - w[0] + brake) / (1.0 + 337.5 * dt64);
-                let mut wheels = Wheels::new(w, w, [1.0; 4], [brake, brake, 0.0, 0.0], 15);
+                let mut wheels = Wheels::new(w, w, [1.0; 4], [brake, brake, 0.0, 0.0]);
                 wheels.centre = centre.coupling(0.0, 1.0, 0.0, dt);
-                let (next, work) = wheels.solve(0.0, 0.5);
+                let (next, brakes) = wheels.solve(0.0, 0.5);
                 let transfer = 2.0 * (w[2] - next[2]);
                 assert!((next[2] - next[0] - gap).abs() < 1e-8);
                 assert!((transfer - 337.5 * dt64 * gap).abs() < 1e-8);
                 assert!((next.iter().sum::<f64>() + 2.0 * brake - w.iter().sum::<f64>()).abs() < 1e-8);
-                assert!((work[0] - brake * (w[0] + next[0]) * 0.5).abs() < 1e-8);
+                assert!((brakes[0].work - brake * (w[0] + next[0]) * 0.5).abs() < 1e-8);
+                assert!((brakes[0].impulse - brake).abs() < 1e-12 && brakes[2].impulse == 0.0);
                 w = next;
             }
         }
@@ -366,41 +435,36 @@ mod tests {
         for sign in [-1.0, 1.0] {
             let run = |speed: f64| {
                 let w = [speed * sign, 0.0];
-                let mut axle = Axle::new(w, w, [1.0; 2], [0.0, 20.0], 3);
+                let mut axle = Axle::new(w, w, [1.0; 2], [0.0, 20.0]);
                 axle.diff = diff(DiffKind::Viscous, 8.0, 0.0).coupling(0.0, 1.0, 0.0, 0.125);
                 axle.solve(0.0)
             };
             let (w, _) = run(0.5);
             assert!(w[0].abs() < 1e-8 && w[1] == 0.0);
             // 1 N m s preload plus 1.25 times the remaining slip.
-            let (w, work) = run(10.0);
+            let (w, brakes) = run(10.0);
             assert!((w[0] - sign * 4.0).abs() < 1e-8 && w[1] == 0.0);
-            assert_eq!(work, [0.0; 2]);
+            assert_eq!(brakes.map(|b| b.work), [0.0; 2]);
+            // The held brake takes what the coupling passes: 6 N m s, the way the driven side turns.
+            assert!((brakes[1].impulse - sign * 6.0).abs() < 1e-8, "{brakes:?}");
         }
     }
 
-    /// A locked centre diff over unit inertias, all wheels live: the front node's mean (5) against the
-    /// rear's (0) equalises in one step.
-    fn centred(spins: [f32; 4], live_mask: usize) -> [f32; 4] {
-        let mut wheels = Wheels::new(spins.map(f64::from), spins.map(f64::from), [1.0; 4], [0.0; 4], live_mask);
-        wheels.centre = diff(DiffKind::Locked, 0.0, 0.0).coupling(0.0, 0.0, 0.0, 0.007);
-        wheels.solve(0.0, 0.5).0.map(|v| v as f32)
-    }
-
+    /// A locked centre over open axles of unit inertias: the front's mean 5 against the rear's 0, the impulse 5 shared
+    /// over both axles' inertias (2 each). With a broken shaft's stub at one end the front has nothing to push against:
+    /// the stub takes the rear's speed less the wheel's, and no wheel changes.
     #[test]
-    fn a_centre_diff_couples_only_the_live_wheels_of_each_axle() {
-        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(&b).all(|(&x, &y)| (x - y).abs() < 1e-4);
-        // All live: front mean 5 against rear 0, the impulse 5 shared over both axles' inertias (2 each).
-        assert!(near(centred([0.0, 10.0, 0.0, 0.0], 0b1111), [-2.5, 7.5, 2.5, 2.5]));
-        // Wheel 0 cut off: the front node is wheel 1 alone (its 10 against the rear's 0, equalising impulse
-        // 10 x 1 x 2 / 3); wheel 0's spin and inertia take no part and it is not dragged.
-        assert!(near(centred([0.0, 10.0, 0.0, 0.0], 0b1110), [0.0, 10.0 / 3.0, 10.0 / 3.0, 10.0 / 3.0]));
-        // Wheel 3 cut off, carrying a spin of its own: the rear node is wheel 2 alone, and wheel 3 is untouched.
-        assert!(near(centred([10.0, 10.0, 0.0, 99.0], 0b0111), [20.0 / 3.0, 20.0 / 3.0, 20.0 / 3.0, 99.0]));
-        // An axle with no live wheel has no node: nothing is coupled, on either side.
-        assert_eq!(centred([10.0, 0.0, 5.0, 0.0], 0b1100), [10.0, 0.0, 5.0, 0.0]);
-        assert_eq!(centred([10.0, 0.0, 5.0, 0.0], 0b0011), [10.0, 0.0, 5.0, 0.0]);
-        assert_eq!(centred([10.0, 0.0, 5.0, 0.0], 0), [10.0, 0.0, 5.0, 0.0]);
+    fn a_locked_centre_joins_the_axles_but_not_through_a_stub() {
+        let solve = |spins: [f64; 4], left: f64| {
+            let inertia = [left, 1.0, 1.0, 1.0];
+            let mut wheels = Wheels::new(std::array::from_fn(|i| spins[i] * inertia[i]), spins, inertia, [0.0; 4]);
+            wheels.centre = diff(DiffKind::Locked, 0.0, 0.0).coupling(0.0, 0.0, 0.0, 0.007);
+            wheels.solve(0.0, 0.5).0
+        };
+        let near = |a: [f64; 4], b: [f64; 4], by: f64| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < by);
+        assert!(near(solve([0.0, 10.0, 0.0, 0.0], 1.0), [-2.5, 7.5, 2.5, 2.5], 1e-6));
+        let w = solve([0.0, 10.0, 0.0, 0.0], 1e-4);
+        assert!(near(w, [-10.0, 10.0, 0.0, 0.0], 5e-3), "{w:?}");
     }
 
     #[test]
@@ -409,22 +473,23 @@ mod tests {
         // impulses are the array values themselves; the solved common impulse is shared between them
         // in proportion to their torques, each times its wheel's integrated speed, opening to final.
         let axle = |brake: [f64; 2]| {
-            let mut a = Axle::new([10.0, 0.0], [10.0, 0.0], [1.0; 2], brake, 3);
+            let mut a = Axle::new([10.0, 0.0], [10.0, 0.0], [1.0; 2], brake);
             a.diff = diff(DiffKind::Locked, 0.0, 0.0).coupling(0.0, 0.0, 0.0, 0.007);
             a
         };
         // Unequal brakes stopping the lock: impulses 2.5 and 7.5 (the common momentum 10, split 1:3);
         // the left wheel travels 10 to 0 (mean 5), the right wheel 0 to 0, so 12.5 J and none.
-        let (w, work) = axle([1000.0, 3000.0]).solve(0.0);
+        let (w, b) = axle([1000.0, 3000.0]).solve(0.0);
         assert_eq!(w, [0.0; 2]);
-        assert!((work[0] - 12.5).abs() < 1e-9 && work[1] == 0.0, "{work:?}");
+        assert!((b[0].work - 12.5).abs() < 1e-9 && b[1].work == 0.0, "{b:?}");
+        assert!((b[0].impulse - 2.5).abs() < 1e-9 && (b[1].impulse - 7.5).abs() < 1e-9, "{b:?}");
         // One unit each: the common speed falls 5 to 4; impulses 1 each, integrated speeds 7 and 2.
-        let (w, work) = axle([1.0; 2]).solve(0.0);
+        let (w, b) = axle([1.0; 2]).solve(0.0);
         assert_eq!(w, [4.0; 2]);
-        assert!(work.iter().zip([7.0, 2.0]).all(|(v, e)| (v - e).abs() < 1e-9), "{work:?}");
+        assert!(b.iter().zip([7.0, 2.0]).all(|(b, e)| (b.work - e).abs() < 1e-9), "{b:?}");
         // No brakes, no work.
-        let (_, work) = axle([0.0; 2]).solve(0.0);
-        assert_eq!(work, [0.0; 2]);
+        let (_, b) = axle([0.0; 2]).solve(0.0);
+        assert_eq!(b, [Brake::default(); 2]);
     }
 
     #[test]
@@ -433,11 +498,11 @@ mod tests {
         // 1.75, and a unit brake on each removes 1 of impulse. The work is that impulse times the
         // integrated speed from opening to final: mean speeds 8.625 and 0.375, not the speeds after
         // the diff impulse.
-        let mut axle = Axle::new([6.5, -3.5], [10.0, 0.0], [1.0; 2], [1.0; 2], 3);
+        let mut axle = Axle::new([6.5, -3.5], [10.0, 0.0], [1.0; 2], [1.0; 2]);
         let d = diff(DiffKind::TorqueBiasing, 100.0, 0.5);
         axle.diff = d.coupling(1.0, 0.0, 0.0, 0.007);
-        let (w, work) = axle.solve(7.0);
+        let (w, b) = axle.solve(7.0);
         assert!(w.iter().zip([7.25, 0.75]).all(|(v, e)| (v - e).abs() < 1e-9), "{w:?}");
-        assert!(work.iter().zip([8.625, 0.375]).all(|(v, e)| (v - e).abs() < 1e-9), "{work:?}");
+        assert!(b.iter().zip([8.625, 0.375]).all(|(b, e)| (b.work - e).abs() < 1e-9), "{b:?}");
     }
 }

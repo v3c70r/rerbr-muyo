@@ -1,5 +1,8 @@
 # Physics map
 
+This map follows **NGP 7**. For **Experimental (Physical)** see its
+[step, equations and checks](physical-reference.md) and [decision register](../notes/physics-decisions.md).
+
 What happens in one physics step, and where the code for each part of the car lives, in physics terms. The porting
 side (layouts, bindings, float rules, the store seam) is in [notes/physics.md](../notes/physics.md) and the
 [rbr-physics README](../crates/rbr-physics/README.md). Paths without a crate name are in `rbr_physics`
@@ -131,14 +134,16 @@ goes in experimental physics (below).
 
 | Check | Proves |
 | --- | --- |
-| `scripts/rust-check.sh` | fmt, clippy and the tests; must print PASS |
-| `scripts/gate.sh` | drive2 attempt 5 through `rbr-standalone`: every one of 84084 NGP steps equal to the recording; the drive with the typed state's words poisoned on the image ([physics.md](../notes/physics.md), "Store seam"); the drive with every aid on runs without a stop |
+| `scripts/rust-check.sh` | fmt, clippy and the touched crates' tests; must print PASS |
+| `scripts/daily-check.sh` | every crate's tests and both gates, once a day on main |
+| `./dev ngp-gate PACK_DIR` | Fixed Playground inputs and the NGP Golf's state checkpoints |
+| [Archived original comparison](../notes/verification.md#original-recorded-drive) | Drive2 attempt 5 matched 84,084 steps |
 
 The recorded drives are the only oracle: there is no per-call check against the original, so a branch no recorded
 drive reaches is not checked ([verification.md](../notes/verification.md)). A new recording is the way to cover one.
 
-Experimental physics, which may differ from NGP, goes outside `rbr-physics`: engine models in `crates/rbr-engine`,
-tyre models in `crates/rbr-tyre`, hooked in through the runner's `rbr_step::models::Models` (one setter per system),
-and chosen by `--physics` profiles
-(`crates/rbr-standalone/src/profile.rs`). With no model set the code is NGP's. See
-[experimental-physics.md](experimental-physics.md) and [tyre-model.md](tyre-model.md).
+Experimental physics, which may differ from NGP, is a car of its own outside `rbr-physics`: `crates/rerbr-car-physics`,
+with its engine in `crates/rbr-engine` and its tyres in `crates/rerbr-tyre-model`. It holds no NGP code, and a
+`--physics` profile (`crates/rbr-standalone/src/profile.rs`) picks it. See
+[experimental-physics.md](experimental-physics.md), [physical-car.md](../notes/physical-car.md) and
+[tyre-evidence.md](../notes/tyre-evidence.md).

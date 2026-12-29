@@ -19,6 +19,18 @@ pub(super) fn model_to_body() -> Mat4 {
     Mat4::from_cols(Vec4::X, Vec4::new(0.0, 0.0, 1.0, 0.0), Vec4::new(0.0, 1.0, 0.0, 0.0), Vec4::W)
 }
 
+/// Like `model_to_body`, with the hub's steering and camber. The axle points out on each side,
+/// while model +X always points left. Keep the rolling direction horizontal in the body frame.
+pub(super) fn wheel_to_body(k: usize, axle: Vec3) -> Mat4 {
+    let left = if k.is_multiple_of(2) { axle } else { -axle };
+    let Some(back) = Vec3::Z.cross(left).try_normalize() else {
+        return model_to_body();
+    };
+    let left = left.normalize();
+    let up = left.cross(back);
+    Mat4::from_cols(left.extend(0.0), up.extend(0.0), back.extend(0.0), Vec4::W)
+}
+
 /// The physics body's frame to stage space at `car`'s pose.
 pub fn car_to_stage(car: &CarPose) -> Mat4 {
     physics_to_stage() * physics_pose(car)
@@ -46,6 +58,19 @@ pub(super) fn tyre_nodes(data: &Data, car: &str) -> Result<[Vec3; WHEELS], Strin
     crate::car::wheel_places(&model, &sgc::chained_worlds(&model), sgc::DRAWN_TYRE_CLASS)
         .map(|places| places.rest)
         .ok_or_else(|| format!("{}: not four tarmac tyre nodes", path.display()))
+}
+
+/// The body meshes' offset and the wheels' drawn places at rest, in the body frame, for the physics' rest tyre
+/// `centres` and the model's tyre nodes `rest`. The wheels' heights are the physics' own, and with the model's `root` so
+/// is the body's; without it that is the wheels' mean.
+pub(super) fn rest_places(centres: [Vec3; WHEELS], rest: [Vec3; WHEELS], root: Option<Vec3>) -> (Vec3, [Vec3; WHEELS]) {
+    let nodes = rest.map(|node| model_to_body().transform_point3(node));
+    let mut offset = (0..WHEELS).map(|k| centres[k] - nodes[k]).sum::<Vec3>() / WHEELS as f32;
+    if let Some(root) = root {
+        offset.z = root.z;
+    }
+    let places = std::array::from_fn(|k| (offset + nodes[k]).with_z(centres[k].z));
+    (offset, places)
 }
 
 /// The car's `.sgc` model: its `Cars.ini` entry's (an RSF car's through `Data::with_car`), else the one in its `Cars`

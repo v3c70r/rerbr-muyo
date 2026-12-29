@@ -4,9 +4,7 @@ use super::pipelines::cutout;
 use super::uniforms::ModeUniform;
 use super::DEPTH_FORMAT;
 use crate::gpu_util;
-use crate::stage::{
-    Address, DrawState, FaceRole, Highlight, Layers, Shade, Sheen, TextureRef, TextureSet, MIP_MAP_BIAS,
-};
+use crate::stage::{Address, DrawState, FaceRole, Highlight, Layers, Shade, Sheen, TextureRef, MIP_MAP_BIAS};
 use bytemuck::bytes_of;
 use rbr_formats::dds::{self, Format};
 use std::collections::BTreeMap;
@@ -33,7 +31,6 @@ pub(super) enum Source {
 pub(super) struct BindKey {
     textures: [Source; 2],
     address: [Address; 2],
-    second_texture: bool,
     pub(super) alpha_ref: Option<u8>,
     mip_bias: bool,
     /// The near ground ([`DrawState::ground`]): its terrain detail.
@@ -42,8 +39,7 @@ pub(super) struct BindKey {
     pub(super) shade: Option<Shade>,
     /// The water stand-in's draws, which the shader draws as water.
     pub(super) water: bool,
-    /// The specular map (`White` when the draw has none or it is missing: no highlight), or a lit draw's dirt map
-    /// ([`Shade::dirt`]) in the same binding.
+    /// The specular map (`White` when the draw has none or it is missing: no highlight).
     pub(super) specular: Source,
     /// The first texture has an emissive mask ([`Views::glows`]).
     glow: bool,
@@ -73,7 +69,7 @@ impl BindKey {
         DrawFeatures {
             water: self.water,
             specular: self.specular != Source::White && self.shade.is_none() && self.highlight.is_none(),
-            second_texture: self.second_texture,
+            second_texture: self.textures[1] != Source::White,
             detail: self.ground,
             bump: self.normal != Source::White,
             highlight: self.highlight.is_some(),
@@ -154,14 +150,13 @@ pub(super) fn bind_key(state: &DrawState, views: &Views) -> BindKey {
     BindKey {
         textures: [source(state.textures[0], first), source(state.textures[1], Source::Clear)],
         address: state.address,
-        second_texture: state.second_texture,
         alpha_ref: state.alpha_ref,
         mip_bias: state.mip_bias,
         ground: state.ground,
         cutout: cutout(state),
         shade: state.shade,
-        water: state.textures[0].is_some_and(|t| t.set == TextureSet::WaterStandIn),
-        specular: match state.specular.or(state.shade.and_then(|s| s.dirt)).or(highlight.and_then(|h| h.map)) {
+        water: state.flowing_water(),
+        specular: match state.specular.or(highlight.and_then(|h| h.map)) {
             Some(texture) if loaded.contains_key(&texture) => Source::Texture(texture),
             _ => Source::White,
         },
@@ -263,10 +258,7 @@ pub(super) fn bind_group(
         water: u32::from(features.water),
         specular: u32::from(features.specular),
         light: key.shade.map_or([0.0; 4], |s| [s.ka, s.kd, s.ks, s.m]),
-        // `w` 1: the dirt map is in the specular binding.
-        fresnel: key.shade.map_or([0.0; 4], |s| {
-            [s.fresnel_min, s.fresnel_max, s.kf, f32::from(u8::from(key.specular != Source::White))]
-        }),
+        fresnel: key.shade.map_or([0.0; 4], |s| [s.fresnel_min, s.fresnel_max, s.kf, f32::from(u8::from(s.dirt))]),
         glow: [
             f32::from(u8::from(glow.is_some())),
             f32::from(u8::from(glow.is_some_and(|g| g.alpha))),
@@ -277,7 +269,9 @@ pub(super) fn bind_group(
         lamp: (key.shade.and_then(|s| s.glow))
             .or(glow.and_then(|g| g.tint).map(|[r, g, b]| [r, g, b, 0.0]))
             .unwrap_or_default(),
-        car: key.shade.map_or([0.0; 4], |s| [f32::from(s.grime) / 10.0, f32::from(s.role as u8), 0.0, 0.0]),
+        car: key.shade.map_or([0.0; 4], |s| {
+            [f32::from(s.grime) / 10.0, f32::from(s.role as u8), f32::from(s.albedo_lift) / 100.0, 0.0]
+        }),
         detail: match key.textures[0] {
             Source::Texture(texture) if key.ground => views.detail.get(&texture).copied().unwrap_or_default(),
             _ => [0.0; 4],

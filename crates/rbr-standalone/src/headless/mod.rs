@@ -22,23 +22,20 @@ use rbr_gameplay::result::StageResult;
 use rbr_gameplay::stage::{Stage, State};
 use rbr_gameplay::tick;
 use rbr_physics::step::runner::{self, Compare, Playback};
-use rbr_recording::sound::TyreMax;
+use rbr_recording::car::TyreMax;
 use rbr_recording::{Frame, CONTROL_BYTES};
 
 use crate::args::Args;
 use crate::boot;
-use crate::physics::{boot_playback, chain, fit_physics, load_substeps, run_guarded, sample, why, Runner, DT};
+use crate::physics::{boot_playback, chain, load_substeps, run_guarded, sample, why, Runner, DT};
 use crate::stage::StageData;
 
-pub(crate) mod boot_digest;
+mod recorded;
 mod report;
 pub(crate) mod steer;
-mod trace;
-mod typed_hash;
 
+use recorded::{representable, Exact};
 use report::report;
-pub use trace::Hooks;
-use trace::{Exact, Trace};
 
 /// The load settle's `StepForward` count (state 0xd), which tells the settle frames in the recording.
 const SETTLE_SUBSTEPS: u32 = tick::SETTLE_SUBSTEPS[0];
@@ -53,6 +50,17 @@ impl PhysicsStep for Recorded<'_> {
     fn step(&mut self, _: Option<CarControl>, _: u32, inside_step: &mut dyn FnMut(StepSample)) {
         inside_step(sample(self.car, self.track));
     }
+}
+
+/// What a run takes from the command line beside the race.
+#[derive(Default, Clone, Copy)]
+pub struct Hooks<'a> {
+    /// `--recorded-payload` (`recorded.rs`).
+    pub recorded_payload: bool,
+    /// `--telemetry-out`: our UDP telemetry packet after each driving step (`live/telemetry.rs`).
+    pub telemetry_out: Option<&'a Path>,
+    /// `--steer-breakdown`: what the steering torque is made of, per step (`steer.rs`).
+    pub steer_breakdown: Option<&'a Path>,
 }
 
 /// One run.
@@ -235,16 +243,7 @@ pub fn run(
     let Start { mut playback, step: start, substeps: start_substeps, mut compare, dt: image_dt, built } =
         boot_start(data, stage, name, race, frames, mask)?;
     compare.mask_ngp_padding();
-    if let Some((profile, car)) = hooks.physics {
-        fit_physics(&playback, profile, car)?;
-    }
-    let mut trace_out = match (hooks.trace_out, hooks.trace_ext_out) {
-        (Some(path), _) => Some(Trace::create(path)?),
-        (None, Some(path)) => Some(Trace::create_ext(path)?),
-        (None, None) => None,
-    };
     let mut telemetry_out = hooks.telemetry_out.map(crate::live::telemetry::Capture::create).transpose()?;
-    let mut typed_hash = typed_hash::TypedHash::from_env()?;
     let mut steer_log =
         hooks.steer_breakdown.map(|p| steer::SteerLog::create(p, image_dt.unwrap_or(DT))).transpose()?;
     playback.runner.keep_steer_torques = steer_log.is_some();
@@ -343,12 +342,8 @@ pub fn run(
             None
         } else {
             Some(
-                QuantizedControl::from_payload(if hooks.recorded_payload {
-                    trace::representable(words)
-                } else {
-                    words
-                })
-                .ok_or_else(|| format!("step {}: the recorded payload is not quantized", frame.pre))?,
+                QuantizedControl::from_payload(if hooks.recorded_payload { representable(words) } else { words })
+                    .ok_or_else(|| format!("step {}: the recorded payload is not quantized", frame.pre))?,
             )
         };
         // What Game's control must equal: the payload, or with `--recorded-payload` the control its quantized bytes
@@ -381,11 +376,7 @@ pub fn run(
         let runs = playback.runner.runs();
         let counting = Mark::now();
         let stepping = Instant::now();
-        let extra = hooks.extra_payloads.and_then(|e| e.get(&frame.pre)).map_or(&[][..], Vec::as_slice);
-        let mut exact = Exact { runner: &mut physics, words: hooks.recorded_payload.then_some(words), extra };
-        if let Some(clock) = hooks.wall_clock {
-            rbr_physics::ngp::layout::address::set_wall_clock(clock.get(&frame.pre).copied());
-        }
+        let mut exact = Exact { runner: &mut physics, words: hooks.recorded_payload.then_some(words) };
         let events =
             match panic::catch_unwind(AssertUnwindSafe(|| game.frame_with(now, input, &mut exact, &mut school))) {
                 Ok(events) => events,
@@ -431,31 +422,12 @@ pub fn run(
         if let Some(word) = control.and_then(|c| c.first_difference(expected)) {
             out.control_diff.get_or_insert((frame.pre, word));
         }
-        if let Some(hash) = &mut typed_hash {
-            hash.step(&playback.runner)?;
-        }
         if out.keeper_diff.is_none() {
             out.keeper_diff = keeper_difference(&game, &playback.runner).map(|d| (Some(frame.pre), d));
         }
         if let Some(log) = &mut steer_log {
             let controls: Vec<_> = events.substeps.iter().map(|s| s.control).collect();
             log.frame(&playback.runner, frame.pre, &playback.runner.take_steer_torques(), &controls)?;
-        }
-        if let Some(trace) = &mut trace_out {
-            let state = game.stage().state();
-            let body = trace.needs_body().then(|| rbr_physics::step::read::frame_bytes(&playback.runner));
-            let car_bytes =
-                body.as_ref().map_or(0, |b| (b.len() - rbr_recording::WHEELS * rbr_recording::WHEEL_BYTES) as u32);
-            let trace_state = rbr_physics::step::read::trace_state(&playback.runner, frame.car);
-            trace.write(
-                frame,
-                (!hooks.recorded_payload).then_some(control).flatten(),
-                state,
-                &hooks.ffb,
-                &trace_state,
-                body.as_deref(),
-                car_bytes,
-            )?;
         }
         if let Some(telemetry) = telemetry_out.as_mut().filter(|_| control.is_some()) {
             let packet = crate::live::telemetry::Frame {
@@ -464,7 +436,7 @@ pub fn run(
                 track: &stage.track_values,
                 control: &frame.control,
             };
-            telemetry.write(&playback.runner, &game, &packet)?;
+            telemetry.write(&rbr_physics::step::read::car_now(&playback.runner), &game, &packet)?;
         }
         let have = rbr_physics::step::read::frame_words(&playback.runner);
         let diff = compare.diff(&have, frame);
@@ -485,9 +457,6 @@ pub fn run(
             let want = runner::recorded_words(frame);
             out.first_diff_values = diff.words.iter().map(|&word| (word, want[word], have[word])).collect();
             out.first_diff = Some((frame.pre, diff.words));
-            if hooks.stop_on_diff {
-                break;
-            }
         }
         // The race flow ends the run at the race's end (the finish timer or a retire), not the step count.
         if let Some(end) = game.flow().end() {
@@ -511,12 +480,6 @@ pub fn run(
         out.stop = None;
     }
     out.looping = looping.elapsed();
-    if let Some(trace) = trace_out {
-        trace.finish()?;
-    }
-    if let Some(hash) = typed_hash {
-        hash.finish()?;
-    }
     if let Some(telemetry) = telemetry_out {
         telemetry.finish()?;
     }
@@ -567,24 +530,11 @@ pub fn run_all(args: &Args, data: &Data, stage: &StageData, race: &boot::Race, r
         }
     };
     let mask = runner::static_mask(&frames);
-    let car = crate::race::engine_car(args, Some(race), stage.car);
     let r = run_guarded("the run", || {
-        let extra = match &args.extra_payloads {
-            Some(path) => trace::read_extra(path)?,
-            None => Default::default(),
-        };
-        let clock = args.wall_clock.as_deref().map(trace::read_wall_clock).transpose()?;
         let hooks = Hooks {
             recorded_payload: args.recorded_payload,
-            extra_payloads: Some(&extra),
-            wall_clock: clock.as_ref(),
-            trace_out: args.trace_out.as_deref(),
-            trace_ext_out: args.trace_ext_out.as_deref(),
-            stop_on_diff: args.stop_on_diff,
             telemetry_out: args.telemetry_out.as_deref(),
-            steer_breakdown: args.steer_breakdown.as_deref(),
-            ffb: args.ffb_settings,
-            physics: (!args.physics.is_ngp()).then_some((args.physics, &car)),
+            steer_breakdown: args.measure.steer_breakdown.as_deref(),
         };
         run(data, &args.stage, race, &frames, &mask, stage, args.steps, args.marker_settings, hooks)
     });

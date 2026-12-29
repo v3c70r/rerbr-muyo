@@ -11,14 +11,16 @@ use rbr_render::camera::Lens;
 use rbr_render::hud::camera_page::{CameraPage, Fov};
 use rbr_render::hud::ffb_page::FfbPage;
 use rbr_render::hud::hud_page::{self, HudPage};
+use rbr_render::hud::menu::Device;
 use rbr_render::hud::pause::{self, Outcome, PauseMenu};
 use rbr_render::hud::results::{self, ResultsMenu};
 use rbr_render::hud::school;
+use rbr_render::hud::sound_page::SoundPage;
 use rbr_render::hud::stock::Stock;
 use rbr_render::hud::{self as hud_overlay, Overlay};
 use rbr_render::perf_log;
 use rbr_render::playback::ChaseLook;
-use rbr_render::renderer::{self, FrameView, Gpu, Renderer};
+use rbr_render::renderer::{self, FrameStats, FrameView, Gpu, Renderer};
 use rbr_render::triple::Screens;
 use rbr_render::views::Shown;
 use std::error::Error;
@@ -40,7 +42,15 @@ pub fn screenshot(scene: &mut Scene, args: &Args, path: &Path) -> Result<(), Box
             let fov = Fov { views: fov, chase: args.chase_fov };
             let camera = CameraPage::new(view, scene.cameras.nudges(), scene.cameras.cockpit(), fov);
             let hud = HudPage::new(scene.hud.parts, scene.hud.layout);
-            let mut menu = PauseMenu::open(live.menu, camera, ffb).with_hud(hud);
+            let finished = live.splits.as_ref().is_some_and(|splits| splits.finished);
+            let mut menu = PauseMenu::open(live.menu, finished, camera, ffb)
+                .with_hud(hud)
+                .with_sound(args.sound.then(|| SoundPage::new(args.volumes, args.spatial)))
+                .with_drive(
+                    &crate::loading::title(args),
+                    live.hud.race.as_ref(),
+                    live.hud_view().progress.map(|(along, _)| along),
+                );
             if moves.iter().any(|&nav| matches!(menu.nav(nav), Some(Outcome::Chosen(_)))) {
                 return Err("--pause-menu: the moves close the menu".into());
             }
@@ -140,13 +150,16 @@ pub fn screenshot(scene: &mut Scene, args: &Args, path: &Path) -> Result<(), Box
         let (view_projection, sky_view_projection) = views[centre];
         // The live drive's lamps on the car; the school demo draws the player's car at the replay's pose instead.
         if let (Some(playback), None) = (&mut scene.playback, &demo) {
-            playback.reverse = scene.live.as_ref().is_some_and(|live| live.hud.gear == 0);
+            playback.reverse = scene.live.as_ref().is_some_and(|live| live.hud.car.driveline.gear == 0);
             if let Some(lamps) = scene.live.as_ref().and_then(|live| live.lamps) {
                 playback.set_lamps(lamps);
             }
         }
         let demo_car = demo.as_ref().map(|(ride, car)| (car, *ride));
         draw_world(scene, &mut renderer, &view_projections, centre, shown, demo_car, false);
+        if camera.is_some() {
+            renderer.set_meter_mount(None, None);
+        }
         update_dials(scene, &mut renderer, None);
         // The school demo shows no HUD of the player's car, only its hint.
         let readout = scene
@@ -166,12 +179,15 @@ pub fn screenshot(scene: &mut Scene, args: &Args, path: &Path) -> Result<(), Box
         if frames > 0 && shot == 0 {
             time_frames(&gpu, &mut renderer, format, screen, (view_projection, sky_view_projection), args)?;
         }
+        // The menu's own screen: a triple's centre screen, else the whole image (`Running::layout`).
+        let region = args.screens.as_ref().filter(|_| spanned).map(|screens| triple::hud_region(screens, size));
+        let menu_screen = hud_overlay::screen(region, size).0;
         let paint = |ctx: &egui::Context, hud: &mut dyn hud_overlay::Hud| {
             readout.iter().for_each(|r| hud_overlay::paint_readout(ctx, hud, r));
-            menu.iter().for_each(|m| pause::paint(ctx, hud, m));
+            menu.iter().for_each(|m| pause::paint(ctx, menu_screen, hud, m, Device::Keys));
             if menu.is_none() {
                 if let Some(actions) = scene.live.as_ref().and_then(|live| ResultsMenu::open(live.menu)) {
-                    results::paint(ctx, &actions);
+                    results::paint(ctx, &actions, Device::Keys);
                 }
             }
             if let Some(ride) = demo_ride {
@@ -253,6 +269,9 @@ pub fn screenshot(scene: &mut Scene, args: &Args, path: &Path) -> Result<(), Box
         if let Some(chart) = &scene.chart {
             chart.write(&path, screen)?;
         }
+        if args.light {
+            renderer.light()?.write(&path)?;
+        }
         // `--sequence`: the next frame is the drive's next, `--sequence-step` frames on.
         if let Some(playback) = &mut scene.playback {
             playback.step(args.sequence_step);
@@ -282,18 +301,9 @@ fn time_frames(
     }
     let mean = start.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
     // As a window draws them: submitted back to back into one target, nothing read back.
-    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("timed frames"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let view = target.create_view(&Default::default());
-    let (drawn, encoding) = draw_only(gpu, renderer, &view, size, (view_projection, sky_view_projection), frames)?;
+    let view = timed_target(&gpu.device, format, size);
+    let (drawn, encoding) =
+        draw_only((&gpu.device, &gpu.queue), renderer, &view, size, (view_projection, sky_view_projection), frames)?;
     // The CPU's share alone: each frame recorded and encoded with the GPU idle, so that no wait for it counts.
     let mut idle = Duration::ZERO;
     let mut counts = Counts::default();
@@ -336,10 +346,51 @@ fn time_frames(
     Ok(())
 }
 
+/// Milliseconds a frame, each GPU stage's, and the frame's counts.
+pub type Timed = (f64, Vec<(&'static str, f64)>, FrameStats);
+
+/// The camera's frame timed (`serve`'s `time`): `frames` submitted back to back as a window draws them, the
+/// milliseconds each took, then as many each profiled: the stages' medians and the last frame's counts.
+pub fn time_view(
+    renderer: &mut Renderer,
+    format: wgpu::TextureFormat,
+    size: (u32, u32),
+    view: (Mat4, Mat4),
+    frames: u32,
+) -> Result<Timed, Box<dyn Error>> {
+    let (device, queue) = renderer.gpu_pair();
+    let (device, queue) = (device.clone(), queue.clone());
+    let target = timed_target(&device, format, size);
+    // The first frames stream the grass in and settle the histories.
+    draw_only((&device, &queue), renderer, &target, size, view, frames)?;
+    let (drawn, _) = draw_only((&device, &queue), renderer, &target, size, view, frames)?;
+    renderer.enable_profiling();
+    let mut stats = FrameStats::default();
+    for _ in 0..frames {
+        stats = renderer.render_offscreen(size, view.0, view.1)?.0;
+    }
+    Ok((drawn, renderer.end_profiling(), stats))
+}
+
+/// A target for timed frames, never read back.
+fn timed_target(device: &wgpu::Device, format: wgpu::TextureFormat, (width, height): (u32, u32)) -> wgpu::TextureView {
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("timed frames"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    target.create_view(&Default::default())
+}
+
 /// `frames` frames submitted back to back into `view` as a window draws them, nothing read back: the milliseconds each
 /// took and the share of it spent recording and encoding. Feeds the performance log when it is on.
 fn draw_only(
-    gpu: &Gpu,
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
     renderer: &mut Renderer,
     view: &wgpu::TextureView,
     size: (u32, u32),
@@ -352,16 +403,16 @@ fn draw_only(
         perf_log::frame();
         let encode = Instant::now();
         let mut span = perf_log::span("render");
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
         renderer.render(&mut encoder, view, size, view_projection, sky_view_projection);
         let commands = encoder.finish();
         encoding += encode.elapsed();
         span.next("submit");
-        gpu.queue.submit([commands]);
+        queue.submit([commands]);
         span.next("GPU timing readback");
         renderer.end_frame();
     }
-    gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+    device.poll(wgpu::PollType::wait_indefinitely())?;
     let ms = |time: Duration| time.as_secs_f64() * 1000.0 / f64::from(frames);
     Ok((ms(start.elapsed()), ms(encoding)))
 }
